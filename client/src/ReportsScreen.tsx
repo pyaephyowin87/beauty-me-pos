@@ -36,20 +36,23 @@ type ReportId =
   | "expense"
   | "activity";
 
-const REPORT_OPTIONS: { id: ReportId; labelKey: string }[] = [
-  { id: "pnl", labelKey: "ropt.pnl" },
-  { id: "purchaseSale", labelKey: "ropt.purchaseSale" },
-  { id: "stock", labelKey: "ropt.stock" },
-  { id: "expiry", labelKey: "ropt.expiry" },
-  { id: "adjustment", labelKey: "ropt.adjustment" },
-  { id: "trending", labelKey: "ropt.trending" },
-  { id: "productSell", labelKey: "ropt.productSell" },
-  { id: "productPurchase", labelKey: "ropt.productPurchase" },
-  { id: "purchasePayment", labelKey: "ropt.purchasePayment" },
-  { id: "sellPayment", labelKey: "ropt.sellPayment" },
-  { id: "supplierCustomer", labelKey: "ropt.supplierCustomer" },
-  { id: "expense", labelKey: "ropt.expense" },
-  { id: "activity", labelKey: "ropt.activity" },
+/** Each report's own permission key (Pyae, 2026-12-09): the dropdown
+ * lists only the reports the logged-in role is ticked for in the
+ * Roles editor, and the server refuses a report without its key. */
+const REPORT_OPTIONS: { id: ReportId; labelKey: string; permission: string }[] = [
+  { id: "pnl", labelKey: "ropt.pnl", permission: "reports.profit" },
+  { id: "purchaseSale", labelKey: "ropt.purchaseSale", permission: "reports.purchase_sale" },
+  { id: "stock", labelKey: "ropt.stock", permission: "reports.stock" },
+  { id: "expiry", labelKey: "ropt.expiry", permission: "reports.stock_expiry" },
+  { id: "adjustment", labelKey: "ropt.adjustment", permission: "reports.stock_adjustment" },
+  { id: "trending", labelKey: "ropt.trending", permission: "reports.trending" },
+  { id: "productSell", labelKey: "ropt.productSell", permission: "reports.product_sell" },
+  { id: "productPurchase", labelKey: "ropt.productPurchase", permission: "reports.product_purchase" },
+  { id: "purchasePayment", labelKey: "ropt.purchasePayment", permission: "reports.purchase_payment" },
+  { id: "sellPayment", labelKey: "ropt.sellPayment", permission: "reports.sell_payment" },
+  { id: "supplierCustomer", labelKey: "ropt.supplierCustomer", permission: "reports.supplier_customer" },
+  { id: "expense", labelKey: "ropt.expense", permission: "reports.expense" },
+  { id: "activity", labelKey: "ropt.activity", permission: "reports.activity" },
 ];
 
 // Reports that consume the sale-location filter (stock / expiry /
@@ -787,12 +790,20 @@ function MethodSummary({ rows }: { rows: { method: string; amount: number; count
 
 export function ReportsScreen() {
   const { saleLocs, label: locLabel } = useLocations();
-  const { viewerAuth, isAdmin } = useAuth();
+  const { viewerAuth, isAdmin, can } = useAuth();
   const { t, lang } = useLang();
   // Same standard Date Range filter as every list (default: Today).
   const [range, setRange] = useState<DateRange>(() => presetRangeMs("today"));
   const [locFilter, setLocFilter] = useState<"all" | SaleLocation>("all");
-  const [reportId, setReportId] = useState<ReportId>("pnl");
+  const [selectedId, setSelectedId] = useState<ReportId>("pnl");
+  // Only the reports this login's role may view (per-report Roles
+  // checkboxes). If the selected one is not allowed (e.g. Manager
+  // lands here with Profit & Loss preselected), fall back to the
+  // first allowed report instead of showing a refused screen.
+  const allowedOptions = REPORT_OPTIONS.filter((o) => can(o.permission));
+  const reportId: ReportId | undefined = allowedOptions.some((o) => o.id === selectedId)
+    ? selectedId
+    : allowedOptions[0]?.id;
   // Table search (Pyae, 2026-12-09): filters the active report's rows
   // within the date range, like every other list. Profit & Loss keeps
   // its own per-tab search, so this box hides there.
@@ -802,34 +813,62 @@ export function ReportsScreen() {
     rq === "" || fields.some((f) => (f ?? "").toLowerCase().includes(rq));
 
   const locArg = locFilter === "all" ? undefined : locFilter;
-  const needReport = ["pnl", "purchaseSale", "trending", "productSell"].includes(reportId);
-  const needHub = [
-    "purchaseSale",
-    "productPurchase",
-    "purchasePayment",
-    "sellPayment",
-    "supplierCustomer",
-    "expense",
-    "activity",
-  ].includes(reportId);
-  const needStock = ["stock", "expiry"].includes(reportId);
+  const needReport =
+    reportId !== undefined &&
+    ["pnl", "purchaseSale", "trending", "productSell"].includes(reportId);
+  const needHub =
+    reportId !== undefined &&
+    [
+      "purchaseSale",
+      "productPurchase",
+      "purchasePayment",
+      "sellPayment",
+      "supplierCustomer",
+      "expense",
+      "activity",
+    ].includes(reportId);
+  const needStock = reportId !== undefined && ["stock", "expiry"].includes(reportId);
   const needAdj = reportId === "adjustment";
 
   const report = useQuery({
-    queryKey: ["report", range.fromMs, range.toMs, locFilter, isAdmin ? "admin" : "staff"],
+    queryKey: ["report", reportId, range.fromMs, range.toMs, locFilter, isAdmin ? "admin" : "staff"],
     queryFn: () =>
-      api.getReport({ fromMs: range.fromMs, toMs: range.toMs, location: locArg, viewerAuth }),
+      api.getReport({
+        fromMs: range.fromMs,
+        toMs: range.toMs,
+        location: locArg,
+        report: reportId as "pnl" | "purchaseSale" | "trending" | "productSell",
+        viewerAuth,
+      }),
     enabled: needReport,
   });
   const hub = useQuery({
-    queryKey: ["reportsHub", range.fromMs, range.toMs, locFilter, isAdmin ? "admin" : "staff"],
+    queryKey: ["reportsHub", reportId, range.fromMs, range.toMs, locFilter, isAdmin ? "admin" : "staff"],
     queryFn: () =>
-      api.getReportsHub({ fromMs: range.fromMs, toMs: range.toMs, location: locArg, viewerAuth }),
+      api.getReportsHub({
+        fromMs: range.fromMs,
+        toMs: range.toMs,
+        location: locArg,
+        report: reportId as
+          | "purchaseSale"
+          | "productPurchase"
+          | "purchasePayment"
+          | "sellPayment"
+          | "supplierCustomer"
+          | "expense"
+          | "activity",
+        viewerAuth,
+      }),
     enabled: needHub,
   });
   const stock = useQuery({
-    queryKey: ["stockReport", isAdmin ? "admin" : "staff"],
-    queryFn: () => api.getStockReport({ today: todayStr(), viewerAuth }),
+    queryKey: ["stockReport", reportId, isAdmin ? "admin" : "staff"],
+    queryFn: () =>
+      api.getStockReport({
+        today: todayStr(),
+        report: reportId as "stock" | "expiry",
+        viewerAuth,
+      }),
     enabled: needStock,
   });
   const adjustments = useQuery({
@@ -839,6 +878,7 @@ export function ReportsScreen() {
         limit: 200,
         fromMs: range.fromMs,
         toMs: range.toMs,
+        report: "adjustment",
         viewerAuth,
       }),
     enabled: needAdj,
@@ -873,25 +913,43 @@ export function ReportsScreen() {
     ? adjDocs.reduce((sum, a) => sum + (a.totalCostImpact ?? 0), 0)
     : null;
 
+  if (reportId === undefined) {
+    return (
+      <div className="mx-auto max-w-[1800px] px-3 pb-28 pt-3 sm:px-4 lg:px-6 lg:pb-8">
+        <p className="py-10 text-center text-sm text-[var(--dim)]">
+          {t("reports.noneAllowed")}
+        </p>
+      </div>
+    );
+  }
+
+  const queryError = report.error ?? hub.error ?? stock.error ?? adjustments.error;
+
   return (
     <div className="mx-auto max-w-[1800px] px-3 pb-28 pt-3 sm:px-4 lg:px-6 lg:pb-8">
-      {/* Report picker — one dropdown, the same compact pattern as the
-          date filter, so 13 reports stay one tap away on the phone. */}
+      {/* Report picker — one dropdown listing ONLY the reports this
+          role may view (per-report Roles checkboxes). */}
       <label className="block">
         <span className="text-xs font-semibold text-[var(--dim)]">{t("reports.pick")}</span>
         <select
           value={reportId}
-          onChange={(e) => { setReportId(e.target.value as ReportId); setReportQuery(""); }}
+          onChange={(e) => { setSelectedId(e.target.value as ReportId); setReportQuery(""); }}
           aria-label={t("reports.pick")}
           className="mt-0.5 w-full max-w-md rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
         >
-          {REPORT_OPTIONS.map((o) => (
+          {allowedOptions.map((o) => (
             <option key={o.id} value={o.id}>
               {t(o.labelKey)}
             </option>
           ))}
         </select>
       </label>
+
+      {queryError && (
+        <p className="mt-2 text-sm font-semibold text-[var(--danger)]">
+          {queryError.message}
+        </p>
+      )}
 
       <div className="mt-3">
         <DateRangeFilter defaultPreset="today" onChange={setRange} />

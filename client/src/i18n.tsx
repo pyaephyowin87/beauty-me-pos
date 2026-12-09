@@ -162,6 +162,10 @@ const STRINGS: Record<string, Entry> = {
   "reports.locationAria": { my: "နေရာ ရွေးရန်", en: "Choose location" },
   "reports.allLocations": { my: "နေရာအားလုံး", en: "All locations" },
   "reports.loading": { my: "တွက်နေပါတယ်…", en: "Loading…" },
+  "reports.noneAllowed": {
+    my: "ဒီ role အတွက် ကြည့်ခွင့်ရှိတဲ့ Report မရှိသေးပါ — Admin ကို Roles editor မှာ report တွေ tick လုပ်ခိုင်းပါ",
+    en: "No reports are allowed for this role yet — ask Admin to tick reports in the Roles editor",
+  },
   "reports.noSalesPeriod": { my: "ဒီကာလမှာ အရောင်း မရှိသေးပါ", en: "No sales in this period" },
   "reports.noInvoicePeriod": { my: "ဒီကာလမှာ ဘောင်ချာ မရှိသေးပါ", en: "No invoices in this period" },
   "reports.searchAria": { my: "Profit breakdown ထဲမှာ ရှာရန်", en: "Search in the profit breakdown" },
@@ -277,9 +281,12 @@ const STRINGS: Record<string, Entry> = {
   "set.logoAlt": { my: "ဆိုင် logo", en: "Shop logo" },
   "set.saved": { my: "သိမ်းပြီးပါပြီ ✓", en: "Saved ✓" },
   "set.locations": { my: "Business Locations — နေရာများ", en: "Business Locations" },
+  // {count} / {names} are filled from the live registry in
+  // SettingsScreen (LocationsSection) so the note always matches
+  // the table below it.
   "set.locationsNote": {
-    my: "အခု location ၃ ခုပဲ ရှိပါတယ် — Retail (သုဝဏ္ဏ ဆိုင်)၊ Wholesale၊ Warehouse။ နောက်ထပ် လိုအပ်ရင် ဒီနေရာကနေပဲ အသစ် ထည့်လို့ ရပါတယ်။",
-    en: "There are 3 locations for now — Retail (the Thuwana shop), Wholesale and Warehouse. Add more here whenever they are needed.",
+    my: "အခု location {count} ခု ရှိပါတယ် — {names}။ နောက်ထပ် လိုအပ်ရင် ဒီနေရာကနေပဲ အသစ် ထည့်လို့ ရပါတယ်။",
+    en: "There are {count} locations now — {names}. Add more here whenever they are needed.",
   },
   "set.locName": { my: "Location နာမည်", en: "Location name" },
   "set.locKind": { my: "အမျိုးအစား", en: "Type" },

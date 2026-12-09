@@ -25,9 +25,10 @@ const saveBtnCls =
  * Source), Invoice Settings, Receipt
  * Printers. Tax Rates /
  * Barcode Settings / Notification Templates / Payment Accounts are
- * deliberately NOT here (not used by this POS). Locations: exactly
- * three for now (Retail = Thuwana shop, Wholesale, Warehouse — Tamwe
- * is closed and is not a location), addable later from this screen. */
+ * deliberately NOT here (not used by this POS). Locations: four
+ * seeded (Retail = Thuwana shop, Wholesale, Warehouse, MLM Warehouse
+ * stock-only — Tamwe is closed and is not a location), addable later
+ * from this screen. */
 export function SettingsScreen() {
   const { settings } = useLocations();
   const { t } = useLang();
@@ -272,13 +273,23 @@ function BusinessSection() {
 
 function LocationsSection() {
   const { allLocations } = useLocations();
-  const { t } = useLang();
+  const { t, lang } = useLang();
   const [editingId, setEditingId] = useState<number | null>(null);
+  // Intro count + list come from the registry itself, so the note
+  // always matches the table (it used to hard-code "၃ ခု — Retail,
+  // Wholesale, Warehouse" and stayed wrong after MLM was added).
+  const count =
+    lang === "my"
+      ? String(allLocations.length).replace(/[0-9]/g, (d) => "၀၁၂၃၄၅၆၇၈၉"[Number(d)] ?? d)
+      : num(allLocations.length);
+  const locationsNote = t("set.locationsNote")
+    .replace("{count}", count)
+    .replace("{names}", allLocations.map((loc) => loc.name).join(", "));
 
   return (
     <section className={cardCls} aria-label={t("set.locations")}>
       <h2 className="text-base font-extrabold text-[var(--text)]">{t("set.locations")}</h2>
-      <p className="mt-1 text-sm text-[var(--dim)]">{t("set.locationsNote")}</p>
+      <p className="mt-1 text-sm text-[var(--dim)]">{locationsNote}</p>
       <DataTable ariaLabel={t("set.locations")} minWidth={820}>
         <thead><tr><Th>{t("set.locName")}</Th><Th>{t("set.locKind")}</Th><Th>{t("set.locLayout")}</Th><Th>Status</Th><Th numeric>{t("set.locStock")}</Th><Th numeric>{t("set.locSales")}</Th><Th>Action</Th></tr></thead>
         <tbody>

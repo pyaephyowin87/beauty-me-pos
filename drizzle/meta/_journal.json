@@ -190,6 +190,13 @@
       "when": 1796811603338,
       "tag": "0027_add_discount_type_and_value",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1796824649469,
+      "tag": "0028_seed_mlm_warehouse_location",
+      "breakpoints": true
     }
   ]
 }

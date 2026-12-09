@@ -510,7 +510,10 @@ const PERMISSION_SECTIONS: {
       { key: "stock.transfer", label: "Stock ရွှေ့ရန်" },
       { key: "stock.transfer_receive", label: "Transfer လက်ခံရန် (Receive Confirm)" },
       { key: "stock.adjustment", label: "Stock Adjustment လုပ်ရန်" },
-      { key: "stock.report", label: "Stock / Expiry report ကြည့်ရန်" },
+      // No stock.report toggle (Pyae, 2026-12-09): the old combined
+      // Stock/Expiry report key is retired — each report has its own
+      // reports.* checkbox below; stored stock.report grants are
+      // converted once by ensureSeedRoles.
     ],
   },
   {
@@ -555,8 +558,25 @@ const PERMISSION_SECTIONS: {
     section: "reports",
     label: "Report",
     keys: [
-      { key: "reports.view", label: "Report ကြည့်ရန်" },
-      { key: "reports.profit", label: "Profit & Loss ကြည့်ရန်" },
+      // reports.view opens the Reports tab at all; each report below
+      // is its own checkbox (Pyae, 2026-12-09 — "report လဲ setting မှာ
+      // ဘယ် report ပဲ ကြည့်လို့ရမယ်ဆိုတာ ထည့်ရင်ကောင်းမလား"): the
+      // dropdown lists only ticked reports and the server refuses a
+      // report whose key the login's role does not hold.
+      { key: "reports.view", label: "Report section ဝင်ရန်" },
+      { key: "reports.profit", label: "Profit & Loss Report ကြည့်ရန်" },
+      { key: "reports.purchase_sale", label: "Purchase & Sale Report ကြည့်ရန်" },
+      { key: "reports.stock", label: "Stock Report ကြည့်ရန်" },
+      { key: "reports.stock_expiry", label: "Stock Expiry Report ကြည့်ရန်" },
+      { key: "reports.stock_adjustment", label: "Stock Adjustment Report ကြည့်ရန်" },
+      { key: "reports.trending", label: "Trending Products Report ကြည့်ရန်" },
+      { key: "reports.product_sell", label: "Product Sell Report ကြည့်ရန်" },
+      { key: "reports.product_purchase", label: "Product Purchase Report ကြည့်ရန်" },
+      { key: "reports.purchase_payment", label: "Purchase Payment Report ကြည့်ရန်" },
+      { key: "reports.sell_payment", label: "Sell Payment Report ကြည့်ရန်" },
+      { key: "reports.supplier_customer", label: "Supplier & Customer Report ကြည့်ရန်" },
+      { key: "reports.activity", label: "Activity Log ကြည့်ရန်" },
+      { key: "reports.expense", label: "Expense Report ကြည့်ရန်" },
     ],
   },
   {
@@ -601,11 +621,45 @@ const ALL_PERMISSION_KEYS = new Set(
   PERMISSION_SECTIONS.flatMap((s) => s.keys.map((k) => k.key)),
 );
 
+/** The 13 reports and the permission key that opens each one (Pyae,
+ * 2026-12-09): report actions take the report id being viewed and
+ * refuse unless the login's role holds reports.view (the tab gate)
+ * AND that report's own key. The client dropdown filters by the
+ * same keys. */
+const REPORT_PERMISSION_BY_ID: Record<string, { key: string; label: string }> = {
+  pnl: { key: "reports.profit", label: "Profit & Loss Report" },
+  purchaseSale: { key: "reports.purchase_sale", label: "Purchase & Sale Report" },
+  stock: { key: "reports.stock", label: "Stock Report" },
+  expiry: { key: "reports.stock_expiry", label: "Stock Expiry Report" },
+  adjustment: { key: "reports.stock_adjustment", label: "Stock Adjustment Report" },
+  trending: { key: "reports.trending", label: "Trending Products Report" },
+  productSell: { key: "reports.product_sell", label: "Product Sell Report" },
+  productPurchase: { key: "reports.product_purchase", label: "Product Purchase Report" },
+  purchasePayment: { key: "reports.purchase_payment", label: "Purchase Payment Report" },
+  sellPayment: { key: "reports.sell_payment", label: "Sell Payment Report" },
+  supplierCustomer: { key: "reports.supplier_customer", label: "Supplier & Customer Report" },
+  expense: { key: "reports.expense", label: "Expense Report" },
+  activity: { key: "reports.activity", label: "Activity Log" },
+};
+
+/** Default report grants (Pyae, 2026-12-09): Manager and Stock Keeper
+ * see only the three stock reports (the old Admin2 pattern); Account
+ * sees only Sell Payment + Expense. Admin holds every key. Applied
+ * to the seed roles and reconciled once into stored roles; Pyae can
+ * tick more per role in the Roles editor afterwards. */
+const STOCK_REPORT_PERMISSIONS = [
+  "reports.stock",
+  "reports.stock_expiry",
+  "reports.stock_adjustment",
+];
+const ACCOUNT_REPORT_PERMISSIONS = ["reports.sell_payment", "reports.expense"];
+
 const BUILTIN_ADMIN_NAME = "Admin";
 
 /** Manager's exact permission set (Pyae, 2026-12-09 — "ဒါပဲရတော့မယ်
  * manager က", confirmed against his screenshot of the role he had just
- * trimmed himself: 10 permissions). Everything else is Admin-only in
+ * trimmed himself: 10 permissions; the retired stock.report key is
+ * now the three stock-report keys, so 12). Everything else is Admin-only in
  * practice: no cost/profit view, no Purchase, no voucher void, no
  * transfer approval, no user/role management, no Settings. */
 const MANAGER_PERMISSIONS = [
@@ -613,17 +667,17 @@ const MANAGER_PERMISSIONS = [
   "sell.add",
   "stock.view",
   "stock.transfer",
-  "stock.report",
   "expense.manage",
   "reports.view",
+  ...STOCK_REPORT_PERMISSIONS,
   "customers.view",
   "customers.add",
   "customers.edit",
 ];
 const MANAGER_DESCRIPTION =
-  "ရောင်း / stock / expense / report / customer ပဲ ရတယ် (ခွင့်ပြုချက် ၁၀ ခု) — အရင်းဈေး·အမြတ် မမြင်ရ၊ Purchase လုပ်မရ၊ ဘောင်ချာ ပယ်ဖျက်မရ၊ Transfer approve လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ (အဲ့ဒါတွေ Admin ပဲ)";
+  "ရောင်း / stock / expense / customer နဲ့ Stock Report ၃ ခုပဲ ရတယ် (ခွင့်ပြုချက် ၁၂ ခု) — အရင်းဈေး·အမြတ် မမြင်ရ၊ Purchase လုပ်မရ၊ ဘောင်ချာ ပယ်ဖျက်မရ၊ Transfer approve လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ (အဲ့ဒါတွေ Admin ပဲ)";
 const STOCK_KEEPER_DESCRIPTION =
-  "ဂိုဒေါင်/stock တာဝန်ခံ — stock ကြည့်/ရွှေ့/လက်ခံ နဲ့ stock report ပဲ၊ Purchase လုပ်မရ (Admin ပဲ)";
+  "ဂိုဒေါင်/stock တာဝန်ခံ — stock ကြည့်/ရွှေ့/လက်ခံ နဲ့ Stock Report ၃ ခုပဲ၊ Purchase လုပ်မရ (Admin ပဲ)";
 
 /** Account's exact permission set (Pyae, 2026-12-09 — "account အတွက်
  * role တခု … payment, stationary, expense တွေ လုပ်ဖို့", corrected
@@ -648,10 +702,11 @@ const ACCOUNT_PERMISSIONS = [
   "stationery.manage",
   "expense.manage",
   "reports.view",
+  ...ACCOUNT_REPORT_PERMISSIONS,
   "customers.view",
 ];
 const ACCOUNT_DESCRIPTION =
-  "စာရင်းကိုင် — အရောင်း Payment၊ Stationery (ထုတ်/ဝယ်/ရေတွက်/ပစ္စည်း စီမံ) နဲ့ Expense ပဲ ရတယ် (ခွင့်ပြုချက် ၉ ခု) — အဝယ် Payment က Admin ပဲ၊ Purchase ကြည့်မရ၊ ရောင်းမရ၊ ဘောင်ချာ ပြင်/ပယ်ဖျက်မရ၊ အရင်းဈေး·အမြတ် မမြင်ရ၊ Transfer လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ";
+  "စာရင်းကိုင် — အရောင်း Payment၊ Stationery (ထုတ်/ဝယ်/ရေတွက်/ပစ္စည်း စီမံ)၊ Expense နဲ့ Sell Payment / Expense Report ပဲ ရတယ် (ခွင့်ပြုချက် ၁၁ ခု) — အဝယ် Payment က Admin ပဲ၊ Purchase ကြည့်မရ၊ ရောင်းမရ၊ ဘောင်ချာ ပြင်/ပယ်ဖျက်မရ၊ အရင်းဈေး·အမြတ် မမြင်ရ၊ Transfer လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ";
 
 /** Starter roles, seeded once when the roles table is empty. Admin-only
  * rule (Pyae, 2026-12-09): except for Admin, nobody sees cost prices /
@@ -683,7 +738,8 @@ const SEED_ROLES: { name: string; description: string; permissions: string[] }[]
       "stock.view",
       "stock.transfer",
       "stock.transfer_receive",
-      "stock.report",
+      "reports.view",
+      ...STOCK_REPORT_PERMISSIONS,
       "products.view",
       "suppliers.view",
     ],
@@ -703,11 +759,15 @@ const SEED_ROLES: { name: string; description: string; permissions: string[] }[]
 function parsePermissions(raw: string): string[] {
   try {
     const v = JSON.parse(raw) as unknown;
-    // "sell.void" is retired (2026-12-09, voucher void is Admin-login
-    // only) — drop it from stored roles so counts/summaries stay true
-    // and re-saving an old role never sends the dead key back.
+    // "sell.void" (voucher void is Admin-login only) and "stock.report"
+    // (split into per-report reports.* keys) are retired 2026-12-09 —
+    // drop them from stored roles so counts/summaries stay true and
+    // re-saving an old role never sends a dead key back.
     return Array.isArray(v)
-      ? v.filter((x): x is string => typeof x === "string" && x !== "sell.void")
+      ? v.filter(
+          (x): x is string =>
+            typeof x === "string" && x !== "sell.void" && x !== "stock.report",
+        )
       : [];
   } catch {
     return [];
@@ -740,6 +800,15 @@ const ADMIN_ONLY_ROLES_FLAG = "roles_admin_only_2026_12_09";
  * Roles editor. */
 const ACCOUNT_ROLE_FLAG = "role_account_added_2026_12_09";
 
+/** One-time flag for per-report permissions (Pyae, 2026-12-09): stored
+ * roles get the default report grants reconciled ONCE — Manager and
+ * Stock Keeper to the three stock reports, Account to Sell Payment +
+ * Expense, Admin to every key, any other role's retired stock.report
+ * converted to reports.view + Stock + Stock Expiry (its old meaning)
+ * — without touching any other permission. The flag then stops this
+ * from ever overriding a later Roles-editor change. */
+const REPORT_PERMISSIONS_FLAG = "roles_report_permissions_2026_12_09";
+
 async function setRoleFlag(ctx: Ctx, key: string): Promise<void> {
   const db = ctx.db<typeof schema>();
   await db
@@ -771,6 +840,7 @@ async function ensureSeedRoles(ctx: Ctx): Promise<void> {
     // they never run against later Roles-editor edits/deletes.
     await setRoleFlag(ctx, ADMIN_ONLY_ROLES_FLAG);
     await setRoleFlag(ctx, ACCOUNT_ROLE_FLAG);
+    await setRoleFlag(ctx, REPORT_PERMISSIONS_FLAG);
     return;
   }
   // Backfill (2026-12-02): roles stored before the Expense section
@@ -851,6 +921,66 @@ async function ensureSeedRoles(ctx: Ctx): Promise<void> {
       })
       .onConflictDoNothing({ target: schema.roles.name });
     await setRoleFlag(ctx, ACCOUNT_ROLE_FLAG);
+  }
+  // One-time per-report permission reconcile (Pyae, 2026-12-09): the
+  // stored roles predate the per-report checkboxes, so Manager saw
+  // all 13 reports in the dropdown. Set each named role's report
+  // keys to its default grant (Admin all; Manager / Stock Keeper the
+  // three stock reports; Account Sell Payment + Expense), convert a
+  // custom role's retired stock.report to what it used to mean
+  // (Reports tab + Stock + Stock Expiry), and leave every other
+  // permission exactly as stored. Runs once — afterwards Pyae ticks
+  // reports per role in the Roles editor and it sticks.
+  const [reportFlag] = await db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, REPORT_PERMISSIONS_FLAG))
+    .limit(1);
+  if (!reportFlag) {
+    const rows = await db.select().from(schema.roles);
+    for (const r of rows) {
+      let raw: unknown = [];
+      try {
+        raw = JSON.parse(r.permissions) as unknown;
+      } catch {
+        raw = [];
+      }
+      const hadStockReport = Array.isArray(raw) && raw.includes("stock.report");
+      let perms = parsePermissions(r.permissions);
+      let description = r.description;
+      if (r.name === BUILTIN_ADMIN_NAME) {
+        perms = [...ALL_PERMISSION_KEYS];
+      } else if (r.name === "Manager" || r.name === "Stock Keeper") {
+        perms = [
+          ...perms.filter((k) => !k.startsWith("reports.")),
+          "reports.view",
+          ...STOCK_REPORT_PERMISSIONS,
+        ];
+        if (r.name === "Manager" && description.includes("၁၀ ခု"))
+          description = MANAGER_DESCRIPTION;
+      } else if (r.name === "Account") {
+        perms = [
+          ...perms.filter((k) => !k.startsWith("reports.")),
+          "reports.view",
+          ...ACCOUNT_REPORT_PERMISSIONS,
+        ];
+        if (description.includes("၉ ခု")) description = ACCOUNT_DESCRIPTION;
+      } else if (hadStockReport) {
+        for (const k of ["reports.view", "reports.stock", "reports.stock_expiry"])
+          if (!perms.includes(k)) perms.push(k);
+      } else {
+        continue;
+      }
+      await db
+        .update(schema.roles)
+        .set({
+          permissions: JSON.stringify([...new Set(perms)]),
+          description,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.roles.id, r.id));
+    }
+    await setRoleFlag(ctx, REPORT_PERMISSIONS_FLAG);
   }
 }
 
@@ -1158,39 +1288,64 @@ async function requireAdminLogin(
  * viewerIsAdmin. Used by updateSale (sell.edit) and, through
  * requirePermission, by the payment actions (sell.payment /
  * purchase.payment / suppliers.pay). */
-async function viewerHasPermission(
+async function viewerPermissions(
   ctx: Ctx,
   auth: ViewerAuth,
-  key: string,
-): Promise<boolean> {
+): Promise<Set<string>> {
   const db = ctx.db<typeof schema>();
   const count = await db
     .select({ c: sql<number>`count(*)` })
     .from(schema.staffUsers);
-  if ((count[0]?.c ?? 0) === 0) return true; // setup mode — no users yet
-  // Run the one-time Admin-only role trim before judging the login's
-  // role, so a stored Manager/Stock Keeper purchase grant closes on
-  // the first gated call after deploy — not only when Users is opened.
+  if ((count[0]?.c ?? 0) === 0) return new Set(ALL_PERMISSION_KEYS); // setup mode
+  // Run the one-time role reconciliations before judging the login's
+  // role, so stored-role trims/grants apply on the first gated call
+  // after deploy — not only when Users is opened.
   await ensureSeedRoles(ctx);
-  if (!auth) return false;
+  if (!auth) return new Set();
   const [u] = await db
     .select()
     .from(schema.staffUsers)
     .where(eq(schema.staffUsers.phone, auth.phone))
     .limit(1);
-  if (!u || !u.isActive || !u.allowLogin) return false;
+  if (!u || !u.isActive || !u.allowLogin) return new Set();
   const stored = auth.kind === "pin" ? u.pinHash : u.passwordHash;
-  if (!stored) return false;
-  if (!(await verifySecret(auth.secret, stored))) return false;
-  if (!u.roleId) return false;
+  if (!stored) return new Set();
+  if (!(await verifySecret(auth.secret, stored))) return new Set();
+  if (!u.roleId) return new Set();
   const [role] = await db
     .select()
     .from(schema.roles)
     .where(eq(schema.roles.id, u.roleId))
     .limit(1);
-  if (!role) return false;
-  if (role.name === BUILTIN_ADMIN_NAME) return true;
-  return parsePermissions(role.permissions).includes(key);
+  if (!role) return new Set();
+  if (role.name === BUILTIN_ADMIN_NAME) return new Set(ALL_PERMISSION_KEYS);
+  return new Set(parsePermissions(role.permissions));
+}
+
+async function viewerHasPermission(
+  ctx: Ctx,
+  auth: ViewerAuth,
+  key: string,
+): Promise<boolean> {
+  return (await viewerPermissions(ctx, auth)).has(key);
+}
+
+/** Per-report gate (Pyae, 2026-12-09): viewing a report needs BOTH
+ * reports.view (the Reports tab gate) and that report's own key.
+ * Returns the login's full permission set so a multi-report action
+ * (getReportsHub) can also blank the sections it may not show. */
+async function requireReportPermission(
+  ctx: Ctx,
+  auth: ViewerAuth,
+  reportId: string,
+): Promise<Set<string>> {
+  const entry = REPORT_PERMISSION_BY_ID[reportId];
+  const perms = await viewerPermissions(ctx, auth);
+  if (!entry || !perms.has("reports.view") || !perms.has(entry.key))
+    throw new Error(
+      `${entry?.label ?? "Report"} ကြည့်ခွင့် မရှိပါ — reports.view နဲ့ ${entry?.key ?? "report"} permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)`,
+    );
+  return perms;
 }
 
 /** Throws the standard Burmese refusal when the login in viewerAuth
@@ -1454,11 +1609,15 @@ function planCustomerImport(rows: CustomerImportRow[]): {
 //
 // The Settings tab's storage: business profile / receipt footer / paper
 // size in app_settings (key/value), and the location REGISTRY in
-// business_locations — exactly three locations today (retail /
-// wholesale / warehouse; Retail = the Thuwana shop, Tamwe is closed and
-// is not a location), with room to add more later from Settings. The
-// registry seeds itself once from the built-ins (migration 0015 also
-// seeds it; ensureLocations covers databases created either way).
+// business_locations — four seeded locations (retail / wholesale /
+// warehouse / mlm_warehouse; Retail = the Thuwana shop, Tamwe is closed
+// and is not a location; MLM Warehouse is the Mawlamyine stock-only
+// leg, seeded 2026-12-09 so a fresh database carries it without an
+// Admin adding it by hand), with room to add more later from Settings.
+// The registry seeds itself once from the built-ins (migration 0015
+// seeds the first three and 0028 adds MLM Warehouse with INSERT OR
+// IGNORE, so an already-saved MLM row is never touched;
+// ensureLocations covers databases created either way).
 
 type LocationRow = typeof schema.businessLocations.$inferSelect;
 
@@ -1472,6 +1631,7 @@ const BUILTIN_LOCATIONS: {
   { code: "retail", name: "Retail", kind: "sale", invoiceLayout: "retail", sortOrder: 1 },
   { code: "wholesale", name: "Wholesale", kind: "sale", invoiceLayout: "wholesale", sortOrder: 2 },
   { code: "warehouse", name: "Warehouse", kind: "stock", invoiceLayout: "retail", sortOrder: 3 },
+  { code: "mlm_warehouse", name: "MLM Warehouse", kind: "stock", invoiceLayout: "retail", sortOrder: 4 },
 ];
 
 async function ensureLocations(ctx: Ctx): Promise<LocationRow[]> {
@@ -5203,6 +5363,10 @@ export const Actions = {
       limit: z.number().int().positive().max(500).default(50),
       fromMs: z.number().int().min(0).optional(),
       toMs: z.number().int().min(0).optional(),
+      // Set only by the Reports screen ("adjustment"): then the login
+      // must hold reports.view + reports.stock_adjustment. The
+      // Adjustment screen omits it and is not report-gated.
+      report: z.literal("adjustment").optional(),
       viewerAuth,
     }),
     response: z.object({
@@ -5237,6 +5401,7 @@ export const Actions = {
       ),
     }),
     async handler(ctx, args) {
+      if (args.report) await requireReportPermission(ctx, args.viewerAuth, args.report);
       const db = ctx.db<typeof schema>();
       const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
       const dateConds = [
@@ -7075,6 +7240,10 @@ export const Actions = {
       "Returns every live batch grouped by product/option and location (FIFO order within each location), plus expired, expiring-within-90-days and low-stock alerts and the stock value per location. Batch cost prices and the stock values (which are cost-based) are Admin-view only: null (with canViewCost false) unless viewerAuth verifies as an Admin-role login; quantities and expiry stay visible to staff.",
     request: z.object({
       today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      // Set only by the Reports screen ("stock" / "expiry"): then the
+      // login must hold reports.view + that report's own key. The
+      // Stock and MLM screens omit it and are not report-gated.
+      report: z.enum(["stock", "expiry"]).optional(),
       viewerAuth,
     }),
     response: z.object({
@@ -7114,6 +7283,7 @@ export const Actions = {
       stockValueByLocation: z.record(z.string(), z.number()),
     }),
     async handler(ctx, args) {
+      if (args.report) await requireReportPermission(ctx, args.viewerAuth, args.report);
       const db = ctx.db<typeof schema>();
       const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
       const catalog = await loadCatalog(ctx);
@@ -7517,7 +7687,7 @@ export const Actions = {
 
   getSettings: defineAction({
     description:
-      "Everything the Settings tab and the printouts need (Pyae, 2026-12-02): the business profile (name / address / phone / hours / logo URL — defaults are the values the receipt used to hard-code), the receipt footer text, the receipt paper size, the voucher number format (read-only info), the Shipping Details dropdown list (delivery methods for the Sell screen), the Messenger Page list (voucher Source picker), and the Business Locations registry — exactly three locations today (retail / wholesale / warehouse; Retail is the Thuwana shop — Tamwe is closed and is not a location), each with its kind (sale / stock), its invoice layout, live stock qty and lifetime sale count. canEdit says whether this login may change settings (settings.access permission; Admin always). Open to every login because receipts print the business profile for all staff.",
+      "Everything the Settings tab and the printouts need (Pyae, 2026-12-02): the business profile (name / address / phone / hours / logo URL — defaults are the values the receipt used to hard-code), the receipt footer text, the receipt paper size, the voucher number format (read-only info), the Shipping Details dropdown list (delivery methods for the Sell screen), the Messenger Page list (voucher Source picker), and the Business Locations registry — four seeded locations (retail / wholesale / warehouse / mlm_warehouse; Retail is the Thuwana shop — Tamwe is closed and is not a location; MLM Warehouse is stock-only), plus any Admin added later, each with its kind (sale / stock), its invoice layout, live stock qty and lifetime sale count. canEdit says whether this login may change settings (settings.access permission; Admin always). Open to every login because receipts print the business profile for all staff.",
     request: z.object({ viewerAuth }),
     response: z.object({
       businessName: z.string(),
@@ -7761,7 +7931,7 @@ export const Actions = {
 
   addLocation: defineAction({
     description:
-      "Adds a NEW business location to the registry (Settings → Business Locations — Pyae, 2026-12-02: three locations for now, more addable when needed). kind 'sale' = a selling counter (appears in the Sell location dropdown, priced like Retail unless it is Wholesale); kind 'stock' = stock-only (purchase in / transfer / adjustment, no selling). The code is generated from the name and stays fixed afterwards; the name can be renamed later. Permission-gated: settings.access.",
+      "Adds a NEW business location to the registry (Settings → Business Locations — Pyae, 2026-12-02; four locations are seeded, more addable when needed). kind 'sale' = a selling counter (appears in the Sell location dropdown, priced like Retail unless it is Wholesale); kind 'stock' = stock-only (purchase in / transfer / adjustment, no selling). The code is generated from the name and stays fixed afterwards; the name can be renamed later. Permission-gated: settings.access.",
     request: z.object({
       name: z.string().trim().min(1).max(100),
       kind: z.enum(["sale", "stock"]),
@@ -7877,11 +8047,14 @@ export const Actions = {
 
   getReport: defineAction({
     description:
-      "Profit & Loss for a period (Pyae, 2026-12-02 — the UltimatePOS P&L sample, steered): Total Sales, Closing stock at purchase price (current live batches valued at batch cost; the sale-price value rides along), COGS from the FIFO batch costs actually deducted (never opening + purchases − closing), Gross Profit, then Net Profit = Gross − Total Expense (ALL expense rows in the period, any category) − Total Payroll (null while no HRM/payroll source exists — the line is hidden, never shown as 0) + Stock Adjustment net (negative changes are the adjustment loss). Deliberately NO Tax / Sell Return / Purchase Return / round-off / customer-reward / Stock Recovered lines — those flows do not exist in this POS. Profit-by breakdowns: products, categories, brands, locations, invoice (voucher), date, weekday, customer and Source (channel + Messenger Page; legacy vouchers group under empty channel) (NO service-staff breakdown — no commission tracking). Optionally filtered to one sale location (closing stock and adjustments follow the same location). Every COGS / profit / cost-valued figure is Admin-view only: null (with canViewProfit false) unless viewerAuth verifies as an Admin-role login; revenue and expense totals stay visible to staff.",
+      "Profit & Loss for a period (Pyae, 2026-12-02 — the UltimatePOS P&L sample, steered): Total Sales, Closing stock at purchase price (current live batches valued at batch cost; the sale-price value rides along), COGS from the FIFO batch costs actually deducted (never opening + purchases − closing), Gross Profit, then Net Profit = Gross − Total Expense (ALL expense rows in the period, any category) − Total Payroll (null while no HRM/payroll source exists — the line is hidden, never shown as 0) + Stock Adjustment net (negative changes are the adjustment loss). Deliberately NO Tax / Sell Return / Purchase Return / round-off / customer-reward / Stock Recovered lines — those flows do not exist in this POS. Profit-by breakdowns: products, categories, brands, locations, invoice (voucher), date, weekday, customer and Source (channel + Messenger Page; legacy vouchers group under empty channel) (NO service-staff breakdown — no commission tracking). Optionally filtered to one sale location (closing stock and adjustments follow the same location). Every COGS / profit / cost-valued figure is Admin-view only: null (with canViewProfit false) unless viewerAuth verifies as an Admin-role login; revenue and expense totals stay visible to staff. Per-report permission-gated (2026-12-09): `report` names the report being viewed (pnl / purchaseSale / trending / productSell) and the login must hold reports.view + that report's own key (pnl = reports.profit) or the call is refused.",
     request: z.object({
       fromMs: z.number().int().min(0),
       toMs: z.number().int().min(0),
       location: saleLocation.optional(),
+      // Which report is being viewed — the login must hold
+      // reports.view + that report's own key (pnl = reports.profit).
+      report: z.enum(["pnl", "purchaseSale", "trending", "productSell"]),
       viewerAuth,
     }),
     response: z.object({
@@ -7974,6 +8147,7 @@ export const Actions = {
       ),
     }),
     async handler(ctx, args) {
+      await requireReportPermission(ctx, args.viewerAuth, args.report);
       const db = ctx.db<typeof schema>();
       const conds = [
         gte(schema.sales.createdAt, new Date(args.fromMs)),
@@ -8266,11 +8440,24 @@ export const Actions = {
 
   getReportsHub: defineAction({
     description:
-      "Data for the Reports hub beyond the P&L (Pyae, 2026-12-02 — the approved 13-report restructure): Purchase & Sale period totals, Product Purchase aggregation, Purchase Payment Report (per-purchase payments + supplier-level payments — together they are all the money paid out to suppliers in the period, each counted once), Sell Payment Report (counter receipts at sale time + recorded due payments — all money received from customers in the period), Supplier & Customer Report (every supplier's computed due/advance and every customer's lifetime spend + current outstanding due; totals match the Home screen's due figures), Expense Report (ALL expense rows in the period grouped by category — future expense categories flow in automatically), and the Activity Log (voucher activities in the period, newest first). Cost-valued fields are Admin-view only (null for staff logins); money due / paid totals are operational and stay visible.",
+      "Data for the Reports hub beyond the P&L (Pyae, 2026-12-02 — the approved 13-report restructure): Purchase & Sale period totals, Product Purchase aggregation, Purchase Payment Report (per-purchase payments + supplier-level payments — together they are all the money paid out to suppliers in the period, each counted once), Sell Payment Report (counter receipts at sale time + recorded due payments — all money received from customers in the period), Supplier & Customer Report (every supplier's computed due/advance and every customer's lifetime spend + current outstanding due; totals match the Home screen's due figures), Expense Report (ALL expense rows in the period grouped by category — future expense categories flow in automatically), and the Activity Log (voucher activities in the period, newest first). Cost-valued fields are Admin-view only (null for staff logins); money due / paid totals are operational and stay visible. Per-report permission-gated (2026-12-09): `report` names the report being viewed and the login must hold reports.view + that report's own key or the call is refused; sections for reports the role may not view come back blanked.",
     request: z.object({
       fromMs: z.number().int().min(0),
       toMs: z.number().int().min(0),
       location: saleLocation.optional(),
+      // Which report is being viewed — the login must hold
+      // reports.view + that report's own key, and every other
+      // section comes back blanked (zeros / empty) so one report's
+      // grant never leaks another report's data in the payload.
+      report: z.enum([
+        "purchaseSale",
+        "productPurchase",
+        "purchasePayment",
+        "sellPayment",
+        "supplierCustomer",
+        "expense",
+        "activity",
+      ]),
       viewerAuth,
     }),
     response: z.object({
@@ -8382,6 +8569,7 @@ export const Actions = {
       ),
     }),
     async handler(ctx, args) {
+      const reportPerms = await requireReportPermission(ctx, args.viewerAuth, args.report);
       const db = ctx.db<typeof schema>();
       const canViewProfit = await viewerIsAdmin(ctx, args.viewerAuth);
       const from = new Date(args.fromMs);
@@ -8743,55 +8931,79 @@ export const Actions = {
           createdAt: a.createdAt.toISOString(),
         }));
 
+      // Sections the login's role may not view come back blanked, so
+      // holding one report's key never exposes another report's data.
+      const canSection = (id: string) =>
+        reportPerms.has(REPORT_PERMISSION_BY_ID[id]?.key ?? "");
       return {
         canViewProfit,
-        purchaseSale: {
-          purchaseTotal: purRows.reduce((s, p) => s + p.totalCost, 0),
-          purchaseCount: purRows.length,
-          purchaseQty,
-          saleTotal: saleRows.reduce((s, x) => s + x.total, 0),
-          saleVouchers: saleRows.length,
-          saleQty,
-          saleDiscount: saleRows.reduce((s, x) => s + x.discount, 0),
-        },
-        productPurchase: [...prodPurMap.entries()]
-          .sort((a, b) => b[1].qty - a[1].qty)
-          .slice(0, 100)
-          .map(([name, v]) => ({ name, qty: v.qty, cost: mask(v.cost) })),
-        purchasePayments: {
-          total: ppTotal,
-          count: ppRows.length + spRows.length,
-          byMethod: [...ppMethod.entries()].map(([method, v]) => ({ method, ...v })),
-          rows: ppOut,
-        },
-        sellPayments: {
-          total: sellTotal,
-          count: sellCount,
-          byMethod: [...sellMethod.entries()].map(([method, v]) => ({ method, ...v })),
-          rows: sellOut,
-        },
-        supplierCustomer: {
-          totalSupplierDue,
-          totalCustomerDue,
-          suppliers: suppliersOut,
-          customers: customersOut,
-        },
-        expenses: {
-          total: expRows.reduce((s, e) => s + e.amount, 0),
-          count: expRows.length,
-          byCategory: [...expCat.entries()].map(([category, v]) => ({ category, ...v })),
-          rows: expRows.slice(0, 200).map((e) => ({
-            id: e.id,
-            category: e.category,
-            amount: e.amount,
-            method: e.method,
-            date: expenseDay(e),
-            note: e.note,
-            transferRef: e.transferId ? (transferRefById.get(e.transferId) ?? "") : "",
-            createdAt: e.createdAt.toISOString(),
-          })),
-        },
-        activities,
+        purchaseSale: canSection("purchaseSale")
+          ? {
+              purchaseTotal: purRows.reduce((s, p) => s + p.totalCost, 0),
+              purchaseCount: purRows.length,
+              purchaseQty,
+              saleTotal: saleRows.reduce((s, x) => s + x.total, 0),
+              saleVouchers: saleRows.length,
+              saleQty,
+              saleDiscount: saleRows.reduce((s, x) => s + x.discount, 0),
+            }
+          : {
+              purchaseTotal: 0,
+              purchaseCount: 0,
+              purchaseQty: 0,
+              saleTotal: 0,
+              saleVouchers: 0,
+              saleQty: 0,
+              saleDiscount: 0,
+            },
+        productPurchase: canSection("productPurchase")
+          ? [...prodPurMap.entries()]
+              .sort((a, b) => b[1].qty - a[1].qty)
+              .slice(0, 100)
+              .map(([name, v]) => ({ name, qty: v.qty, cost: mask(v.cost) }))
+          : [],
+        purchasePayments: canSection("purchasePayment")
+          ? {
+              total: ppTotal,
+              count: ppRows.length + spRows.length,
+              byMethod: [...ppMethod.entries()].map(([method, v]) => ({ method, ...v })),
+              rows: ppOut,
+            }
+          : { total: 0, count: 0, byMethod: [], rows: [] },
+        sellPayments: canSection("sellPayment")
+          ? {
+              total: sellTotal,
+              count: sellCount,
+              byMethod: [...sellMethod.entries()].map(([method, v]) => ({ method, ...v })),
+              rows: sellOut,
+            }
+          : { total: 0, count: 0, byMethod: [], rows: [] },
+        supplierCustomer: canSection("supplierCustomer")
+          ? {
+              totalSupplierDue,
+              totalCustomerDue,
+              suppliers: suppliersOut,
+              customers: customersOut,
+            }
+          : { totalSupplierDue: 0, totalCustomerDue: 0, suppliers: [], customers: [] },
+        expenses: canSection("expense")
+          ? {
+              total: expRows.reduce((s, e) => s + e.amount, 0),
+              count: expRows.length,
+              byCategory: [...expCat.entries()].map(([category, v]) => ({ category, ...v })),
+              rows: expRows.slice(0, 200).map((e) => ({
+                id: e.id,
+                category: e.category,
+                amount: e.amount,
+                method: e.method,
+                date: expenseDay(e),
+                note: e.note,
+                transferRef: e.transferId ? (transferRefById.get(e.transferId) ?? "") : "",
+                createdAt: e.createdAt.toISOString(),
+              })),
+            }
+          : { total: 0, count: 0, byCategory: [], rows: [] },
+        activities: canSection("activity") ? activities : [],
       };
     },
   }),
@@ -9900,7 +10112,7 @@ export const Actions = {
 
   listRoles: defineAction({
     description:
-      "Lists staff roles with their permission keys. On first use (empty roles table) seeds the starter roles — Admin (all permissions), Manager (only its 10 operational permissions), Cashier, Stock Keeper (no Purchase), Wholesale Staff, Account (sale payments + stationery + expenses only, 9 permissions — no selling, no purchase view/payment, no cost/profit). A database seeded before Account existed gets that role inserted once on the first call after deploy (one-time flag, so later Roles-editor edits/deletes stick). Permission-gated (Pyae, 2026-12-09 — user/role management is Admin-only in practice): the login in viewerAuth must hold roles.view, which only the Admin role carries by default; setup mode (no users yet) is open so the first Admin can be created.",
+      "Lists staff roles with their permission keys. On first use (empty roles table) seeds the starter roles — Admin (all permissions), Manager (only its 12 operational permissions, incl. just the three stock reports), Cashier, Stock Keeper (no Purchase), Wholesale Staff, Account (sale payments + stationery + expenses + Sell Payment/Expense reports only, 11 permissions — no selling, no purchase view/payment, no cost/profit). A database seeded before Account existed gets that role inserted once on the first call after deploy (one-time flag, so later Roles-editor edits/deletes stick). Permission-gated (Pyae, 2026-12-09 — user/role management is Admin-only in practice): the login in viewerAuth must hold roles.view, which only the Admin role carries by default; setup mode (no users yet) is open so the first Admin can be created.",
     request: z.object({ viewerAuth }),
     response: z.object({ roles: z.array(roleOut) }),
     async handler(ctx, args) {

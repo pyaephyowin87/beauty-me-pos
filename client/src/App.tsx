@@ -159,7 +159,7 @@ const ICONS: Record<Tab, ReactNode> = {
  * A tab shows only when the login holds at least one of its keys —
  * the section's view permission where one exists (purchase.view,
  * products.view, stock.view, sell.view for the Sales list,
- * reports.view / stock.report, customers.view / suppliers.view for
+ * reports.view, customers.view / suppliers.view for
  * Contacts), otherwise the section's own working permission
  * (sell.add for the POS screen, stock.adjustment, expense.manage,
  * stationery.*). Home is the landing screen for every login (its
@@ -185,7 +185,9 @@ const TAB_ACCESS: Record<Tab, string[] | null> = {
     "stationery.adjust",
     "stationery.manage",
   ],
-  reports: ["reports.view", "stock.report"],
+  // reports.view opens the tab; each report inside has its own
+  // reports.* checkbox (the dropdown lists only ticked reports).
+  reports: ["reports.view"],
   contacts: ["customers.view", "suppliers.view"],
   users: ["users.view", "roles.view"],
   settings: ["settings.access"],

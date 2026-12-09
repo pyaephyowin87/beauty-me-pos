@@ -74,10 +74,12 @@
 // with a quick-add form, so the website can display them without re-entry
 // once the POS and website share one database.
 //
-// Locations (Pyae, 2026-12-02): the shop runs THREE locations for now —
-// "retail" (the Thuwana shop shelf; the Tamwe shop is CLOSED and never
-// existed as a separate location here), "wholesale" (wholesale counter
-// stock) and "warehouse" (back-store) — held in the `business_locations`
+// Locations (Pyae, 2026-12-02; MLM seeded 2026-12-09): the shop runs
+// FOUR seeded locations — "retail" (the Thuwana shop shelf; the Tamwe
+// shop is CLOSED and never existed as a separate location here),
+// "wholesale" (wholesale counter stock), "warehouse" (back-store) and
+// "mlm_warehouse" (MLM Warehouse in Mawlamyine, stock-only) — held in
+// the `business_locations`
 // REGISTRY table so MORE locations can be added later from Settings →
 // Business Locations without a code change. Every batch belongs to
 // exactly one location (by code); a sale is made from a location whose
@@ -87,7 +89,8 @@
 // retail price and an optional wholesale price (0 = fall back to the
 // retail price). Location columns are plain text codes validated
 // against the registry in the actions — the STOCK_LOCATIONS /
-// SALE_LOCATIONS constants below are only the built-in seed set.
+// SALE_LOCATIONS constants below are only the never-deactivatable
+// built-ins (the seed set also carries mlm_warehouse).
 //
 // Settings (Pyae, 2026-12-02): `app_settings` is a key/value store for
 // the Settings tab — business profile (name / address / phone / hours /
@@ -132,12 +135,13 @@ export const appSettings = pgTable("app_settings", {
   value: text("value").notNull().default(""),
 });
 
-/** Business locations registry (Pyae, 2026-12-02): exactly three rows
- * for now (retail / wholesale / warehouse — Retail is the Thuwana shop;
- * Tamwe is closed and is NOT a location). Admin can rename a location,
- * add a new one (kind "sale" = can sell from it, "stock" = stock-only
- * like the warehouse), and pick each location's invoice layout. The
- * three built-ins can be renamed but never deactivated or deleted —
+/** Business locations registry (Pyae, 2026-12-02): seeded with four
+ * rows (retail / wholesale / warehouse / mlm_warehouse — Retail is the
+ * Thuwana shop; Tamwe is closed and is NOT a location; MLM Warehouse is
+ * stock-only). Admin can rename a location, add a new one (kind
+ * "sale" = can sell from it, "stock" = stock-only like the warehouse),
+ * and pick each location's invoice layout. The three built-ins
+ * (STOCK_LOCATIONS) can be renamed but never deactivated or deleted —
  * the sale/stock engine's defaults point at them. */
 export const businessLocations = pgTable("business_locations", {
   id: integer("id").primaryKey().generatedByDefaultAsIdentity(),

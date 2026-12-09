@@ -1,0 +1,150 @@
+// Business locations + shop settings context (Pyae, 2026-12-02).
+//
+// Locations live in the server registry (Settings → Business
+// Locations): retail / wholesale / warehouse (Retail is the Thuwana
+// shop; Tamwe is closed and is NOT a location) plus MLM Warehouse in
+// Mawlamyine (added 2026-12-03 — its own supply-chain leg, Korea →
+// MLM → Yangon, with a dedicated MLM tab since 2026-12-04) — and
+// Admin can add more later. Every screen that offers a location
+// picker or prints a location name reads the registry through
+// `useLocations()` so a renamed or newly added location shows up
+// everywhere without another code change. Until the registry loads,
+// the built-in set stands in with its default names.
+
+import { createContext, useContext, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { api, type ApiResponse } from "./api";
+import { useAuth } from "./auth";
+import { LOCATION_LABELS, LOCATION_LABELS_MM } from "./lib";
+
+export type SettingsData = ApiResponse<typeof api, "getSettings">;
+
+/** Shipping Details defaults (Pyae, 2026-12-09) — stand in until the
+ * Settings list loads; the server holds the same defaults. */
+export const DEFAULT_SHIPPING_METHODS = [
+  "COLLECTION",
+  "ROYAL",
+  "KKL",
+  "SAFE",
+  "AWAY",
+  "DEF",
+];
+/** Messenger Page defaults (Pyae, 2026-12-09) — stand in until the
+ * Settings list loads; the server holds the same defaults. */
+export const DEFAULT_MESSENGER_PAGES = [
+  "BeBreeze",
+  "P.Calm",
+  "ANUA",
+  "Kundal",
+  "Beauty & Me",
+];
+export type BizLocation = SettingsData["locations"][number];
+
+const FALLBACK_LOCATIONS: BizLocation[] = [
+  { id: 0, code: "retail", name: "Retail", kind: "sale", invoiceLayout: "retail", isActive: true, isBuiltin: true, stockQty: 0, saleCount: 0 },
+  { id: 0, code: "wholesale", name: "Wholesale", kind: "sale", invoiceLayout: "wholesale", isActive: true, isBuiltin: true, stockQty: 0, saleCount: 0 },
+  { id: 0, code: "warehouse", name: "Warehouse", kind: "stock", invoiceLayout: "retail", isActive: true, isBuiltin: true, stockQty: 0, saleCount: 0 },
+  { id: 0, code: "mlm_warehouse", name: "MLM Warehouse", kind: "stock", invoiceLayout: "retail", isActive: true, isBuiltin: false, stockQty: 0, saleCount: 0 },
+];
+
+/** The MLM Warehouse location (Mawlamyine) — its own supply-chain leg
+ * (Korea → MLM → Yangon) with a dedicated tab. Resolved from the
+ * registry by its fixed code, falling back to any location whose code
+ * or name mentions MLM, so a rename in Settings never loses it. */
+export function findMlmLocation(all: BizLocation[]): BizLocation | undefined {
+  return (
+    all.find((l) => l.code === "mlm_warehouse") ??
+    all.find((l) => /mlm/i.test(l.code) || /mlm/i.test(l.name))
+  );
+}
+
+type LocationsCtx = {
+  settings: SettingsData | undefined;
+  /** Shipping Details dropdown list (Settings-editable). */
+  shippingMethods: string[];
+  /** Messenger Page list for the voucher Source picker (Settings-editable). */
+  messengerPages: string[];
+  /** Every registered location, inactive ones included (Settings list). */
+  allLocations: BizLocation[];
+  /** Active locations only — the pickers' source. */
+  locations: BizLocation[];
+  /** Active locations that can hold stock (all of them). */
+  stockLocs: BizLocation[];
+  /** Active locations that can sell (kind "sale"). */
+  saleLocs: BizLocation[];
+  /** The MLM Warehouse location, when registered (undefined only
+   * while a registry without it loads — the fallback carries it). */
+  mlmLocation: BizLocation | undefined;
+  /** True when this code is the MLM Warehouse location. */
+  isMlm: (code: string) => boolean;
+  /** Display name for a code: the registry name, else the built-in
+   * label, else the raw code. Works for inactive codes too (history). */
+  label: (code: string) => string;
+  /** Burmese-flavoured label for selects: built-ins keep their
+   * "(ဆိုင်ရောင်း)" style suffix unless renamed in Settings. */
+  labelMM: (code: string) => string;
+  /** The invoice layout a sale from this location prints with. */
+  layoutFor: (code: string) => "retail" | "wholesale";
+};
+
+const Ctx = createContext<LocationsCtx>({
+  settings: undefined,
+  shippingMethods: DEFAULT_SHIPPING_METHODS,
+  messengerPages: DEFAULT_MESSENGER_PAGES,
+  allLocations: FALLBACK_LOCATIONS,
+  locations: FALLBACK_LOCATIONS,
+  stockLocs: FALLBACK_LOCATIONS,
+  saleLocs: FALLBACK_LOCATIONS.filter((l) => l.kind === "sale"),
+  mlmLocation: findMlmLocation(FALLBACK_LOCATIONS),
+  isMlm: (code) => code === "mlm_warehouse",
+  label: (code) => LOCATION_LABELS[code] ?? code,
+  labelMM: (code) => LOCATION_LABELS_MM[code] ?? LOCATION_LABELS[code] ?? code,
+  layoutFor: (code) => (code === "wholesale" ? "wholesale" : "retail"),
+});
+
+export function useLocations(): LocationsCtx {
+  return useContext(Ctx);
+}
+
+export function LocationsProvider({ children }: { children: ReactNode }) {
+  const { viewerAuth } = useAuth();
+  const q = useQuery({
+    queryKey: ["settings", viewerAuth?.phone ?? "setup"],
+    queryFn: () => api.getSettings({ viewerAuth }),
+  });
+  const settings = q.data;
+  const allLocations = settings?.locations ?? FALLBACK_LOCATIONS;
+  const locations = allLocations.filter((l) => l.isActive);
+  const mlmLocation = findMlmLocation(allLocations);
+  const byCode = new Map(allLocations.map((l) => [l.code, l]));
+  const value: LocationsCtx = {
+    settings,
+    shippingMethods:
+      settings?.shippingMethods && settings.shippingMethods.length > 0
+        ? settings.shippingMethods
+        : DEFAULT_SHIPPING_METHODS,
+    messengerPages:
+      settings?.messengerPages && settings.messengerPages.length > 0
+        ? settings.messengerPages
+        : DEFAULT_MESSENGER_PAGES,
+    allLocations,
+    locations,
+    stockLocs: locations,
+    saleLocs: locations.filter((l) => l.kind === "sale"),
+    mlmLocation,
+    isMlm: (code) => mlmLocation !== undefined && code === mlmLocation.code,
+    label: (code) => byCode.get(code)?.name ?? LOCATION_LABELS[code] ?? code,
+    labelMM: (code) => {
+      const reg = byCode.get(code);
+      if (!reg) return LOCATION_LABELS_MM[code] ?? LOCATION_LABELS[code] ?? code;
+      // A built-in that still carries its default name keeps the
+      // Burmese suffix form; a renamed location shows its own name.
+      if (LOCATION_LABELS[code] === reg.name)
+        return LOCATION_LABELS_MM[code] ?? reg.name;
+      return reg.name;
+    },
+    layoutFor: (code) =>
+      byCode.get(code)?.invoiceLayout === "wholesale" ? "wholesale" : "retail",
+  };
+  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+}

@@ -1,0 +1,915 @@
+import { Fragment, useEffect, useRef, useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { fileToBase64 } from "@hatch/space-sdk/client";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+import { api } from "./api";
+import { useAuth } from "./auth";
+import { useLang } from "./i18n";
+import { useLocations, type BizLocation } from "./locations";
+import { ks, num } from "./lib";
+import { DataTable, Td, Th } from "./DataTable";
+
+const FIELDS = actionFields<typeof Actions>();
+
+const inputCls =
+  "w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-[var(--text)]";
+const labelCls = "text-xs font-semibold text-[var(--dim)]";
+const cardCls =
+  "rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4";
+const saveBtnCls =
+  "rounded-lg bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-[var(--accent-ink)] disabled:opacity-50";
+
+/** Settings (Pyae, 2026-12-02 — Admin-only): Business Settings,
+ * Business Locations, Shipping Methods, Messenger Pages (voucher
+ * Source), Invoice Settings, Receipt
+ * Printers. Tax Rates /
+ * Barcode Settings / Notification Templates / Payment Accounts are
+ * deliberately NOT here (not used by this POS). Locations: exactly
+ * three for now (Retail = Thuwana shop, Wholesale, Warehouse — Tamwe
+ * is closed and is not a location), addable later from this screen. */
+export function SettingsScreen() {
+  const { settings } = useLocations();
+  const { t } = useLang();
+
+  if (!settings)
+    return (
+      <div className="mx-auto max-w-3xl px-3 py-6 sm:px-4">
+        <p className="text-center text-[var(--dim)]">{t("common.loading")}</p>
+      </div>
+    );
+
+  if (!settings.canEdit)
+    return (
+      <div className="mx-auto max-w-3xl px-3 py-6 sm:px-4">
+        <p className="rounded-xl bg-[var(--warn-bg)] px-4 py-3 text-sm font-semibold text-[var(--warn)]">
+          {t("set.locked")}
+        </p>
+      </div>
+    );
+
+  return (
+    <div className="mx-auto max-w-3xl space-y-4 px-3 py-4 pb-28 sm:px-4">
+      <h1 className="text-xl font-extrabold text-[var(--text)]">{t("set.title")}</h1>
+      <BusinessSection />
+      <LocationsSection />
+      <ShippingSection />
+      <MessengerPagesSection />
+      <InvoiceSection />
+      <PrintersSection />
+    </div>
+  );
+}
+
+function SectionError({ error }: { error: string }) {
+  if (!error) return null;
+  return (
+    <p
+      role="alert"
+      className="mt-3 rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-semibold text-[var(--danger)]"
+    >
+      {error}
+    </p>
+  );
+}
+
+function SavedTick({ show }: { show: boolean }) {
+  const { t } = useLang();
+  if (!show) return null;
+  return (
+    <span className="text-sm font-bold text-[var(--ok)]">{t("set.saved")}</span>
+  );
+}
+
+// ---------------- Business Settings ----------------
+
+function BusinessSection() {
+  const { settings } = useLocations();
+  const { viewerAuth } = useAuth();
+  const { t } = useLang();
+  const qc = useQueryClient();
+  const [form, setForm] = useState<{
+    name: string;
+    address: string;
+    phone: string;
+    hours: string;
+  } | null>(null);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (settings && form === null)
+      setForm({
+        name: settings.businessName,
+        address: settings.businessAddress,
+        phone: settings.businessPhone,
+        hours: settings.businessHours,
+      });
+  }, [settings, form]);
+
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.updateBusinessSettings({
+        businessName: form?.name ?? "",
+        businessAddress: form?.address ?? "",
+        businessPhone: form?.phone ?? "",
+        businessHours: form?.hours ?? "",
+        viewerAuth,
+      }),
+    onSuccess: () => {
+      setError("");
+      setSaved(true);
+      qc.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  const logo = useMutation({
+    mutationFn: async (image?: { dataBase64: string; mimeType: string }) =>
+      await api.setBusinessLogo({ image, viewerAuth }),
+    onSuccess: () => {
+      setError("");
+      qc.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  async function onPickLogo(file: File | undefined) {
+    if (!file) return;
+    if (file.type !== "image/jpeg" && file.type !== "image/png") {
+      setError(t("exp.photoErrType"));
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setError(t("exp.photoErrSize"));
+      return;
+    }
+    try {
+      const { dataBase64, mimeType } = await fileToBase64(file);
+      logo.mutate({ dataBase64, mimeType });
+    } catch {
+      setError(t("exp.photoErrRead"));
+    }
+  }
+
+  if (!settings || !form) return null;
+
+  return (
+    <section className={cardCls} aria-label={t("set.business")}>
+      <h2 className="text-base font-extrabold text-[var(--text)]">{t("set.business")}</h2>
+      <div className="mt-3 space-y-3">
+        <div>
+          <label htmlFor="set-biz-name" className={labelCls}>{t("set.bizName")}</label>
+          <input
+            {...FIELDS.updateBusinessSettings.businessName}
+            id="set-biz-name"
+            value={form.name}
+            onChange={(e) => { setForm({ ...form, name: e.target.value }); setSaved(false); }}
+            className={`mt-0.5 ${inputCls}`}
+          />
+        </div>
+        <div>
+          <label htmlFor="set-biz-address" className={labelCls}>{t("set.bizAddress")}</label>
+          <input
+            {...FIELDS.updateBusinessSettings.businessAddress}
+            id="set-biz-address"
+            value={form.address}
+            onChange={(e) => { setForm({ ...form, address: e.target.value }); setSaved(false); }}
+            className={`mt-0.5 ${inputCls}`}
+          />
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label htmlFor="set-biz-phone" className={labelCls}>{t("set.bizPhone")}</label>
+            <input
+              {...FIELDS.updateBusinessSettings.businessPhone}
+              id="set-biz-phone"
+              value={form.phone}
+              onChange={(e) => { setForm({ ...form, phone: e.target.value }); setSaved(false); }}
+              className={`mt-0.5 ${inputCls}`}
+            />
+          </div>
+          <div>
+            <label htmlFor="set-biz-hours" className={labelCls}>{t("set.bizHours")}</label>
+            <input
+              {...FIELDS.updateBusinessSettings.businessHours}
+              id="set-biz-hours"
+              value={form.hours}
+              onChange={(e) => { setForm({ ...form, hours: e.target.value }); setSaved(false); }}
+              className={`mt-0.5 ${inputCls}`}
+            />
+          </div>
+        </div>
+        <div>
+          <span className={labelCls}>{t("set.logo")}</span>
+          <div className="mt-1 flex items-center gap-3">
+            {settings.logoUrl ? (
+              <img
+                src={settings.logoUrl}
+                alt={t("set.logoAlt")}
+                className="h-14 w-14 rounded-lg border border-[var(--border)] object-contain"
+              />
+            ) : (
+              <button
+                type="button"
+                onClick={() => fileRef.current?.click()}
+                className="rounded-lg border border-dashed border-[var(--border)] px-3 py-2 text-sm font-semibold text-[var(--dim)]"
+              >
+                {t("set.logoAdd")}
+              </button>
+            )}
+            {settings.logoUrl && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => fileRef.current?.click()}
+                  className="text-sm font-semibold text-[var(--accent)] underline underline-offset-2"
+                >
+                  {t("set.logoChange")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => logo.mutate(undefined)}
+                  disabled={logo.isPending}
+                  className="text-sm font-semibold text-[var(--danger)] underline underline-offset-2"
+                >
+                  {t("set.logoRemove")}
+                </button>
+              </>
+            )}
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/jpeg,image/png"
+              aria-label={t("set.logo")}
+              className="hidden"
+              onChange={(e) => {
+                void onPickLogo(e.target.files?.[0]);
+                e.target.value = "";
+              }}
+            />
+          </div>
+        </div>
+      </div>
+      <SectionError error={error} />
+      <div className="mt-4 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => save.mutate()}
+          disabled={save.isPending || !form.name.trim()}
+          className={saveBtnCls}
+        >
+          {save.isPending ? t("common.saving") : t("common.save")}
+        </button>
+        <SavedTick show={saved && !save.isPending} />
+      </div>
+    </section>
+  );
+}
+
+// ---------------- Business Locations ----------------
+
+function LocationsSection() {
+  const { allLocations } = useLocations();
+  const { t } = useLang();
+  const [editingId, setEditingId] = useState<number | null>(null);
+
+  return (
+    <section className={cardCls} aria-label={t("set.locations")}>
+      <h2 className="text-base font-extrabold text-[var(--text)]">{t("set.locations")}</h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">{t("set.locationsNote")}</p>
+      <DataTable ariaLabel={t("set.locations")} minWidth={820}>
+        <thead><tr><Th>{t("set.locName")}</Th><Th>{t("set.locKind")}</Th><Th>{t("set.locLayout")}</Th><Th>Status</Th><Th numeric>{t("set.locStock")}</Th><Th numeric>{t("set.locSales")}</Th><Th>Action</Th></tr></thead>
+        <tbody>
+        {allLocations.map((loc) => (
+          <Fragment key={loc.id}>
+            <tr>
+              <Td className="min-w-40 font-bold">{loc.name}</Td>
+              <Td className="whitespace-nowrap">{loc.kind === "sale" ? t("set.kindSale") : t("set.kindStock")}</Td>
+              <Td className="whitespace-nowrap">{loc.invoiceLayout === "wholesale" ? t("set.layoutWholesale") : t("set.layoutRetail")}</Td>
+              <Td>
+                <span className="flex flex-wrap gap-1.5">
+                  {loc.isBuiltin && <span className="rounded-full bg-[var(--surface-alt)] px-2 py-0.5 text-xs font-semibold text-[var(--dim)]">{t("set.locBuiltin")}</span>}
+                  {!loc.isActive && <span className="rounded-full bg-[var(--danger-bg)] px-2 py-0.5 text-xs font-bold text-[var(--danger)]">{t("set.locInactive")}</span>}
+                  {loc.isActive && !loc.isBuiltin && "—"}
+                </span>
+              </Td>
+              <Td numeric>{num(loc.stockQty)}</Td>
+              <Td numeric>{num(loc.saleCount)}</Td>
+              <Td>
+                <button type="button" onClick={() => setEditingId(editingId === loc.id ? null : loc.id)} aria-expanded={editingId === loc.id} aria-label={`${t("set.locEdit")} — ${loc.name}`} className="whitespace-nowrap text-sm font-semibold text-[var(--accent)] underline underline-offset-2">{t("set.locEdit")}</button>
+              </Td>
+            </tr>
+            {editingId === loc.id && (
+              <tr><Td colSpan={7}><LocationEditForm loc={loc} onDone={() => setEditingId(null)} /></Td></tr>
+            )}
+          </Fragment>
+        ))}
+        </tbody>
+      </DataTable>
+      <AddLocationForm />
+    </section>
+  );
+}
+
+function LocationEditForm({
+  loc,
+  onDone,
+}: {
+  loc: BizLocation;
+  onDone: () => void;
+}) {
+  const { viewerAuth } = useAuth();
+  const { t } = useLang();
+  const qc = useQueryClient();
+  const [name, setName] = useState(loc.name);
+  const [kind, setKind] = useState<"sale" | "stock">(loc.kind === "sale" ? "sale" : "stock");
+  const [layout, setLayout] = useState<"retail" | "wholesale">(
+    loc.invoiceLayout === "wholesale" ? "wholesale" : "retail",
+  );
+  const [isActive, setIsActive] = useState(loc.isActive);
+  const [error, setError] = useState("");
+
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.updateLocation({
+        locationId: loc.id,
+        name: name.trim(),
+        kind,
+        invoiceLayout: layout,
+        isActive,
+        viewerAuth,
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["settings"] });
+      onDone();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  return (
+    <div className="rounded-xl border border-[var(--accent)] px-3 py-3">
+      <div className="space-y-3">
+        <div>
+          <label htmlFor={`loc-name-${loc.id}`} className={labelCls}>{t("set.locName")}</label>
+          <input
+            {...FIELDS.updateLocation.name}
+            id={`loc-name-${loc.id}`}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className={`mt-0.5 ${inputCls}`}
+          />
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label htmlFor={`loc-kind-${loc.id}`} className={labelCls}>{t("set.locKind")}</label>
+            <select
+              id={`loc-kind-${loc.id}`}
+              value={kind}
+              onChange={(e) => setKind(e.target.value === "sale" ? "sale" : "stock")}
+              className={`mt-0.5 ${inputCls}`}
+            >
+              <option value="sale">{t("set.kindSale")}</option>
+              <option value="stock">{t("set.kindStock")}</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor={`loc-layout-${loc.id}`} className={labelCls}>{t("set.locLayout")}</label>
+            <select
+              id={`loc-layout-${loc.id}`}
+              value={layout}
+              onChange={(e) => setLayout(e.target.value === "wholesale" ? "wholesale" : "retail")}
+              className={`mt-0.5 ${inputCls}`}
+            >
+              <option value="retail">{t("set.layoutRetail")}</option>
+              <option value="wholesale">{t("set.layoutWholesale")}</option>
+            </select>
+          </div>
+        </div>
+        <label className="flex min-h-9 items-center gap-2 text-sm font-semibold text-[var(--text)]">
+          <input
+            type="checkbox"
+            checked={isActive}
+            disabled={loc.isBuiltin}
+            onChange={(e) => setIsActive(e.target.checked)}
+            className="h-5 w-5"
+          />
+          {t("set.locActive")}
+          {loc.isBuiltin && (
+            <span className="text-xs font-normal text-[var(--dim)]">({t("set.locBuiltin")})</span>
+          )}
+        </label>
+      </div>
+      <SectionError error={error} />
+      <div className="mt-3 flex gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            if (!name.trim()) return setError(t("set.locErrName"));
+            setError("");
+            save.mutate();
+          }}
+          disabled={save.isPending}
+          className={saveBtnCls}
+        >
+          {save.isPending ? t("common.saving") : t("common.save")}
+        </button>
+        <button
+          type="button"
+          onClick={onDone}
+          className="rounded-lg bg-[var(--surface-alt)] px-4 py-2.5 text-sm font-semibold text-[var(--text)]"
+        >
+          {t("common.cancel")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function AddLocationForm() {
+  const { viewerAuth } = useAuth();
+  const { t } = useLang();
+  const qc = useQueryClient();
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState<"sale" | "stock">("stock");
+  const [layout, setLayout] = useState<"retail" | "wholesale">("retail");
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+
+  const add = useMutation({
+    mutationFn: async () =>
+      await api.addLocation({
+        name: name.trim(),
+        kind,
+        invoiceLayout: layout,
+        viewerAuth,
+      }),
+    onSuccess: () => {
+      setError("");
+      setSaved(true);
+      setName("");
+      qc.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  return (
+    <div className="mt-4 border-t border-[var(--border)] pt-3">
+      <div className="grid gap-3 sm:grid-cols-3">
+        <div>
+          <label htmlFor="loc-add-name" className={labelCls}>{t("set.locName")}</label>
+          <input
+            {...FIELDS.addLocation.name}
+            id="loc-add-name"
+            value={name}
+            onChange={(e) => { setName(e.target.value); setSaved(false); }}
+            className={`mt-0.5 ${inputCls}`}
+          />
+        </div>
+        <div>
+          <label htmlFor="loc-add-kind" className={labelCls}>{t("set.locKind")}</label>
+          <select
+            id="loc-add-kind"
+            value={kind}
+            onChange={(e) => setKind(e.target.value === "sale" ? "sale" : "stock")}
+            className={`mt-0.5 ${inputCls}`}
+          >
+            <option value="stock">{t("set.kindStock")}</option>
+            <option value="sale">{t("set.kindSale")}</option>
+          </select>
+        </div>
+        <div>
+          <label htmlFor="loc-add-layout" className={labelCls}>{t("set.locLayout")}</label>
+          <select
+            id="loc-add-layout"
+            value={layout}
+            onChange={(e) => setLayout(e.target.value === "wholesale" ? "wholesale" : "retail")}
+            className={`mt-0.5 ${inputCls}`}
+          >
+            <option value="retail">{t("set.layoutRetail")}</option>
+            <option value="wholesale">{t("set.layoutWholesale")}</option>
+          </select>
+        </div>
+      </div>
+      <SectionError error={error} />
+      <div className="mt-3 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            if (!name.trim()) return setError(t("set.locErrName"));
+            setError("");
+            add.mutate();
+          }}
+          disabled={add.isPending}
+          className={saveBtnCls}
+        >
+          {add.isPending ? t("common.saving") : t("set.locAdd")}
+        </button>
+        <SavedTick show={saved && !add.isPending} />
+      </div>
+    </div>
+  );
+}
+
+// ---------------- Shipping Methods ----------------
+
+/** Shipping Details dropdown list (Pyae, 2026-12-09): the delivery
+ * methods staff pick from on the Sell screen (COLLECTION default /
+ * ROYAL / KKL / SAFE / AWAY / DEF + Other free text there). Editing
+ * the list never rewrites old vouchers — they snapshot their text. */
+function ShippingSection() {
+  const { shippingMethods } = useLocations();
+  const { viewerAuth } = useAuth();
+  const { t } = useLang();
+  const qc = useQueryClient();
+  const [methods, setMethods] = useState<string[] | null>(null);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    if (methods === null) setMethods([...shippingMethods]);
+  }, [shippingMethods, methods]);
+
+  const save = useMutation({
+    mutationFn: async (list: string[]) =>
+      await api.updateShippingMethods({ methods: list, viewerAuth }),
+    onSuccess: () => {
+      setError("");
+      setSaved(true);
+      qc.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  if (methods === null) return null;
+
+  const patch = (i: number, value: string) => {
+    setMethods(methods.map((m, j) => (j === i ? value : m)));
+    setSaved(false);
+  };
+
+  return (
+    <section className={cardCls} aria-label={t("set.shipping")}>
+      <h2 className="text-base font-extrabold text-[var(--text)]">{t("set.shipping")}</h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">{t("set.shippingNote")}</p>
+      <DataTable ariaLabel={t("set.shipping")} minWidth={520}>
+        <thead><tr><Th>{t("set.shipping")}</Th><Th>Action</Th></tr></thead>
+        <tbody>
+        {methods.map((m, i) => (
+          <tr key={i}>
+            <Td>
+              <input {...FIELDS.updateShippingMethods.methods} value={m} onChange={(e) => patch(i, e.target.value)} aria-label={`${t("set.shipping")} ${i + 1}`} className={inputCls} />
+            </Td>
+            <Td>
+              <button type="button" onClick={() => { setMethods(methods.filter((_, j) => j !== i)); setSaved(false); }} aria-label={`${t("set.shippingRemove")} — ${m || i + 1}`} className="shrink-0 whitespace-nowrap rounded-lg bg-[var(--danger-bg)] px-3 py-2.5 text-sm font-bold text-[var(--danger)]">{t("set.shippingRemove")}</button>
+            </Td>
+          </tr>
+        ))}
+        </tbody>
+      </DataTable>
+      <button
+        type="button"
+        onClick={() => {
+          setMethods([...methods, ""]);
+          setSaved(false);
+        }}
+        className="mt-3 rounded-lg bg-[var(--surface-alt)] px-4 py-2.5 text-sm font-bold text-[var(--text)]"
+      >
+        {t("set.shippingAdd")}
+      </button>
+      <SectionError error={error} />
+      <div className="mt-4 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            const list = methods.map((m) => m.trim()).filter(Boolean);
+            if (list.length === 0 || list.length !== methods.length)
+              return setError(t("set.shippingErrEmpty"));
+            setError("");
+            save.mutate(list);
+          }}
+          disabled={save.isPending}
+          className={saveBtnCls}
+        >
+          {save.isPending ? t("common.saving") : t("common.save")}
+        </button>
+        <SavedTick show={saved && !save.isPending} />
+      </div>
+    </section>
+  );
+}
+
+// ---------------- Messenger Pages ----------------
+
+/** Messenger Page list (Pyae, 2026-12-09): the Pages staff pick from
+ * when a voucher's Source channel is Messenger (BeBreeze / P.Calm /
+ * ANUA / Kundal / Beauty & Me). Editing the list never rewrites old
+ * vouchers — they snapshot their text. */
+function MessengerPagesSection() {
+  const { messengerPages } = useLocations();
+  const { viewerAuth } = useAuth();
+  const { t } = useLang();
+  const qc = useQueryClient();
+  const [pages, setPages] = useState<string[] | null>(null);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    if (pages === null) setPages([...messengerPages]);
+  }, [messengerPages, pages]);
+
+  const save = useMutation({
+    mutationFn: async (list: string[]) =>
+      await api.updateMessengerPages({ pages: list, viewerAuth }),
+    onSuccess: () => {
+      setError("");
+      setSaved(true);
+      qc.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  if (pages === null) return null;
+
+  const patch = (i: number, value: string) => {
+    setPages(pages.map((m, j) => (j === i ? value : m)));
+    setSaved(false);
+  };
+
+  return (
+    <section className={cardCls} aria-label={t("set.pages")}>
+      <h2 className="text-base font-extrabold text-[var(--text)]">{t("set.pages")}</h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">{t("set.pagesNote")}</p>
+      <DataTable ariaLabel={t("set.pages")} minWidth={520}>
+        <thead><tr><Th>{t("set.pages")}</Th><Th>Action</Th></tr></thead>
+        <tbody>
+        {pages.map((m, i) => (
+          <tr key={i}>
+            <Td>
+              <input {...FIELDS.updateMessengerPages.pages} value={m} onChange={(e) => patch(i, e.target.value)} aria-label={`${t("set.pages")} ${i + 1}`} className={inputCls} />
+            </Td>
+            <Td>
+              <button type="button" onClick={() => { setPages(pages.filter((_, j) => j !== i)); setSaved(false); }} aria-label={`${t("set.pagesRemove")} — ${m || i + 1}`} className="shrink-0 whitespace-nowrap rounded-lg bg-[var(--danger-bg)] px-3 py-2.5 text-sm font-bold text-[var(--danger)]">{t("set.pagesRemove")}</button>
+            </Td>
+          </tr>
+        ))}
+        </tbody>
+      </DataTable>
+      <button
+        type="button"
+        onClick={() => {
+          setPages([...pages, ""]);
+          setSaved(false);
+        }}
+        className="mt-3 rounded-lg bg-[var(--surface-alt)] px-4 py-2.5 text-sm font-bold text-[var(--text)]"
+      >
+        {t("set.pagesAdd")}
+      </button>
+      <SectionError error={error} />
+      <div className="mt-4 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            const list = pages.map((m) => m.trim()).filter(Boolean);
+            if (list.length === 0 || list.length !== pages.length)
+              return setError(t("set.pagesErrEmpty"));
+            setError("");
+            save.mutate(list);
+          }}
+          disabled={save.isPending}
+          className={saveBtnCls}
+        >
+          {save.isPending ? t("common.saving") : t("common.save")}
+        </button>
+        <SavedTick show={saved && !save.isPending} />
+      </div>
+    </section>
+  );
+}
+
+// ---------------- Invoice Settings ----------------
+
+function InvoiceSection() {
+  const { settings, allLocations } = useLocations();
+  const { viewerAuth } = useAuth();
+  const { t } = useLang();
+  const qc = useQueryClient();
+  const [footer, setFooter] = useState<string | null>(null);
+  const [layouts, setLayouts] = useState<Record<number, "retail" | "wholesale"> | null>(null);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    if (settings && footer === null) setFooter(settings.receiptFooter);
+  }, [settings, footer]);
+  useEffect(() => {
+    if (layouts === null && allLocations.length > 0) {
+      const init: Record<number, "retail" | "wholesale"> = {};
+      for (const l of allLocations)
+        init[l.id] = l.invoiceLayout === "wholesale" ? "wholesale" : "retail";
+      setLayouts(init);
+    }
+  }, [allLocations, layouts]);
+
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.updateInvoiceSettings({
+        receiptFooter: footer ?? "",
+        layouts: Object.entries(layouts ?? {}).map(([id, invoiceLayout]) => ({
+          locationId: Number(id),
+          invoiceLayout,
+        })),
+        viewerAuth,
+      }),
+    onSuccess: () => {
+      setError("");
+      setSaved(true);
+      qc.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  if (!settings || footer === null || layouts === null) return null;
+
+  return (
+    <section className={cardCls} aria-label={t("set.invoice")}>
+      <h2 className="text-base font-extrabold text-[var(--text)]">{t("set.invoice")}</h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">{t("set.invoiceNote")}</p>
+      <DataTable ariaLabel={t("set.invoice")} minWidth={520}>
+        <thead><tr><Th>{t("set.locName")}</Th><Th>{t("set.locLayout")}</Th></tr></thead>
+        <tbody>
+        {allLocations.map((loc) => (
+          <tr key={loc.id}>
+            <Td className="min-w-32 font-bold">{loc.name}</Td>
+            <Td>
+              <select aria-label={`${t("set.locLayout")} — ${loc.name}`} value={layouts[loc.id] ?? "retail"} onChange={(e) => { setLayouts({ ...layouts, [loc.id]: e.target.value === "wholesale" ? "wholesale" : "retail" }); setSaved(false); }} className="min-w-44 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-[var(--text)]">
+                <option value="retail">{t("set.layoutRetail")}</option>
+                <option value="wholesale">{t("set.layoutWholesale")}</option>
+              </select>
+            </Td>
+          </tr>
+        ))}
+        </tbody>
+      </DataTable>
+      <div className="mt-3">
+        <label htmlFor="set-footer" className={labelCls}>{t("set.footer")}</label>
+        <input
+          {...FIELDS.updateInvoiceSettings.receiptFooter}
+          id="set-footer"
+          value={footer}
+          onChange={(e) => { setFooter(e.target.value); setSaved(false); }}
+          className={`mt-0.5 ${inputCls}`}
+        />
+      </div>
+      <div className="mt-3 rounded-xl bg-[var(--surface-alt)] px-3 py-2.5">
+        <p className="text-sm text-[var(--text)]">
+          <span className="font-bold">{t("set.voucherFormat")}:</span>{" "}
+          <span className="tabular-nums font-semibold">{settings.voucherFormat}</span>
+        </p>
+        <p className="mt-0.5 text-[13px] text-[var(--dim)]">{t("set.voucherFormatNote")}</p>
+      </div>
+      <SectionError error={error} />
+      <div className="mt-4 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => save.mutate()}
+          disabled={save.isPending}
+          className={saveBtnCls}
+        >
+          {save.isPending ? t("common.saving") : t("common.save")}
+        </button>
+        <SavedTick show={saved && !save.isPending} />
+      </div>
+    </section>
+  );
+}
+
+// ---------------- Receipt Printers ----------------
+
+function PrintersSection() {
+  const { settings } = useLocations();
+  const { viewerAuth } = useAuth();
+  const { t } = useLang();
+  const qc = useQueryClient();
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+  const [showTest, setShowTest] = useState(false);
+
+  const save = useMutation({
+    mutationFn: async (paper: "80mm" | "58mm") =>
+      await api.updateReceiptSettings({ receiptPaper: paper, viewerAuth }),
+    onSuccess: () => {
+      setError("");
+      setSaved(true);
+      qc.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  if (!settings) return null;
+
+  return (
+    <section className={cardCls} aria-label={t("set.printers")}>
+      <h2 className="text-base font-extrabold text-[var(--text)]">{t("set.printers")}</h2>
+      <div className="mt-3">
+        <label htmlFor="set-paper" className={labelCls}>{t("set.paper")}</label>
+        <select
+          id="set-paper"
+          value={settings.receiptPaper === "58mm" ? "58mm" : "80mm"}
+          onChange={(e) => {
+            setSaved(false);
+            save.mutate(e.target.value === "58mm" ? "58mm" : "80mm");
+          }}
+          className={`mt-0.5 ${inputCls}`}
+        >
+          <option value="80mm">80mm</option>
+          <option value="58mm">58mm</option>
+        </select>
+      </div>
+      <p className="mt-2 text-[13px] text-[var(--dim)]">{t("set.testNote")}</p>
+      <SectionError error={error} />
+      <div className="mt-3 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => setShowTest(true)}
+          className="rounded-lg bg-[var(--surface-alt)] px-5 py-2.5 text-sm font-bold text-[var(--text)]"
+        >
+          {t("set.testPrint")}
+        </button>
+        <SavedTick show={saved && !save.isPending} />
+      </div>
+      {showTest && <TestPrintModal onClose={() => setShowTest(false)} />}
+    </section>
+  );
+}
+
+function TestPrintModal({ onClose }: { onClose: () => void }) {
+  const { settings } = useLocations();
+  const { t } = useLang();
+  if (!settings) return null;
+  const paper58 = settings.receiptPaper === "58mm";
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 px-3 pb-20 sm:items-center sm:p-4">
+      <div className="flex max-h-[calc(100dvh_-_7rem)] w-full max-w-md flex-col overflow-hidden rounded-2xl bg-[var(--bg)] sm:max-h-[92vh]">
+        <div className="min-h-0 flex-1 overflow-y-auto p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-lg font-bold text-[var(--text)]">{t("set.testTitle")}</h2>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={t("common.close")}
+              className="rounded-full bg-[var(--surface-alt)] px-4 py-1 text-sm font-semibold text-[var(--text)]"
+            >
+              {t("common.close")}
+            </button>
+          </div>
+          <div className="rounded-lg bg-white p-1">
+            <div
+              className={`receipt-sheet mx-auto w-full bg-white p-4 text-black ${paper58 ? "paper-58 max-w-[250px]" : "max-w-[340px]"}`}
+            >
+              <div className="text-center">
+                {settings.logoUrl && (
+                  <img
+                    src={settings.logoUrl}
+                    alt={t("set.logoAlt")}
+                    className="mx-auto mb-1 max-h-12 object-contain"
+                  />
+                )}
+                <p className="text-lg font-extrabold tracking-wide">{settings.businessName}</p>
+                <p className="text-xs">{settings.businessAddress}</p>
+                <p className="text-xs">
+                  ဖုန်း {settings.businessPhone} · {settings.businessHours}
+                </p>
+              </div>
+              <div className="my-2 border-t border-dashed border-black/50" />
+              <p className="text-center text-sm font-bold">*** TEST PRINT ***</p>
+              <div className="my-2 border-t border-dashed border-black/50" />
+              <div className="space-y-0.5 text-xs">
+                <div className="flex justify-between">
+                  <span>Test item × 1</span>
+                  <span>{num(1000)}</span>
+                </div>
+                <div className="flex justify-between text-base font-extrabold">
+                  <span>Total</span>
+                  <span>{ks(1000)}</span>
+                </div>
+              </div>
+              <div className="my-2 border-t border-dashed border-black/50" />
+              <p className="text-center text-xs">{settings.receiptFooter}</p>
+            </div>
+          </div>
+        </div>
+        <div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="w-full rounded-lg bg-[var(--accent)] py-3 text-base font-bold text-[var(--accent-ink)]"
+          >
+            🖨 {t("common.print")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

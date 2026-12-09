@@ -1,0 +1,11152 @@
+// Beauty & Me POS Phase 1 — server actions.
+//
+// The sale engine is the heart: completeSale walks each option's batches in
+// FIFO order (earliest expiry first, no-expiry last, then oldest received)
+// — or from the expiry batch staff picked in the cart's Exp dropdown when
+// a line names one (Pyae, 2026-12-09), continuing to the next batches if
+// the pick runs short — deducts from them, and snapshots the real batch
+// costs so every profit figure (line, voucher, product, customer, P&L)
+// uses actual cost.
+//
+// Locations: stock lives in retail / wholesale / warehouse. A sale is made
+// from retail or wholesale and only deducts batches in that same location;
+// the price charged is the location's price (wholesale price, falling back
+// to the retail price when no wholesale price is set). Stock moves between
+// locations via stock transfer documents (createTransfer): each transfer
+// line names the exact source batches it moves — shown grouped by expiry,
+// earliest-expiry (FIFO) first, and the user may pick only near-expiry
+// batches. Status drives the movement (pending = record only, in_transit =
+// deducted at the source, completed = arrived at the destination).
+// Company-paid transfer shipping splits by route (Pyae, 2026-12-04):
+// on an MLM transfer (From is MLM Warehouse — the kg-priced
+// Mawlamyine → Yangon leg) the trip total is allocated BY WEIGHT (kg)
+// into the destination batch costs and is NEVER a Delivery expense —
+// see computeTransportPerUnit below and the stock_transfers comment in
+// schema.ts. On a NORMAL (Yangon internal) transfer there is no kg
+// allocation at all: company-paid shipping posts to a Delivery expense
+// row instead (syncTransferDeliveryExpense) — the original rule.
+
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
+import * as schema from "./schema";
+
+const voidResponse = z.object({ ok: z.literal(true) });
+
+// Location codes come from the business_locations REGISTRY (Pyae,
+// 2026-12-02 — three locations for now, more addable in Settings), so
+// the request schemas accept any well-formed code and the WRITE
+// handlers validate it against the registry (requireStockLocation /
+// requireSaleLocation below). Read/filter params stay free-form: an
+// unknown code simply matches nothing.
+const stockLocation = z.string().trim().min(1).max(40);
+const saleLocation = z.string().trim().min(1).max(40);
+type StockLocationT = string;
+
+const LOCATION_LABELS: Record<string, string> = {
+  retail: "Retail",
+  wholesale: "Wholesale",
+  warehouse: "Warehouse",
+};
+
+/** Display label for a location code in server messages: the built-in
+ * English name, else the code itself (registry names are the client's
+ * to render; codes added later read fine as-is). */
+function locLabel(code: string): string {
+  return LOCATION_LABELS[code] ?? code;
+}
+
+// ---------- shared shapes ----------
+
+const optionOut = z.object({
+  id: z.number(),
+  name: z.string(),
+  sku: z.string(),
+  barcode: z.string(),
+  price: z.number(),
+  wholesalePrice: z.number(),
+  weightKg: z.number(),
+  stock: z.number(),
+  stockRetail: z.number(),
+  stockWholesale: z.number(),
+  stockWarehouse: z.number(),
+  // Live stock per location code for EVERY registered location
+  // (locations added later in Settings included) — the three fixed
+  // fields above stay for the built-ins.
+  stockByLocation: z.record(z.string(), z.number()),
+  nextExpiry: z.string().nullable(),
+});
+
+const productOut = z.object({
+  id: z.number(),
+  name: z.string(),
+  brand: z.string(),
+  category: z.string(),
+  description: z.string(),
+  imageUrl: z.string().nullable(),
+  lowStockThreshold: z.number(),
+  active: z.boolean(),
+  totalStock: z.number(),
+  options: z.array(optionOut),
+});
+
+type ProductOut = z.infer<typeof productOut>;
+
+async function loadCatalog(ctx: Ctx): Promise<ProductOut[]> {
+  const db = ctx.db<typeof schema>();
+  const prods = await db
+    .select()
+    .from(schema.products)
+    .orderBy(asc(schema.products.name));
+  const opts = await db.select().from(schema.productOptions);
+  const stockRows = await db
+    .select({
+      optionId: schema.batches.optionId,
+      location: schema.batches.location,
+      stock: sql<number>`coalesce(sum(${schema.batches.qtyRemaining}), 0)`,
+      nextExpiry: sql<string | null>`min(case when ${schema.batches.qtyRemaining} > 0 then ${schema.batches.expiryDate} end)`,
+    })
+    .from(schema.batches)
+    .groupBy(schema.batches.optionId, schema.batches.location);
+  type LocStock = { stock: number; nextExpiry: string | null };
+  const byOption = new Map<number, Map<StockLocationT, LocStock>>();
+  for (const r of stockRows) {
+    const m = byOption.get(r.optionId) ?? new Map<StockLocationT, LocStock>();
+    m.set(r.location, { stock: r.stock, nextExpiry: r.nextExpiry });
+    byOption.set(r.optionId, m);
+  }
+  // Resolve each product photo's blob URL once per catalog load.
+  const imageUrls = new Map<number, string | null>();
+  await Promise.all(
+    prods.map(async (p) => {
+      if (!p.imageBlobKey) {
+        imageUrls.set(p.id, null);
+        return;
+      }
+      try {
+        imageUrls.set(p.id, await ctx.blobs.getUrl(p.imageBlobKey));
+      } catch {
+        imageUrls.set(p.id, null);
+      }
+    }),
+  );
+  return prods.map((p) => {
+    const options = opts
+      .filter((o) => o.productId === p.id)
+      .map((o) => {
+        const m = byOption.get(o.id);
+        const retail = m?.get("retail") ?? { stock: 0, nextExpiry: null };
+        const wholesale = m?.get("wholesale") ?? { stock: 0, nextExpiry: null };
+        const warehouse = m?.get("warehouse") ?? { stock: 0, nextExpiry: null };
+        const stockByLocation: Record<string, number> = {};
+        let total = 0;
+        if (m) {
+          for (const [loc, v] of m) {
+            stockByLocation[loc] = v.stock;
+            total += v.stock;
+          }
+        }
+        const expiries = [...(m?.values() ?? [])]
+          .map((v) => v.nextExpiry)
+          .filter((x): x is string => x !== null)
+          .sort();
+        return {
+          id: o.id,
+          name: o.name,
+          sku: o.sku,
+          barcode: o.barcode,
+          price: o.price,
+          wholesalePrice: o.wholesalePrice,
+          weightKg: o.weightKg,
+          stock: total,
+          stockRetail: retail.stock,
+          stockWholesale: wholesale.stock,
+          stockWarehouse: warehouse.stock,
+          stockByLocation,
+          nextExpiry: expiries[0] ?? null,
+        };
+      });
+    return {
+      id: p.id,
+      name: p.name,
+      brand: p.brand,
+      category: p.category,
+      description: p.description,
+      imageUrl: imageUrls.get(p.id) ?? null,
+      lowStockThreshold: p.lowStockThreshold,
+      active: p.active,
+      totalStock: options.reduce((s, o) => s + o.stock, 0),
+      options,
+    };
+  });
+}
+
+function stockAt(catalog: ProductOut[], optionId: number, location: StockLocationT): number {
+  for (const p of catalog)
+    for (const o of p.options) {
+      if (o.id !== optionId) continue;
+      return o.stockByLocation[location] ?? 0;
+    }
+  return 0;
+}
+
+/** Option+location pairs that have ever held a batch — a selling location
+ * only raises low-stock alerts once it is actually in use for that option,
+ * so products never stocked for wholesale don't alert forever. */
+async function batchPresence(ctx: Ctx): Promise<Set<string>> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({ optionId: schema.batches.optionId, location: schema.batches.location })
+    .from(schema.batches)
+    .groupBy(schema.batches.optionId, schema.batches.location);
+  return new Set(rows.map((r) => `${r.optionId}:${r.location}`));
+}
+
+function isLowAt(
+  presence: Set<string>,
+  optionId: number,
+  location: StockLocationT,
+  stock: number,
+  threshold: number,
+): boolean {
+  return stock <= threshold && (stock > 0 || presence.has(`${optionId}:${location}`));
+}
+
+/** Voucher No: BM-YYYYMMDD-<seq>, per-day sequential (Pyae, 2026-12-01).
+ * The seq is the count of ALL sales created that day + 1 (voided
+ * vouchers included — their rows stay, so a number is never reused
+ * within the day). padStart(3) is a MINIMUM width, not a fixed width:
+ * seq 5 → "005", seq 999 → "999", seq 1000 → "1000", seq 1001 →
+ * "1001" — past 999 the suffix simply grows a digit, never truncated,
+ * never restarted. */
+function voucherNoFor(date: Date, seq: number): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `BM-${y}${m}${d}-${String(seq).padStart(3, "0")}`;
+}
+
+/** Stock transfer Reference No, auto-generated: ST-YYYYMMDD-NNNN. */
+function transferRefFor(date: Date, seq: number): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `ST-${y}${m}${d}-${String(seq).padStart(4, "0")}`;
+}
+
+/** Stock adjustment Reference No, auto-generated: SA-YYYYMMDD-NNNN. */
+function adjustmentRefFor(date: Date, seq: number): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `SA-${y}${m}${d}-${String(seq).padStart(4, "0")}`;
+}
+
+export const ADJUSTMENT_REASON_LABELS: Record<string, string> = {
+  count_error: "ရေတွက်လွဲ",
+  damaged: "ပျက်စီး",
+  expired: "သက်တမ်းကုန်",
+  lost: "ပျောက်",
+  other: "အခြား",
+  transfer_shortfall: "Transfer လမ်းမှာ လျော့",
+};
+
+/** Payment Reference No, auto-generated: PP-YYYYMMDD-NNNN for purchase
+ * payments, SP-YYYYMMDD-NNNN for sale payments (UltimatePOS-style). */
+function paymentRefFor(prefix: "PP" | "SP", date: Date, seq: number): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${prefix}-${y}${m}${d}-${String(seq).padStart(4, "0")}`;
+}
+
+/** A purchase's display Reference No: PO<year>/<id padded> — purchases
+ * have no stored ref column, so it derives from the creation year + id
+ * and is stable for the life of the record. */
+function purchaseRefNo(id: number, createdAt: Date): string {
+  return `PO${createdAt.getFullYear()}/${String(id).padStart(4, "0")}`;
+}
+
+const paymentMethod = z.enum(["cash", "kbzpay", "cbpay", "ayapay", "bank"]);
+
+const paymentOut = z.object({
+  id: z.number(),
+  referenceNo: z.string(),
+  amount: z.number(),
+  method: z.string(),
+  note: z.string(),
+  paidAt: z.string(),
+});
+
+/** Total paid toward each purchase from its linked purchase_payments. */
+async function purchasePaidMap(
+  ctx: Ctx,
+  purchaseIds: number[],
+): Promise<Map<number, number>> {
+  const out = new Map<number, number>();
+  if (purchaseIds.length === 0) return out;
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({
+      purchaseId: schema.purchasePayments.purchaseId,
+      total: sql<number>`coalesce(sum(${schema.purchasePayments.amount}), 0)`,
+    })
+    .from(schema.purchasePayments)
+    .where(inArray(schema.purchasePayments.purchaseId, purchaseIds))
+    .groupBy(schema.purchasePayments.purchaseId);
+  for (const r of rows) out.set(r.purchaseId, r.total);
+  return out;
+}
+
+/** Total paid toward each sale from its linked sale_payments (the sale's
+ * own amount_paid at the counter is added by the caller). */
+async function salePaidMap(ctx: Ctx, saleIds: number[]): Promise<Map<number, number>> {
+  const out = new Map<number, number>();
+  if (saleIds.length === 0) return out;
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({
+      saleId: schema.salePayments.saleId,
+      total: sql<number>`coalesce(sum(${schema.salePayments.amount}), 0)`,
+    })
+    .from(schema.salePayments)
+    .where(inArray(schema.salePayments.saleId, saleIds))
+    .groupBy(schema.salePayments.saleId);
+  for (const r of rows) out.set(r.saleId, r.total);
+  return out;
+}
+
+/** Next payment Reference No for today, counted from that table's rows
+ * created today (same per-day sequence pattern as transfers). */
+async function nextPaymentRef(
+  ctx: Ctx,
+  kind: "purchase" | "sale",
+): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const now = new Date();
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const dayEnd = new Date(dayStart.getTime() + 86400000);
+  const table = kind === "purchase" ? schema.purchasePayments : schema.salePayments;
+  const rows = await db
+    .select({ id: table.id })
+    .from(table)
+    .where(and(gte(table.createdAt, dayStart), lt(table.createdAt, dayEnd)));
+  return paymentRefFor(kind === "purchase" ? "PP" : "SP", now, rows.length + 1);
+}
+
+/** A sale's payment status in the 3-state form the Sell Details and its
+ * Activities log use (UltimatePOS-style): nothing paid → due, some paid
+ * → partial, fully covered → paid. List badges collapse this to
+ * paid / due (due covers partial there, with the remaining amount shown). */
+type SalePayStatus = "due" | "partial" | "paid";
+function salePayStatus(total: number, paid: number): SalePayStatus {
+  if (paid >= total) return "paid";
+  if (paid > 0) return "partial";
+  return "due";
+}
+
+/** Appends one row to a voucher's activity log. Called inline by the
+ * sale / sale-payment actions right after their own write lands. */
+async function logSaleActivity(
+  ctx: Ctx,
+  saleId: number,
+  action:
+    | "added"
+    | "payment_added"
+    | "payment_edited"
+    | "payment_deleted"
+    | "voided"
+    | "shipping_changed"
+    | "edited",
+  byWhom: string,
+  statusFrom: SalePayStatus | null,
+  statusTo: SalePayStatus | null,
+  note = "",
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db.insert(schema.saleActivities).values({
+    saleId,
+    action,
+    byWhom,
+    note,
+    statusFrom,
+    statusTo,
+  });
+}
+
+/** Who rang up a sale: the stored created_by, falling back to the
+ * by-whom of its "added" activity for vouchers sold before the column
+ * existed. "" when neither is known. */
+async function saleAddedBy(
+  ctx: Ctx,
+  sale: typeof schema.sales.$inferSelect,
+): Promise<string> {
+  if (sale.createdBy) return sale.createdBy;
+  const db = ctx.db<typeof schema>();
+  const [a] = await db
+    .select()
+    .from(schema.saleActivities)
+    .where(
+      and(
+        eq(schema.saleActivities.saleId, sale.id),
+        eq(schema.saleActivities.action, "added"),
+      ),
+    )
+    .limit(1);
+  return a?.byWhom ?? "";
+}
+
+/** Total paid toward one sale: the counter payment (amount_paid, 0 for
+ * credit sales) plus every linked sale payment. */
+async function salePaidTotal(ctx: Ctx, sale: typeof schema.sales.$inferSelect): Promise<number> {
+  const map = await salePaidMap(ctx, [sale.id]);
+  return sale.amountPaid + (map.get(sale.id) ?? 0);
+}
+
+// ---------- password / PIN hashing ----------
+//
+// Secrets are hashed with PBKDF2-HMAC-SHA256 (WebCrypto) and a per-secret
+// random 16-byte salt, stored as "pbkdf2$<iterations>$<salt b64>$<hash b64>".
+// Plaintext passwords/PINs are never stored, and hashes never leave the
+// server (no action returns them).
+
+const PBKDF2_ITERATIONS = 120000;
+
+function bytesToB64(bytes: Uint8Array): string {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s);
+}
+
+function b64ToBytes(b64: string): Uint8Array {
+  const s = atob(b64);
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+
+async function deriveSecretBits(
+  secret: string,
+  salt: Uint8Array,
+  iterations: number,
+  bitLength: number,
+): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
+    key,
+    bitLength,
+  );
+  return new Uint8Array(bits);
+}
+
+async function hashSecret(secret: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const hash = await deriveSecretBits(secret, salt, PBKDF2_ITERATIONS, 256);
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${bytesToB64(salt)}$${bytesToB64(hash)}`;
+}
+
+async function verifySecret(secret: string, stored: string): Promise<boolean> {
+  const parts = stored.split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isFinite(iterations) || iterations <= 0) return false;
+  const salt = b64ToBytes(parts[2] ?? "");
+  const expected = b64ToBytes(parts[3] ?? "");
+  if (expected.length === 0) return false;
+  const actual = await deriveSecretBits(secret, salt, iterations, expected.length * 8);
+  if (actual.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < actual.length; i++) diff |= (actual[i] ?? 0) ^ (expected[i] ?? 0);
+  return diff === 0;
+}
+
+// ---------- staff users & roles ----------
+
+/** Permission checklist, grouped by the app's real sections — modelled on
+ * the UltimatePOS role editor Pyae uses today, trimmed to what this POS
+ * actually has. Keys are "<section>.<action>". */
+const PERMISSION_SECTIONS: {
+  section: string;
+  label: string;
+  keys: { key: string; label: string }[];
+}[] = [
+  {
+    section: "sell",
+    label: "အရောင်း (Sell / POS)",
+    keys: [
+      { key: "sell.view", label: "အရောင်း ကြည့်ရန်" },
+      { key: "sell.add", label: "ရောင်းရန် (POS)" },
+      { key: "sell.edit", label: "ဘောင်ချာ ပြင်ရန် (Voucher Edit)" },
+      { key: "sell.payment", label: "Payment ထည့်/ပြင်/ဖျက် (Sale Payment)" },
+      { key: "sell.void", label: "ဘောင်ချာ ပယ်ဖျက်ရန်" },
+    ],
+  },
+  {
+    section: "products",
+    label: "ပစ္စည်းများ (Products)",
+    keys: [
+      { key: "products.view", label: "ပစ္စည်း ကြည့်ရန်" },
+      { key: "products.add", label: "ပစ္စည်း ထည့်ရန်" },
+      { key: "products.edit", label: "ပစ္စည်း ပြင်ရန်" },
+      { key: "products.delete", label: "ပစ္စည်း ဖျက်ရန်" },
+      { key: "products.view_cost", label: "ဝယ်ဈေး ကြည့်ရန်" },
+    ],
+  },
+  {
+    section: "stock",
+    label: "Stock",
+    keys: [
+      { key: "stock.view", label: "Stock ကြည့်ရန်" },
+      { key: "stock.transfer", label: "Stock ရွှေ့ရန်" },
+      { key: "stock.transfer_receive", label: "Transfer လက်ခံရန် (Receive Confirm)" },
+      { key: "stock.adjustment", label: "Stock Adjustment လုပ်ရန်" },
+      { key: "stock.report", label: "Stock / Expiry report ကြည့်ရန်" },
+    ],
+  },
+  {
+    section: "stationery",
+    label: "Stationery (ဆိုင်သုံး ပစ္စည်း)",
+    keys: [
+      { key: "stationery.issue", label: "Stationery ထုတ်ပေးရန် (Issue)" },
+      { key: "stationery.purchase", label: "Stationery ဝယ်သွင်းရန် (Purchase)" },
+      { key: "stationery.adjust", label: "Stationery ရေတွက် / Adjustment လုပ်ရန်" },
+      { key: "stationery.manage", label: "Stationery ပစ္စည်း ထည့်/ပြင်ရန်" },
+    ],
+  },
+  {
+    section: "purchase",
+    label: "ဝယ်ယူမှု (Purchase)",
+    keys: [
+      { key: "purchase.view", label: "ဝယ်ယူမှု ကြည့်ရန်" },
+      { key: "purchase.add", label: "Stock ဝယ်/သွင်းရန်" },
+      { key: "purchase.edit", label: "Purchase ပြင်ရန် (Edit Purchase)" },
+      { key: "purchase.payment", label: "Payment ထည့်/ပြင်/ဖျက် (Purchase Payment)" },
+    ],
+  },
+  {
+    section: "expense",
+    label: "အသုံးစရိတ် (Expense)",
+    keys: [
+      { key: "expense.manage", label: "အသုံးစရိတ် ထည့်/ပြင်/ဖျက် (Expense)" },
+    ],
+  },
+  {
+    section: "suppliers",
+    label: "Supplier (Contacts)",
+    keys: [
+      { key: "suppliers.view", label: "Supplier ကြည့်ရန်" },
+      { key: "suppliers.add", label: "Supplier ထည့်ရန်" },
+      { key: "suppliers.edit", label: "Supplier ပြင်ရန်" },
+      { key: "suppliers.delete", label: "Supplier ဖျက်ရန်" },
+      { key: "suppliers.pay", label: "Supplier ငွေပေးရန် (Pay Due)" },
+    ],
+  },
+  {
+    section: "reports",
+    label: "Report",
+    keys: [
+      { key: "reports.view", label: "Report ကြည့်ရန်" },
+      { key: "reports.profit", label: "Profit & Loss ကြည့်ရန်" },
+    ],
+  },
+  {
+    section: "customers",
+    label: "Customer",
+    keys: [
+      { key: "customers.view", label: "Customer ကြည့်ရန်" },
+      { key: "customers.add", label: "Customer ထည့်ရန်" },
+      { key: "customers.edit", label: "Customer ပြင်ရန်" },
+      { key: "customers.delete", label: "Customer ဖျက်ရန်" },
+      { key: "customers.import", label: "Customer Import လုပ်ရန် (Excel / CSV)" },
+    ],
+  },
+  {
+    section: "users",
+    label: "User စီမံရန်",
+    keys: [
+      { key: "users.view", label: "User ကြည့်ရန်" },
+      { key: "users.add", label: "User ထည့်ရန်" },
+      { key: "users.edit", label: "User ပြင်ရန်" },
+      { key: "users.delete", label: "User ဖျက်/ပိတ်ရန်" },
+    ],
+  },
+  {
+    section: "roles",
+    label: "Role စီမံရန်",
+    keys: [
+      { key: "roles.view", label: "Role ကြည့်ရန်" },
+      { key: "roles.add", label: "Role ထည့်ရန်" },
+      { key: "roles.edit", label: "Role ပြင်ရန်" },
+      { key: "roles.delete", label: "Role ဖျက်ရန်" },
+    ],
+  },
+  {
+    section: "settings",
+    label: "Settings",
+    keys: [{ key: "settings.access", label: "Settings ဝင်ရန်" }],
+  },
+];
+
+const ALL_PERMISSION_KEYS = new Set(
+  PERMISSION_SECTIONS.flatMap((s) => s.keys.map((k) => k.key)),
+);
+
+const BUILTIN_ADMIN_NAME = "Admin";
+
+function permsExcept(...excluded: string[]): string[] {
+  const ex = new Set(excluded);
+  return [...ALL_PERMISSION_KEYS].filter((k) => !ex.has(k));
+}
+
+/** Starter roles, seeded once when the roles table is empty. Permission sets
+ * follow the Admin2 pattern from Pyae's current POS: operational access is
+ * broad, but user/role management and profit reports stay restricted. */
+const SEED_ROLES: { name: string; description: string; permissions: string[] }[] = [
+  {
+    name: BUILTIN_ADMIN_NAME,
+    description: "အကုန် လုပ်ခွင့်ရှိတဲ့ အဓိက Admin — user/role စီမံတာပါ အပါအဝင်",
+    permissions: [...ALL_PERMISSION_KEYS],
+  },
+  {
+    name: "Manager",
+    description: "Admin2 ပုံစံ — ရောင်း/ဝယ်/stock အကုန် ရတယ်၊ user/role စီမံလို့ မရ၊ Profit & Loss မမြင်ရ၊ ဘောင်ချာ ပြင်ခွင့် (sell.edit) နဲ့ Purchase ပြင်ခွင့် (purchase.edit) နဲ့ Payment ထည့်/ပြင်/ဖျက်ခွင့် (sell.payment / purchase.payment) နဲ့ Stock Adjustment ခွင့် (stock.adjustment) နဲ့ Transfer လက်ခံခွင့် (stock.transfer_receive — လက်ခံရင် လျော့တာကို Adjustment အလိုအလျောက် ဝင်လို့) နဲ့ Customer Import ခွင့် (customers.import — အစုလိုက် data ပြောင်းတာမို့) က default ပိတ်ထားတယ် — Role editor မှာ ဖွင့်မှ ရမယ်",
+    permissions: permsExcept(
+      "users.view",
+      "users.add",
+      "users.edit",
+      "users.delete",
+      "roles.view",
+      "roles.add",
+      "roles.edit",
+      "roles.delete",
+      "reports.profit",
+      "sell.edit",
+      "sell.payment",
+      "purchase.edit",
+      "purchase.payment",
+      "stock.adjustment",
+      "stock.transfer_receive",
+      "customers.import",
+    ),
+  },
+  {
+    name: "Cashier",
+    description: "Counter အရောင်း — ရောင်းရန် နဲ့ ပစ္စည်း/customer ကြည့်ရုံပဲ",
+    permissions: ["sell.view", "sell.add", "products.view", "customers.view", "customers.add"],
+  },
+  {
+    name: "Stock Keeper",
+    description: "ဂိုဒေါင်/stock တာဝန်ခံ — stock, ဝယ်ယူမှု နဲ့ stock report",
+    permissions: [
+      "stock.view",
+      "stock.transfer",
+      "stock.transfer_receive",
+      "stock.report",
+      "purchase.view",
+      "purchase.add",
+      "products.view",
+      "suppliers.view",
+    ],
+  },
+  {
+    name: "Wholesale Staff",
+    description: "လက်ကားအရောင်း — wholesale ရောင်းရန် နဲ့ stock ကြည့်ရန်",
+    permissions: ["sell.view", "sell.add", "products.view", "stock.view", "customers.view", "customers.add"],
+  },
+];
+
+function parsePermissions(raw: string): string[] {
+  try {
+    const v = JSON.parse(raw) as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseLocations(raw: string): StockLocationT[] {
+  try {
+    const v = JSON.parse(raw) as unknown;
+    if (!Array.isArray(v)) return [];
+    return v.filter(
+      (x): x is StockLocationT =>
+        x === "retail" || x === "wholesale" || x === "warehouse",
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function ensureSeedRoles(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const existing = await db
+    .select({ c: sql<number>`count(*)` })
+    .from(schema.roles);
+  if ((existing[0]?.c ?? 0) === 0) {
+    const statements: BatchItem<"pg">[] = SEED_ROLES.map((r) =>
+      db.insert(schema.roles).values({
+        name: r.name,
+        description: r.description,
+        permissions: JSON.stringify(r.permissions),
+      }),
+    );
+    const [first, ...rest] = statements;
+    if (first) await db.batch([first, ...rest]);
+    return;
+  }
+  // Backfill (2026-12-02): roles stored before the Expense section
+  // existed — Pyae's rule is that Admin + Manager hold expense.manage
+  // (Admin is covered dynamically; the stored Manager role predates the
+  // key), so grant it to the stored Manager role once if missing.
+  const [mgr] = await db
+    .select()
+    .from(schema.roles)
+    .where(eq(schema.roles.name, "Manager"))
+    .limit(1);
+  if (mgr) {
+    const perms = parsePermissions(mgr.permissions);
+    if (!perms.includes("expense.manage")) {
+      await db
+        .update(schema.roles)
+        .set({
+          permissions: JSON.stringify([...perms, "expense.manage"]),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.roles.id, mgr.id));
+    }
+  }
+}
+
+const roleOut = z.object({
+  id: z.number(),
+  name: z.string(),
+  description: z.string(),
+  permissions: z.array(z.string()),
+  userCount: z.number(),
+  isBuiltinAdmin: z.boolean(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+const staffUserOut = z.object({
+  id: z.number(),
+  name: z.string(),
+  phone: z.string(),
+  email: z.string().nullable(),
+  roleId: z.number().nullable(),
+  roleName: z.string(),
+  accessLocations: z.array(z.string()),
+  primaryLocation: z.string(),
+  allowLogin: z.boolean(),
+  isActive: z.boolean(),
+  hasPassword: z.boolean(),
+  hasPin: z.boolean(),
+  basicSalary: z.number().nullable(),
+  joinDate: z.string().nullable(),
+  bankName: z.string(),
+  bankAccountName: z.string(),
+  bankAccountNumber: z.string(),
+  kbzpayPhone: z.string(),
+  cbpayPhone: z.string(),
+  ayapayPhone: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+const authResult = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  user: z
+    .object({
+      id: z.number(),
+      name: z.string(),
+      phone: z.string(),
+      roleId: z.number().nullable(),
+      roleName: z.string(),
+      permissions: z.array(z.string()),
+      accessLocations: z.array(z.string()),
+      primaryLocation: z.string(),
+    })
+    .nullable(),
+});
+
+// ---------- suppliers (Contacts) ----------
+
+const supplierOut = z.object({
+  id: z.number(),
+  businessName: z.string(),
+  contactName: z.string(),
+  mobile: z.string(),
+  email: z.string().nullable(),
+  address: z.string(),
+  city: z.string(),
+  country: z.string(),
+  payTerm: z.string(),
+  openingBalance: z.number(),
+  brands: z.string(),
+  bankName: z.string(),
+  bankAccountName: z.string(),
+  bankAccountNumber: z.string(),
+  kbzpayPhone: z.string(),
+  cbpayPhone: z.string(),
+  ayapayPhone: z.string(),
+  note: z.string(),
+  totalPurchased: z.number(),
+  totalPaid: z.number(),
+  due: z.number(),
+  advance: z.number(),
+  purchaseCount: z.number(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+type SupplierRow = typeof schema.suppliers.$inferSelect;
+
+/** Money for one supplier, always computed from source rows — never a
+ * stored running total: due = opening + purchased − paid (floored at 0);
+ * any overpayment shows as advance. */
+async function supplierMoney(
+  ctx: Ctx,
+  supplierId: number,
+  openingBalance: number,
+): Promise<{ totalPurchased: number; totalPaid: number; due: number; advance: number; purchaseCount: number }> {
+  const db = ctx.db<typeof schema>();
+  const pur = await db
+    .select({
+      total: sql<number>`coalesce(sum(${schema.purchases.totalCost}), 0)`,
+      c: sql<number>`count(*)`,
+    })
+    .from(schema.purchases)
+    .where(eq(schema.purchases.supplierId, supplierId));
+  const pay = await db
+    .select({ total: sql<number>`coalesce(sum(${schema.supplierPayments.amount}), 0)` })
+    .from(schema.supplierPayments)
+    .where(eq(schema.supplierPayments.supplierId, supplierId));
+  // Payments recorded against this supplier's individual purchases count
+  // toward the supplier's total paid exactly once (they live in their own
+  // table, never duplicated into supplier_payments).
+  const purPay = await db
+    .select({
+      total: sql<number>`coalesce(sum(${schema.purchasePayments.amount}), 0)`,
+    })
+    .from(schema.purchasePayments)
+    .innerJoin(
+      schema.purchases,
+      eq(schema.purchasePayments.purchaseId, schema.purchases.id),
+    )
+    .where(eq(schema.purchases.supplierId, supplierId));
+  const totalPurchased = pur[0]?.total ?? 0;
+  const totalPaid = (pay[0]?.total ?? 0) + (purPay[0]?.total ?? 0);
+  const balance = openingBalance + totalPurchased - totalPaid;
+  return {
+    totalPurchased,
+    totalPaid,
+    due: Math.max(0, balance),
+    advance: Math.max(0, -balance),
+    purchaseCount: pur[0]?.c ?? 0,
+  };
+}
+
+async function toSupplierOut(ctx: Ctx, s: SupplierRow): Promise<z.infer<typeof supplierOut>> {
+  const money = await supplierMoney(ctx, s.id, s.openingBalance);
+  return {
+    id: s.id,
+    businessName: s.businessName,
+    contactName: s.contactName,
+    mobile: s.mobile,
+    email: s.email,
+    address: s.address,
+    city: s.city,
+    country: s.country,
+    payTerm: s.payTerm,
+    openingBalance: s.openingBalance,
+    brands: s.brands,
+    bankName: s.bankName,
+    bankAccountName: s.bankAccountName,
+    bankAccountNumber: s.bankAccountNumber,
+    kbzpayPhone: s.kbzpayPhone,
+    cbpayPhone: s.cbpayPhone,
+    ayapayPhone: s.ayapayPhone,
+    note: s.note,
+    ...money,
+    createdAt: s.createdAt.toISOString(),
+    updatedAt: s.updatedAt.toISOString(),
+  };
+}
+
+/** Admin approval payload for reversing a Completed stock transfer: the
+ * phone + 4-digit PIN of a staff user holding the Admin role. (The
+ * send-approval gate does NOT use this — Pyae, 2026-12-09: approving a
+ * Pending transfer needs no phone+PIN re-entry, the logged-in Admin
+ * account pressing Approve is the identity check; see
+ * requireAdminLogin.) */
+const adminApproval = z.object({
+  phone: z.string().trim().min(3).max(30),
+  pin: z.string().regex(/^\d{4}$/, "PIN က ဂဏန်း 4 လုံး အတိအကျ ဖြစ်ရပါမယ်"),
+});
+
+/** Server-side gate (Pyae, 2026-12-01): moving a Completed stock
+ * transfer BACK (to Pending or In Transit) is Admin-only — any
+ * staff user whose role is the built-in Admin role may approve; nobody
+ * else can (managers do NOT count, and there is deliberately no Roles
+ * toggle for this). The approval is verified here, at the moment of the
+ * change, against the user's stored PIN hash — the client cannot bypass
+ * it by hiding or enabling a control. `what` names the gated move in the
+ * refusal messages. Returns the approving admin's name. */
+async function requireAdminApproval(
+  ctx: Ctx,
+  approval: z.infer<typeof adminApproval> | undefined,
+  what = "Received transfer ကို ပြန်ပြောင်းတာ",
+): Promise<string> {
+  if (!approval)
+    throw new Error(
+      `${what} အတွက် Admin အတည်ပြုချက် လိုပါတယ် — Admin role ရှိတဲ့ user ရဲ့ ဖုန်းနံပါတ် နဲ့ PIN ထည့်ပါ`,
+    );
+  const db = ctx.db<typeof schema>();
+  const [u] = await db
+    .select()
+    .from(schema.staffUsers)
+    .where(eq(schema.staffUsers.phone, approval.phone))
+    .limit(1);
+  if (!u || !u.isActive || !u.allowLogin)
+    throw new Error(
+      "Admin အတည်ပြုချက် မအောင်မြင်ပါ — ဒီဖုန်းနံပါတ်နဲ့ login ဝင်လို့ရတဲ့ user မရှိပါ",
+    );
+  if (!u.pinHash)
+    throw new Error(
+      "ဒီ user အတွက် PIN မသတ်မှတ်ရသေးပါ — Users tab မှာ PIN အရင် သတ်မှတ်ပါ",
+    );
+  const okPin = await verifySecret(approval.pin, u.pinHash);
+  if (!okPin) throw new Error("PIN မှားနေပါတယ် — ပြန်စစ်ပြီး ထပ်ရိုက်ပါ");
+  const role = u.roleId
+    ? (await db.select().from(schema.roles).where(eq(schema.roles.id, u.roleId)).limit(1))[0]
+    : undefined;
+  if (!role || role.name !== BUILTIN_ADMIN_NAME)
+    throw new Error(
+      `ဒီ user က Admin role မဟုတ်ပါ — ${what} ကို Admin role ရှိတဲ့ user ပဲ လုပ်လို့ ရပါတယ်`,
+    );
+  return u.name;
+}
+
+// ---------- login-based views: Admin sees profit + cost, staff do not ----------
+//
+// Pyae's rule (2026-12-01, corrected approach — NO per-action PIN popup):
+// the POS starts with a login (phone + PIN or password, the staff users
+// from the Users tab). Who logged in decides the VIEW: an Admin login
+// gets the admin view (profit figures + cost prices visible); any staff
+// login gets the staff view (no profit, no cost prices anywhere). The
+// client sends the credentials it captured at login as `viewerAuth` on
+// every action whose response can carry profit/cost, and the server
+// re-verifies them HERE on each call — a staff login (or no login) gets
+// those fields back as null, never the real numbers, so hiding them in
+// the UI is not the only barrier. SETUP MODE: while the staff_users
+// table is still empty there is nobody who could log in, so the view is
+// open (the owner is setting the shop up and creates the first Admin
+// user in the Users tab); the moment one user exists, login is required
+// and this returns true only for a verified Admin.
+const viewerAuth = z
+  .object({
+    phone: z.string().trim().min(3).max(30),
+    secret: z.string().min(1).max(100),
+    kind: z.enum(["pin", "password"]),
+  })
+  .optional();
+
+type ViewerAuth = z.infer<typeof viewerAuth>;
+
+/** The verified Admin login's name, or null when viewerAuth does not
+ * verify as a staff user holding the built-in Admin role. Setup mode
+ * (no staff users yet) returns "" — open, like viewerIsAdmin always
+ * was, but with no name to stamp. */
+async function adminLoginName(
+  ctx: Ctx,
+  auth: ViewerAuth,
+): Promise<string | null> {
+  const db = ctx.db<typeof schema>();
+  const count = await db
+    .select({ c: sql<number>`count(*)` })
+    .from(schema.staffUsers);
+  if ((count[0]?.c ?? 0) === 0) return ""; // setup mode — no users yet
+  if (!auth) return null;
+  const [u] = await db
+    .select()
+    .from(schema.staffUsers)
+    .where(eq(schema.staffUsers.phone, auth.phone))
+    .limit(1);
+  if (!u || !u.isActive || !u.allowLogin) return null;
+  const stored = auth.kind === "pin" ? u.pinHash : u.passwordHash;
+  if (!stored) return null;
+  if (!(await verifySecret(auth.secret, stored))) return null;
+  if (!u.roleId) return null;
+  const [role] = await db
+    .select()
+    .from(schema.roles)
+    .where(eq(schema.roles.id, u.roleId))
+    .limit(1);
+  return role?.name === BUILTIN_ADMIN_NAME ? u.name : null;
+}
+
+async function viewerIsAdmin(
+  ctx: Ctx,
+  auth: ViewerAuth,
+): Promise<boolean> {
+  return (await adminLoginName(ctx, auth)) !== null;
+}
+
+/** Gate for approving / rejecting a Pending transfer's send (Pyae,
+ * 2026-12-09): the LOGIN must hold the Admin role — managers do not
+ * count and there is no Roles toggle. No phone+PIN re-entry: the
+ * logged-in Admin account pressing Approve is the identity check (the
+ * credentials are still re-verified here from viewerAuth, so a staff
+ * login cannot fake it from the client). Returns the Admin's name for
+ * the approval stamp / log. */
+async function requireAdminLogin(
+  ctx: Ctx,
+  auth: ViewerAuth,
+  what: string,
+): Promise<string> {
+  const name = await adminLoginName(ctx, auth);
+  if (name === null)
+    throw new Error(
+      `${what} ကို Admin role နဲ့ login ဝင်ထားတဲ့ user ပဲ လုပ်လို့ ရပါတယ် — Admin account နဲ့ ဝင်ပြီး လုပ်ပါ`,
+    );
+  return name;
+}
+
+/** Permission gate for an action, checked against the LOGIN (viewerAuth):
+ * true when the verified logged-in user's role carries the permission
+ * key — the built-in Admin role always carries every key (including
+ * keys added after the role was seeded, whose stored list predates
+ * them). Setup mode (no staff users exist yet) is open, exactly like
+ * viewerIsAdmin. Used by updateSale (sell.edit) and, through
+ * requirePermission, by the payment actions (sell.payment /
+ * purchase.payment / suppliers.pay). */
+async function viewerHasPermission(
+  ctx: Ctx,
+  auth: ViewerAuth,
+  key: string,
+): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const count = await db
+    .select({ c: sql<number>`count(*)` })
+    .from(schema.staffUsers);
+  if ((count[0]?.c ?? 0) === 0) return true; // setup mode — no users yet
+  if (!auth) return false;
+  const [u] = await db
+    .select()
+    .from(schema.staffUsers)
+    .where(eq(schema.staffUsers.phone, auth.phone))
+    .limit(1);
+  if (!u || !u.isActive || !u.allowLogin) return false;
+  const stored = auth.kind === "pin" ? u.pinHash : u.passwordHash;
+  if (!stored) return false;
+  if (!(await verifySecret(auth.secret, stored))) return false;
+  if (!u.roleId) return false;
+  const [role] = await db
+    .select()
+    .from(schema.roles)
+    .where(eq(schema.roles.id, u.roleId))
+    .limit(1);
+  if (!role) return false;
+  if (role.name === BUILTIN_ADMIN_NAME) return true;
+  return parsePermissions(role.permissions).includes(key);
+}
+
+/** Throws the standard Burmese refusal when the login in viewerAuth
+ * does not hold the permission key. Used by the payment actions
+ * (Pyae, 2026-12-01): recording / editing / deleting a payment needs
+ * the same kind of role permission as voucher Edit — sell.payment for
+ * voucher payments, purchase.payment for purchase payments,
+ * suppliers.pay for the supplier Pay Due — and, since the 2026-12-04
+ * permission audit, by purchase creation (purchase.add), the transfer
+ * writes (stock.transfer) and transfer receive-confirm
+ * (stock.transfer_receive): every feature that moves money, stock or
+ * prices, or reveals profit/cost, carries a Roles toggle and is
+ * enforced here, per Pyae's standing rule. */
+async function requirePermission(
+  ctx: Ctx,
+  auth: ViewerAuth,
+  key: string,
+  what: string,
+): Promise<void> {
+  if (!(await viewerHasPermission(ctx, auth, key)))
+    throw new Error(
+      `${what} မရှိပါ — ${key} permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)`,
+    );
+}
+
+// ---------- customer phone normalization + import (2026-12-08) ----------
+//
+// PHONE RULE (Pyae, 2026-12-08 — the website's 09... format is the
+// identity key everywhere: import, Sell search, customer add, and the
+// future website merge all use this ONE rule): strip spaces/dashes and
+// any leading +; a Myanmar country-code number 95 + 9... becomes
+// 0 + the rest — covering both old-POS forms, 12-digit 959799476150 →
+// 09799476150 and short 10-digit 9595104921 → 095104921. Numbers that
+// are not Myanmar 95... (e.g. Korean 8210..., Singapore 65...) are kept
+// as their bare digits and flagged in the import preview, never
+// rewritten into a guessed Myanmar number.
+function normalizePhone(raw: string): string {
+  const digits = raw.replace(/\D/g, "");
+  if (digits.startsWith("959")) return `09${digits.slice(3)}`;
+  if (digits.startsWith("95")) return `0${digits.slice(2)}`;
+  return digits;
+}
+
+/** The ONE shared Walk-In customer (Pyae, 2026-12-09): a sale where
+ * staff pick no customer is attached to this single record — like the
+ * old POS, whose Walk-In carries phone 09000001111 — instead of leaving
+ * the voucher customerless or creating a fresh customer per sale. An
+ * existing Walk-In (by name variant, or by that phone from the old-POS
+ * import) is reused; the record is created only when none exists. */
+const WALK_IN_NAME = "Walk-In";
+const WALK_IN_PHONE = "09000001111";
+const WALK_IN_VARIANTS = ["walk-in", "walk in", "walk-in customer", "walk-in,"];
+
+function isWalkInName(name: string): boolean {
+  return WALK_IN_VARIANTS.includes(name.trim().toLowerCase());
+}
+
+async function ensureWalkInCustomer(
+  ctx: Ctx,
+): Promise<{ id: number; name: string }> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.customers)
+    .where(
+      or(
+        sql`lower(trim(${schema.customers.name})) in (${sql.join(
+          WALK_IN_VARIANTS.map((v) => sql`${v}`),
+          sql`, `,
+        )})`,
+        eq(schema.customers.phone, WALK_IN_PHONE),
+      ),
+    )
+    .orderBy(asc(schema.customers.id))
+    .limit(1);
+  const found = rows[0];
+  if (found) return { id: found.id, name: WALK_IN_NAME };
+  const ins = await db
+    .insert(schema.customers)
+    .values({ name: WALK_IN_NAME, phone: WALK_IN_PHONE })
+    .returning({ id: schema.customers.id });
+  const id = ins[0]?.id;
+  if (!id) throw new Error("Walk-In customer ဖန်တီးလို့ မရပါ — ပြန်စမ်းပါ");
+  return { id, name: WALK_IN_NAME };
+}
+
+/** Split a raw mobile cell that may hold several numbers
+ * ("959... , 959..." or "959... / 959...") into normalized numbers,
+ * order kept, duplicates dropped. */
+function splitPhones(raw: string): string[] {
+  const out: string[] = [];
+  for (const part of raw.split(/[,;/]/)) {
+    const p = normalizePhone(part);
+    if (p && !out.includes(p)) out.push(p);
+  }
+  return out;
+}
+
+/** A phone to eyeball in the import preview: not a Myanmar 09 number
+ * of 9–11 digits (09 + 7–9 digits). Flagged phones still import
+ * as-is — they never block the rest of the file. */
+function isFlaggedPhone(phone: string): boolean {
+  return !/^09\d{7,9}$/.test(phone);
+}
+
+type CustomerImportRow = {
+  name: string;
+  phone: string;
+  secondPhone: string;
+  facebookName: string;
+  businessName: string;
+  email: string;
+  address: string;
+  addressDetail: string;
+  note: string;
+};
+
+type MergedCustomer = {
+  name: string;
+  phone: string;
+  secondPhone: string;
+  facebookName: string;
+  businessName: string;
+  email: string;
+  address: string;
+  note: string;
+  sourceRows: number;
+};
+
+/** Join Address + Custom Field 1 (the detailed address), deduped: when
+ * one already contains the other, the longer one wins alone. */
+function joinCustomerAddress(address: string, detail: string): string {
+  const a = address.trim();
+  const b = detail.trim();
+  if (!a) return b;
+  if (!b) return a;
+  if (a.toLowerCase().includes(b.toLowerCase())) return a;
+  if (b.toLowerCase().includes(a.toLowerCase())) return b;
+  return `${a}, ${b}`;
+}
+
+/** Plan a customer import (shared by preview and apply, so the preview
+ * is exactly what apply will do): skip footer/blank rows with a
+ * report, merge rows by normalized primary phone keeping the most
+ * complete name/address, the first second phone, and every distinct
+ * delivery note. Extra numbers beyond the second are preserved in the
+ * note ("အပိုဖုန်း: ...") instead of being dropped. The old POS marks
+ * stale duplicates by suffixing the NAME with " Inactive" — that is a
+ * status marker, not part of the name, so it is stripped. */
+function planCustomerImport(rows: CustomerImportRow[]): {
+  merged: MergedCustomer[];
+  validRows: number;
+  skipped: { rowNo: number; name: string; phone: string; reason: string }[];
+  flagged: { name: string; phone: string; field: string; reason: string }[];
+  duplicateGroups: { name: string; phone: string; rows: number }[];
+} {
+  const skipped: { rowNo: number; name: string; phone: string; reason: string }[] = [];
+  type Acc = {
+    name: string;
+    phones: string[];
+    facebookName: string;
+    businessName: string;
+    email: string;
+    address: string;
+    notes: string[];
+    sourceRows: number;
+  };
+  const byPhone = new Map<string, Acc>();
+  let validRows = 0;
+  rows.forEach((row, i) => {
+    const rowNo = i + 2; // spreadsheet row (header = 1)
+    const name = row.name.trim().replace(/\s+Inactive$/i, "");
+    const phones = [...splitPhones(row.phone), ...splitPhones(row.secondPhone)].filter(
+      (p, idx, arr) => arr.indexOf(p) === idx,
+    );
+    const primary = phones[0] ?? "";
+    if (!name || !primary) {
+      skipped.push({
+        rowNo,
+        name: row.name.trim(),
+        phone: row.phone.trim(),
+        reason:
+          !name && /total/i.test(row.phone)
+            ? "Total footer အတန်း — ကျော်လိုက်ပါတယ်"
+            : !name
+              ? "နာမည် မပါပါ — ကျော်လိုက်ပါတယ်"
+              : "ဖုန်းနံပါတ် မပါပါ / မမှန်ပါ — ကျော်လိုက်ပါတယ်",
+      });
+      return;
+    }
+    validRows++;
+    const address = joinCustomerAddress(row.address, row.addressDetail);
+    const acc = byPhone.get(primary);
+    if (!acc) {
+      byPhone.set(primary, {
+        name,
+        phones,
+        facebookName: row.facebookName.trim(),
+        businessName: row.businessName.trim(),
+        email: row.email.trim(),
+        address,
+        notes: row.note.trim() ? [row.note.trim()] : [],
+        sourceRows: 1,
+      });
+      return;
+    }
+    acc.sourceRows++;
+    if (name.length > acc.name.length) acc.name = name;
+    for (const p of phones) if (!acc.phones.includes(p)) acc.phones.push(p);
+    if (!acc.facebookName) acc.facebookName = row.facebookName.trim();
+    if (!acc.businessName) acc.businessName = row.businessName.trim();
+    if (!acc.email) acc.email = row.email.trim();
+    if (address.length > acc.address.length) acc.address = address;
+    const note = row.note.trim();
+    if (note && !acc.notes.includes(note)) acc.notes.push(note);
+  });
+
+  const merged: MergedCustomer[] = [];
+  const flagged: { name: string; phone: string; field: string; reason: string }[] = [];
+  const duplicateGroups: { name: string; phone: string; rows: number }[] = [];
+  for (const [phone, acc] of byPhone) {
+    const secondPhone = acc.phones[1] ?? "";
+    const extraPhones = acc.phones.slice(2);
+    const noteParts = [
+      ...acc.notes,
+      ...extraPhones.map((p) => `အပိုဖုန်း: ${p}`),
+    ];
+    merged.push({
+      name: acc.name,
+      phone,
+      secondPhone,
+      facebookName: acc.facebookName,
+      businessName: acc.businessName,
+      email: acc.email,
+      address: acc.address,
+      note: noteParts.join(" · "),
+      sourceRows: acc.sourceRows,
+    });
+    if (acc.sourceRows > 1)
+      duplicateGroups.push({ name: acc.name, phone, rows: acc.sourceRows });
+    if (isFlaggedPhone(phone))
+      flagged.push({
+        name: acc.name,
+        phone,
+        field: "phone",
+        reason: "09 နဲ့ စတဲ့ မြန်မာဖုန်း ပုံစံ မဟုတ်ပါ / ဂဏန်း အရေအတွက် မမှန်ပါ",
+      });
+    if (secondPhone && isFlaggedPhone(secondPhone))
+      flagged.push({
+        name: acc.name,
+        phone: secondPhone,
+        field: "secondPhone",
+        reason: "ဒုတိယဖုန်း — 09 ပုံစံ မဟုတ်ပါ / ဂဏန်း အရေအတွက် မမှန်ပါ",
+      });
+  }
+  duplicateGroups.sort((a, b) => b.rows - a.rows);
+  return { merged, validRows, skipped, flagged, duplicateGroups };
+}
+
+// ---------- settings + business locations (Pyae, 2026-12-02) ----------
+//
+// The Settings tab's storage: business profile / receipt footer / paper
+// size in app_settings (key/value), and the location REGISTRY in
+// business_locations — exactly three locations today (retail /
+// wholesale / warehouse; Retail = the Thuwana shop, Tamwe is closed and
+// is not a location), with room to add more later from Settings. The
+// registry seeds itself once from the built-ins (migration 0015 also
+// seeds it; ensureLocations covers databases created either way).
+
+type LocationRow = typeof schema.businessLocations.$inferSelect;
+
+const BUILTIN_LOCATIONS: {
+  code: string;
+  name: string;
+  kind: "sale" | "stock";
+  invoiceLayout: "retail" | "wholesale";
+  sortOrder: number;
+}[] = [
+  { code: "retail", name: "Retail", kind: "sale", invoiceLayout: "retail", sortOrder: 1 },
+  { code: "wholesale", name: "Wholesale", kind: "sale", invoiceLayout: "wholesale", sortOrder: 2 },
+  { code: "warehouse", name: "Warehouse", kind: "stock", invoiceLayout: "retail", sortOrder: 3 },
+];
+
+async function ensureLocations(ctx: Ctx): Promise<LocationRow[]> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.businessLocations)
+    .orderBy(asc(schema.businessLocations.sortOrder), asc(schema.businessLocations.id));
+  if (rows.length > 0) return rows;
+  const statements: BatchItem<"pg">[] = BUILTIN_LOCATIONS.map((l) =>
+    db.insert(schema.businessLocations).values({ ...l, isActive: true }),
+  );
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
+  return db
+    .select()
+    .from(schema.businessLocations)
+    .orderBy(asc(schema.businessLocations.sortOrder), asc(schema.businessLocations.id));
+}
+
+async function loadLocation(ctx: Ctx, code: string): Promise<LocationRow | undefined> {
+  const rows = await ensureLocations(ctx);
+  return rows.find((l) => l.code === code);
+}
+
+/** Write gate: the code must be a registered, ACTIVE location. */
+async function requireStockLocation(ctx: Ctx, code: string): Promise<LocationRow> {
+  const loc = await loadLocation(ctx, code);
+  if (!loc || !loc.isActive)
+    throw new Error(
+      `နေရာ "${code}" မရှိပါ / ပိတ်ထားပါတယ် — Settings → Business Locations မှာ အရင် ထည့်ပါ`,
+    );
+  return loc;
+}
+
+/** Write gate for selling: registered, active, and kind "sale". */
+async function requireSaleLocation(ctx: Ctx, code: string): Promise<LocationRow> {
+  const loc = await requireStockLocation(ctx, code);
+  if (loc.kind !== "sale")
+    throw new Error(
+      `${loc.name} က stock နေရာပဲ ဖြစ်ပါတယ် — အရောင်း လုပ်လို့ မရပါ (Settings မှာ "Sell လို့ရ" လို့ ပြောင်းမှ ရပါမယ်)`,
+    );
+  return loc;
+}
+
+const SETTING_DEFAULTS: Record<string, string> = {
+  business_name: "Beauty & Me",
+  business_address: "တိုက် 7 အခန်း 2, ယုဇနအိမ်ယာ, သံသုမာလမ်းမကြီး",
+  business_phone: "09765117366",
+  business_hours: "9 AM – 6 PM",
+  receipt_footer: "ကျေးဇူးတင်ပါတယ် — Thank you!",
+  receipt_paper: "80mm",
+};
+
+async function loadSettingsMap(ctx: Ctx): Promise<Map<string, string>> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.appSettings);
+  return new Map(rows.map((r) => [r.key, r.value]));
+}
+
+function settingValue(map: Map<string, string>, key: string): string {
+  return map.get(key) ?? SETTING_DEFAULTS[key] ?? "";
+}
+
+async function writeSettings(
+  ctx: Ctx,
+  entries: { key: string; value: string }[],
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const statements: BatchItem<"pg">[] = entries.map((e) =>
+    db
+      .insert(schema.appSettings)
+      .values({ key: e.key, value: e.value })
+      .onConflictDoUpdate({
+        target: schema.appSettings.key,
+        set: { value: e.value },
+      }),
+  );
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
+}
+
+/** Shipping Details dropdown (Pyae, 2026-12-09): the delivery-method
+ * list staff pick from on the Sell screen — COLLECTION (ဆိုင်လာယူ,
+ * the default) / ROYAL / KKL / SAFE / AWAY (နယ် customer) / DEF
+ * (default = ရန်ကုန်မြို့တွင်း အထုတ်) — editable in Settings, stored
+ * as a JSON array in app_settings. "Other" free text is a client-side
+ * choice on top of this list, never a list entry. */
+const DEFAULT_SHIPPING_METHODS = [
+  "COLLECTION",
+  "ROYAL",
+  "KKL",
+  "SAFE",
+  "AWAY",
+  "DEF",
+];
+
+function stringListFrom(
+  map: Map<string, string>,
+  key: string,
+  defaults: string[],
+): string[] {
+  const raw = map.get(key);
+  if (!raw) return [...defaults];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      const list = parsed
+        .filter((m): m is string => typeof m === "string")
+        .map((m) => m.trim())
+        .filter(Boolean);
+      if (list.length > 0) return list;
+    }
+  } catch {
+    // Corrupt value — fall through to the defaults.
+  }
+  return [...defaults];
+}
+
+function shippingMethodsFrom(map: Map<string, string>): string[] {
+  return stringListFrom(map, "shipping_methods", DEFAULT_SHIPPING_METHODS);
+}
+
+/** Voucher Source (Pyae, 2026-12-09): WHERE the order came from —
+ * channel counter (ကောင်တာ, the default) / website / messenger, and
+ * for Messenger the Page it came through. Staff used to write the
+ * Page in a note on every Messenger voucher; the picker replaces
+ * that typing (consistent spelling, filterable), and when the
+ * website / Messenger bot connection comes it fills the same two
+ * fields automatically. The Page list is editable in Settings,
+ * stored as a JSON array in app_settings; each voucher snapshots
+ * the chosen text. Legacy vouchers keep channel "" (shown "—"). */
+const DEFAULT_MESSENGER_PAGES = [
+  "BeBreeze",
+  "P.Calm",
+  "ANUA",
+  "Kundal",
+  "Beauty & Me",
+];
+
+function messengerPagesFrom(map: Map<string, string>): string[] {
+  return stringListFrom(map, "messenger_pages", DEFAULT_MESSENGER_PAGES);
+}
+
+/** Normalize a voucher's Source: the Page only exists on Messenger
+ * vouchers (and is required there — a Messenger voucher with no Page
+ * is exactly the note-typing problem this field replaces); every
+ * other channel clears it. Channel "" = legacy voucher, kept as-is. */
+function normalizeSource(
+  channel: string,
+  page: string,
+): { sourceChannel: "" | "counter" | "website" | "messenger"; sourcePage: string } {
+  if (channel === "messenger") {
+    const sourcePage = page.trim();
+    if (!sourcePage)
+      throw new Error("Source — Messenger ရွေးထားရင် Page ရွေးပေးပါ");
+    return { sourceChannel: "messenger", sourcePage };
+  }
+  if (channel === "counter" || channel === "website")
+    return { sourceChannel: channel, sourcePage: "" };
+  return { sourceChannel: "", sourcePage: "" };
+}
+
+/** Normalize a voucher's Shipping Details + fee: blank means the
+ * COLLECTION default, and COLLECTION (ဆိုင်လာယူ) never carries a fee.
+ * The fee is NEVER added to the voucher total — paid on delivery. */
+function normalizeShipping(
+  details: string,
+  fee: number,
+): { shippingDetails: string; shippingFee: number } {
+  const shippingDetails = details.trim() || "COLLECTION";
+  const shippingFee =
+    shippingDetails.toLowerCase() === "collection" ? 0 : Math.max(0, fee);
+  return { shippingDetails, shippingFee };
+}
+
+/** How a discount was entered (Pyae, 2026-12-09): "percent" (value =
+ * the entered %, e.g. 10 or 12.5) or "fixed" (value = Ks). "" = not
+ * recorded (voucher sold before this existed, or no discount) — those
+ * keep displaying exactly as before. The Ks amount stays the money
+ * truth everywhere; type/value are display metadata only, so totals /
+ * due / FIFO costing never read them. */
+const discountType = z.enum(["", "fixed", "percent"]).default("");
+const discountValue = z.number().min(0).max(100000000).default(0);
+
+/** Normalize discount display metadata against its Ks amount: no Ks
+ * discount → no type; fixed → value pinned to the Ks amount (an
+ * over-large fixed entry is capped to the gross client-side, and the
+ * stored value must match what was actually deducted); percent →
+ * the entered % must be a real percentage. "" with a Ks amount is
+ * the legacy case and is kept as-is. */
+function normalizeDiscountMeta(
+  type: "" | "fixed" | "percent",
+  value: number,
+  amountKs: number,
+): { type: "" | "fixed" | "percent"; value: number } {
+  if (amountKs <= 0) return { type: "", value: 0 };
+  if (type === "fixed") return { type, value: amountKs };
+  if (type === "percent") {
+    if (value <= 0 || value > 100)
+      throw new Error("Discount % က 0 ထက် ကြီးပြီး 100 ထက် မများရပါ");
+    return { type, value };
+  }
+  return { type: "", value: 0 };
+}
+
+/** Merge two duplicate lines' discount metadata (same option rung up
+ * twice): identical type+value survives, a zero-discount side yields
+ * to the other, and anything else becomes "" (unknown — legacy
+ * display) rather than claiming a % that was never entered as one. */
+function mergeDiscountMeta(
+  a: { type: "" | "fixed" | "percent"; value: number; amountKs: number },
+  b: { type: "" | "fixed" | "percent"; value: number; amountKs: number },
+): { type: "" | "fixed" | "percent"; value: number } {
+  if (a.amountKs <= 0) return { type: b.type, value: b.value };
+  if (b.amountKs <= 0) return { type: a.type, value: a.value };
+  if (a.type === b.type && a.value === b.value)
+    return { type: a.type, value: a.value };
+  return { type: "", value: 0 };
+}
+
+/** URL-safe-ish location code from a display name: "Retail 2" →
+ * "retail_2". Uniqueness is the caller's job (suffix on collision). */
+function locationCodeFromName(name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 32);
+  return base || "location";
+}
+
+// ---------- expenses ----------
+
+type ExpenseRow = typeof schema.expenses.$inferSelect;
+
+/** The day an expense belongs to (YYYY-MM-DD): its entered date, or —
+ * for the legacy auto Delivery rows that predate expense entry — the
+ * local day it was created. ALL period totals (P&L, Expense Report,
+ * Home card, Expense list) use this effective date. */
+function expenseDay(e: ExpenseRow): string {
+  if (e.expenseDate) return e.expenseDate;
+  const d = e.createdAt;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function expenseInRange(e: ExpenseRow, fromMs: number, toMs: number): boolean {
+  const t = new Date(`${expenseDay(e)}T00:00:00`).getTime();
+  return t >= fromMs && t < toMs;
+}
+
+/** YYYY-MM-DD shifted by whole months, clamping the day to the target
+ * month's length (31 Jan + 1 month → 28/29 Feb). */
+function addMonthsStr(day: string, months: number): string {
+  const [y = 1970, m = 1, d = 1] = day.split("-").map(Number);
+  const first = new Date(y, m - 1 + months, 1);
+  const lastDay = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
+  const res = new Date(first.getFullYear(), first.getMonth(), Math.min(d, lastDay));
+  return `${res.getFullYear()}-${String(res.getMonth() + 1).padStart(2, "0")}-${String(res.getDate()).padStart(2, "0")}`;
+}
+
+const DEFAULT_EXPENSE_CATEGORIES = [
+  "Rent",
+  "Salary",
+  "Electricity",
+  "Internet",
+  "Phone Bill",
+  "Water",
+  "Transport",
+  "Food",
+  "Stationery",
+  "Advertisement",
+  "Delivery",
+  "Decoration",
+  "Car/Motorbike",
+  "Donation",
+  "Other",
+];
+
+/** Seeds the category dropdown list once (Pyae's usual categories);
+ * after that the table is staff-editable via addExpenseCategory. */
+async function ensureExpenseCategories(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const existing = await db
+    .select({ c: sql<number>`count(*)` })
+    .from(schema.expenseCategories);
+  if ((existing[0]?.c ?? 0) > 0) return;
+  const statements: BatchItem<"pg">[] = DEFAULT_EXPENSE_CATEGORIES.map(
+    (name) => db.insert(schema.expenseCategories).values({ name }),
+  );
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
+}
+
+/** Turns due monthly repeats into real expense rows: for every
+ * recurring template whose next_repeat_date has arrived (≤ today),
+ * insert one instance per missed month (catch-up capped at 24) and
+ * advance the template's next_repeat_date past today. Idempotent —
+ * the advanced date is what stops a second run duplicating rows. */
+async function materializeRecurringExpenses(ctx: Ctx, today: string): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const templates = await db
+    .select()
+    .from(schema.expenses)
+    .where(eq(schema.expenses.recurring, true));
+  const statements: BatchItem<"pg">[] = [];
+  let created = 0;
+  for (const tpl of templates) {
+    let next = tpl.nextRepeatDate;
+    let guard = 0;
+    while (next && next <= today && guard < 24) {
+      statements.push(
+        db.insert(schema.expenses).values({
+          category: tpl.category,
+          amount: tpl.amount,
+          method: tpl.method,
+          note: tpl.note,
+          expenseDate: next,
+          recurring: false,
+          recurringSourceId: tpl.id,
+        }),
+      );
+      created++;
+      next = addMonthsStr(next, 1);
+      guard++;
+    }
+    if (next !== tpl.nextRepeatDate) {
+      statements.push(
+        db
+          .update(schema.expenses)
+          .set({ nextRepeatDate: next })
+          .where(eq(schema.expenses.id, tpl.id)),
+      );
+    }
+  }
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
+  return created;
+}
+
+// ---------- transfer transport allocation (by kg) ----------
+
+/** Weights typed on a transfer line save back to the product option
+ * (Pyae, 2026-12-03: enter the weight once on the transfer and it
+ * sticks for next time). Only a positive value overwrites — a line
+ * left blank never wipes a weight the product already has. */
+async function applyWeightOverrides(
+  ctx: Ctx,
+  items: { optionId: number; weightKg?: number }[],
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  for (const item of items) {
+    if (item.weightKg !== undefined && item.weightKg > 0) {
+      await db
+        .update(schema.productOptions)
+        .set({ weightKg: item.weightKg })
+        .where(eq(schema.productOptions.id, item.optionId));
+    }
+  }
+}
+
+/** The MLM Warehouse location's code from the registry — the same rule
+ * the client uses (locations.tsx): the exact code "mlm_warehouse",
+ * else any registered location whose code or name matches /mlm/i.
+ * Undefined when no MLM location is registered. */
+async function mlmLocationCode(ctx: Ctx): Promise<string | undefined> {
+  const rows = await ensureLocations(ctx);
+  const loc =
+    rows.find((l) => l.code === "mlm_warehouse") ??
+    rows.find((l) => /mlm/i.test(l.code) || /mlm/i.test(l.name));
+  return loc?.code;
+}
+
+/** A transfer counts as an MLM transfer ONLY when it LEAVES MLM
+ * Warehouse — From is MLM Warehouse (Pyae, 2026-12-04: kg pricing
+ * belongs to the MLM → Yangon leg alone; a transfer whose From is a
+ * Yangon location NEVER allocates by kg, even when its destination is
+ * MLM Warehouse and even when its products already carry a saved
+ * weight — its company-paid shipping is a Delivery expense instead). */
+async function isMlmOutboundTransfer(
+  ctx: Ctx,
+  fromLocation: string,
+): Promise<boolean> {
+  const code = await mlmLocationCode(ctx);
+  return code !== undefined && fromLocation === code;
+}
+
+/** The Delivery-expense side of a NORMAL transfer (Pyae, 2026-12-04 —
+ * the original rule, restored for Yangon internal moves): company-paid
+ * shipping on a non-MLM transfer is recorded as ONE auto Delivery
+ * expense row (expenses.transfer_id → the transfer), created with the
+ * transfer, kept in sync when a Pending edit changes the shipping, and
+ * removed with the transfer (deleteTransfer). MLM transfers NEVER
+ * carry one — their shipping is allocated by kg into item cost — and
+ * a transfer whose shipping drops to 0 or switches to other-paid loses
+ * its row. The row's expense_date stays null, so its effective date is
+ * its creation day, exactly like the legacy auto rows. */
+async function syncTransferDeliveryExpense(
+  ctx: Ctx,
+  t: {
+    id: number;
+    referenceNo: string;
+    fromLocation: string;
+    toLocation: string;
+    shippingCharges: number;
+    shippingPaidBy: string;
+  },
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const mlm = await isMlmOutboundTransfer(ctx, t.fromLocation);
+  const applicable = !mlm && t.shippingPaidBy === "company" && t.shippingCharges > 0;
+  const existing = await db
+    .select()
+    .from(schema.expenses)
+    .where(eq(schema.expenses.transferId, t.id));
+  if (!applicable) {
+    for (const e of existing)
+      await db.delete(schema.expenses).where(eq(schema.expenses.id, e.id));
+    return;
+  }
+  const note = `Transfer ${t.referenceNo} ပို့ခ (${locLabel(t.fromLocation)} → ${locLabel(t.toLocation)})`;
+  const [firstRow, ...dupes] = existing;
+  if (firstRow) {
+    await db
+      .update(schema.expenses)
+      .set({ amount: t.shippingCharges, note })
+      .where(eq(schema.expenses.id, firstRow.id));
+    for (const e of dupes)
+      await db.delete(schema.expenses).where(eq(schema.expenses.id, e.id));
+  } else {
+    await db.insert(schema.expenses).values({
+      category: "Delivery",
+      amount: t.shippingCharges,
+      note,
+      transferId: t.id,
+    });
+  }
+}
+
+/** The per-unit transport (MMK) each option of a transfer carries into
+ * its destination batch cost (Pyae, 2026-12-03): the trip's TOTAL
+ * shipping is allocated BY WEIGHT — rate = shipping ÷ total kg
+ * SHIPPED (Σ sent qty × unit weight), per-unit share = rate × the
+ * option's weight, rounded to whole kyat. The rate is based on what
+ * was shipped (the carrier charged for the whole load); how the share
+ * lands is decided by the RECEIVED counts at the call site — received
+ * units take it into their batch cost, lost units take it into the
+ * shortfall adjustment's line cost. MLM TRANSFERS ONLY (Pyae,
+ * 2026-12-04): a NORMAL (Yangon internal) transfer returns all-zero
+ * shares without any weight requirement — its company-paid shipping
+ * posts to a Delivery expense instead (syncTransferDeliveryExpense).
+ * Also returns all-zero shares when the trip had no company-paid
+ * shipping, and for LEGACY transfers that already carry an auto
+ * Delivery expense row (pre-change documents keep the old treatment —
+ * allocating too would count the cost twice). Throws, naming the
+ * product, when a paid MLM trip moves an option whose weight was
+ * never entered. */
+async function computeTransportPerUnit(
+  ctx: Ctx,
+  t: {
+    id?: number;
+    shippingCharges: number;
+    shippingPaidBy: string;
+    fromLocation: string;
+    toLocation: string;
+  },
+  picks: { optionId: number; qty: number }[],
+): Promise<Map<number, number>> {
+  const out = new Map<number, number>();
+  for (const p of picks) if (!out.has(p.optionId)) out.set(p.optionId, 0);
+  if (t.shippingCharges <= 0 || t.shippingPaidBy !== "company") return out;
+  // Kg allocation is the MLM-outbound leg's alone — a transfer whose
+  // From is not MLM Warehouse never allocates and never demands a
+  // weight, whatever weights its products already carry.
+  if (!(await isMlmOutboundTransfer(ctx, t.fromLocation))) return out;
+  const db = ctx.db<typeof schema>();
+  if (t.id !== undefined) {
+    const legacy = await db
+      .select({ id: schema.expenses.id })
+      .from(schema.expenses)
+      .where(eq(schema.expenses.transferId, t.id))
+      .limit(1);
+    if (legacy.length > 0) return out;
+  }
+  const optionIds = [...out.keys()];
+  const rows = await db
+    .select()
+    .from(schema.productOptions)
+    .where(inArray(schema.productOptions.id, optionIds));
+  const weightByOption = new Map(rows.map((r) => [r.id, r.weightKg]));
+  for (const id of optionIds) {
+    if ((weightByOption.get(id) ?? 0) <= 0) {
+      const catalog = await loadCatalog(ctx);
+      const nameByOption = new Map<number, string>();
+      for (const p of catalog)
+        for (const o of p.options)
+          nameByOption.set(o.id, o.name ? `${p.name} (${o.name})` : p.name);
+      throw new Error(
+        `${nameByOption.get(id) ?? "ပစ္စည်း"} — အလေးချိန် (kg) မရှိသေးပါ — ပို့ခ ကို kg နဲ့ ခွဲဖို့ Transfer လိုင်းမှာ ဒါမှမဟုတ် Products မှာ အလေးချိန် အရင် ထည့်ပါ`,
+      );
+    }
+  }
+  let totalKg = 0;
+  for (const p of picks) totalKg += p.qty * (weightByOption.get(p.optionId) ?? 0);
+  if (totalKg <= 0)
+    throw new Error(
+      "ပို့ခ ခွဲဖို့ စုစုပေါင်း အလေးချိန် (kg) လိုပါတယ် — ပစ္စည်းတွေရဲ့ အလေးချိန် ထည့်ပါ",
+    );
+  const perKg = t.shippingCharges / totalKg;
+  for (const id of optionIds)
+    out.set(id, Math.round(perKg * (weightByOption.get(id) ?? 0)));
+  return out;
+}
+
+// ---------- actions ----------
+
+type TransferRow = typeof schema.stockTransfers.$inferSelect;
+
+/** Stock movement for a transfer status change, in EITHER direction
+ * (Pyae's rule: status is reversible — a wrongly-issued transfer can be
+ * moved back to Pending and fixed). The three states are:
+ *   pending    — all stock sits at the source (From)
+ *   in_transit — deducted from the source, not yet at the destination
+ *   completed  — received at the destination (To)
+ * Receive-confirm flow (Pyae, 2026-12-02): In Transit → Completed is NOT
+ * a plain status change — the destination must count what arrived via
+ * receiveTransfer, so this helper REFUSES that move. Pending → Completed
+ * stays a direct move (the goods never travelled as a separate step):
+ * every pick counts as fully received. The step log is maintained here:
+ * entering In Transit stamps sent_by / sent_at, a direct completion
+ * stamps received_by / received_at too, and moving back to Pending
+ * clears both stamps.
+ * Moving Completed backwards takes the RECEIVED units out of the exact
+ * destination batches created on receipt (recorded as destBatchId) and
+ * is BLOCKED with a clear message when those units are no longer all
+ * there (e.g. already sold at To); it also deletes the auto shortfall
+ * Stock Adjustment written at receipt, since the receipt is undone.
+ * Returns the statements to batch; destination batch creation happens
+ * inline because each pick must record its new batch id. */
+async function transitionStatements(
+  ctx: Ctx,
+  t: TransferRow,
+  target: schema.TransferStatus,
+  actorName: string,
+): Promise<BatchItem<"pg">[]> {
+  const db = ctx.db<typeof schema>();
+  const statements: BatchItem<"pg">[] = [];
+  if (t.status === target) return statements;
+  if (t.status === "in_transit" && target === "completed")
+    throw new Error(
+      "လမ်းမှာ ရောက်နေတဲ့ transfer ကို ဒီအတိုင်း Completed လုပ်လို့ မရပါ — လက်ခံမယ့်နေရာက ပစ္စည်း ရေတွက်ပြီး «လက်ခံမယ်» ခလုတ်နဲ့ လက်ခံ အတည်ပြုပေးပါ (လျော့တာရှိရင် Stock Adjustment အလိုအလျောက် ဝင်ပါမယ်)",
+    );
+  const now = new Date();
+  const catalog = await loadCatalog(ctx);
+  const nameByOption = new Map<number, string>();
+  for (const p of catalog)
+    for (const o of p.options)
+      nameByOption.set(o.id, o.name ? `${p.name} (${o.name})` : p.name);
+  const items = await db
+    .select()
+    .from(schema.stockTransferItems)
+    .where(eq(schema.stockTransferItems.transferId, t.id));
+  type Gathered = {
+    optionId: number;
+    pick: typeof schema.stockTransferItemBatches.$inferSelect;
+    src: typeof schema.batches.$inferSelect;
+  };
+  const all: Gathered[] = [];
+  for (const item of items) {
+    const picks = await db
+      .select()
+      .from(schema.stockTransferItemBatches)
+      .where(eq(schema.stockTransferItemBatches.itemId, item.id));
+    for (const pick of picks) {
+      const [src] = await db
+        .select()
+        .from(schema.batches)
+        .where(eq(schema.batches.id, pick.batchId))
+        .limit(1);
+      if (!src) throw new Error("Batch တစ်ခုခု မတွေ့တော့ပါ — ပြန်စစ်ပေးပါ");
+      all.push({ optionId: item.optionId, pick, src });
+    }
+  }
+  const from = t.status;
+  // Leaving Completed: take the units back out of the destination batches.
+  // Only the RECEIVED units ever landed there (receive-confirm flow), so
+  // exactly those come back out; the pick's receipt record is cleared.
+  if (from === "completed" && target !== "completed") {
+    for (const g of all) {
+      const receivedQty = g.pick.receivedQty ?? g.pick.qty;
+      if (g.pick.destBatchId === null) {
+        // Legacy row: no dest batch recorded — just clear the receipt.
+        if (g.pick.receivedQty !== null)
+          statements.push(
+            db
+              .update(schema.stockTransferItemBatches)
+              .set({ receivedQty: null, transportPerUnit: 0 })
+              .where(eq(schema.stockTransferItemBatches.id, g.pick.id)),
+          );
+        continue;
+      }
+      const [dest] = await db
+        .select()
+        .from(schema.batches)
+        .where(eq(schema.batches.id, g.pick.destBatchId))
+        .limit(1);
+      if (!dest || dest.qtyRemaining < receivedQty)
+        throw new Error(
+          `${nameByOption.get(g.optionId) ?? "ပစ္စည်း"} — ${locLabel(t.toLocation)} မှာ stock ${dest?.qtyRemaining ?? 0} ပဲ ကျန်တော့တယ် (ရောင်းထွက်သွားနိုင်ပါတယ်) — Pending ပြန်ပြောင်းလို့ မရပါ`,
+        );
+      statements.push(
+        db
+          .update(schema.batches)
+          .set({ qtyRemaining: sql`${schema.batches.qtyRemaining} - ${receivedQty}` })
+          .where(eq(schema.batches.id, dest.id)),
+        db
+          .update(schema.stockTransferItemBatches)
+          .set({ destBatchId: null, receivedQty: null, transportPerUnit: 0 })
+          .where(eq(schema.stockTransferItemBatches.id, g.pick.id)),
+      );
+    }
+    // The receipt is being undone, so its auto shortfall adjustment (if
+    // any) goes too — otherwise the P&L would keep a loss for goods that
+    // are back at the source.
+    const autoAdjs = await db
+      .select()
+      .from(schema.stockAdjustments)
+      .where(
+        and(
+          eq(schema.stockAdjustments.transferId, t.id),
+          eq(schema.stockAdjustments.reason, "transfer_shortfall"),
+        ),
+      );
+    for (const adj of autoAdjs) {
+      statements.push(
+        db
+          .delete(schema.stockAdjustmentItems)
+          .where(eq(schema.stockAdjustmentItems.adjustmentId, adj.id)),
+        db
+          .delete(schema.stockAdjustments)
+          .where(eq(schema.stockAdjustments.id, adj.id)),
+      );
+    }
+  }
+  // Leaving Pending (forward): deduct the picked batches at the source.
+  if (from === "pending" && target !== "pending") {
+    for (const g of all) {
+      if (g.pick.qty > g.src.qtyRemaining)
+        throw new Error(
+          `${nameByOption.get(g.optionId) ?? "ပစ္စည်း"} — batch မှာ ${g.src.qtyRemaining} ပဲ ကျန်တော့တယ်၊ ${g.pick.qty} ရွှေ့လို့ မရပါ (ကြားထဲမှာ ရောင်းထွက်သွားနိုင်ပါတယ်)`,
+        );
+      statements.push(
+        db
+          .update(schema.batches)
+          .set({ qtyRemaining: sql`${schema.batches.qtyRemaining} - ${g.pick.qty}` })
+          .where(eq(schema.batches.id, g.src.id)),
+      );
+    }
+  }
+  // Back to Pending: everything returns to the source batches.
+  if (target === "pending" && from !== "pending") {
+    for (const g of all) {
+      statements.push(
+        db
+          .update(schema.batches)
+          .set({ qtyRemaining: sql`${schema.batches.qtyRemaining} + ${g.pick.qty}` })
+          .where(eq(schema.batches.id, g.src.id)),
+      );
+    }
+  }
+  // Arriving at Completed: create the destination batches now (each pick
+  // records its new batch id so a later backward move can find it). This
+  // path is only reachable from Pending (In Transit must go through the
+  // receive confirmation), so every pick counts as fully received.
+  // On an MLM transfer the company-paid shipping lands in the
+  // destination batch cost here — allocated by kg
+  // (computeTransportPerUnit); on a normal transfer the shares are 0
+  // and the shipping sits in the transfer's Delivery expense row.
+  if (target === "completed" && from !== "completed") {
+    const transportByOption = await computeTransportPerUnit(
+      ctx,
+      t,
+      all.map((g) => ({ optionId: g.optionId, qty: g.pick.qty })),
+    );
+    for (const g of all) {
+      const unitTransport = transportByOption.get(g.optionId) ?? 0;
+      const [nb] = await db
+        .insert(schema.batches)
+        .values({
+          optionId: g.optionId,
+          purchaseId: g.src.purchaseId,
+          qtyIn: g.pick.qty,
+          qtyRemaining: g.pick.qty,
+          costPrice: g.pick.costPrice + unitTransport,
+          location: t.toLocation,
+          expiryDate: g.pick.expiryDate,
+        })
+        .returning({ id: schema.batches.id });
+      if (!nb) throw new Error("Transfer ပြင်လို့ မရပါ — ပြန်ကြိုးစားပါ");
+      statements.push(
+        db
+          .update(schema.stockTransferItemBatches)
+          .set({
+            destBatchId: nb.id,
+            receivedQty: g.pick.qty,
+            transportPerUnit: unitTransport,
+          })
+          .where(eq(schema.stockTransferItemBatches.id, g.pick.id)),
+      );
+    }
+  }
+  // Header: the new status + the step-log stamps for this move.
+  const actor = actorName || t.createdBy;
+  const headerPatch: {
+    status: schema.TransferStatus;
+    sentBy?: string;
+    sentAt?: Date | null;
+    receivedBy?: string;
+    receivedAt?: Date | null;
+    approvedBy?: string;
+    approvedAt?: Date | null;
+    rejectedBy?: string;
+    rejectedAt?: Date | null;
+    rejectReason?: string;
+  } = { status: target };
+  if (target === "pending") {
+    // Back to the start: neither step has happened any more, and the
+    // send approval is spent — sending again needs a fresh Admin
+    // approval (owner-approval gate, 2026-12-09). The decision history
+    // stays in stock_transfer_approval_log.
+    headerPatch.sentBy = "";
+    headerPatch.sentAt = null;
+    headerPatch.receivedBy = "";
+    headerPatch.receivedAt = null;
+    headerPatch.approvedBy = "";
+    headerPatch.approvedAt = null;
+    headerPatch.rejectedBy = "";
+    headerPatch.rejectedAt = null;
+    headerPatch.rejectReason = "";
+  } else if (target === "in_transit") {
+    if (from === "pending") {
+      headerPatch.sentBy = actor;
+      headerPatch.sentAt = now;
+    } else {
+      // Completed → In Transit: the send stands, the receipt is undone.
+      headerPatch.receivedBy = "";
+      headerPatch.receivedAt = null;
+    }
+  } else {
+    // Direct completion from Pending: sent and received in one step.
+    headerPatch.sentBy = t.sentBy || actor;
+    headerPatch.sentAt = t.sentAt ?? now;
+    headerPatch.receivedBy = actor;
+    headerPatch.receivedAt = now;
+  }
+  statements.push(
+    db
+      .update(schema.stockTransfers)
+      .set(headerPatch)
+      .where(eq(schema.stockTransfers.id, t.id)),
+  );
+  return statements;
+}
+
+type PurchaseLineInput = {
+  optionId: number;
+  qty: number;
+  costPrice: number;
+  expiryDate?: string;
+  sellingPrice?: number;
+  weightKg?: number;
+};
+
+/** Shared purchase writer for createPurchase (manual form) and
+ * importPurchase (Excel/CSV file): inserts the purchase header, one batch
+ * + purchase_item per line in the destination location, and — when a line
+ * carries a sellingPrice — updates that option's RETAIL price in the same
+ * write (Pyae, 2026-12-01: the selling price is set right while buying;
+ * the wholesale price is never touched here). A line may also carry a
+ * weightKg (Pyae, 2026-12-04): the unit weight typed on the purchase form
+ * saves back to the product option via applyWeightOverrides, exactly like
+ * a transfer line's weight, so the weight is recorded once at purchase
+ * time and later transfers pick it up automatically. Assumes the caller
+ * already validated the lines (all-or-nothing gates live in the actions). */
+async function insertPurchase(
+  ctx: Ctx,
+  args: {
+    supplier: string;
+    supplierId?: number;
+    note: string;
+    location: StockLocationT;
+    items: PurchaseLineInput[];
+  },
+): Promise<{ id: number; totalCost: number }> {
+  const db = ctx.db<typeof schema>();
+  await requireStockLocation(ctx, args.location);
+  // A chosen supplier wins: link the purchase and snapshot the current
+  // business name into the free-text field history already displays.
+  let supplierName = args.supplier;
+  let supplierId: number | null = null;
+  if (args.supplierId) {
+    const sup = await db
+      .select()
+      .from(schema.suppliers)
+      .where(eq(schema.suppliers.id, args.supplierId))
+      .limit(1);
+    if (!sup[0]) throw new Error("Supplier မတွေ့ပါ — ပြန်ရွေးပေးပါ");
+    supplierId = sup[0].id;
+    supplierName = sup[0].businessName;
+  }
+  const totalCost = args.items.reduce((s, i) => s + i.qty * i.costPrice, 0);
+  const inserted = await db
+    .insert(schema.purchases)
+    .values({
+      supplier: supplierName,
+      supplierId,
+      note: args.note,
+      location: args.location,
+      totalCost,
+    })
+    .returning({ id: schema.purchases.id });
+  const purchaseId = inserted[0]?.id;
+  if (!purchaseId) throw new Error("ဝယ်ယူမှု သိမ်းလို့ မရပါ");
+  const statements: BatchItem<"pg">[] = [];
+  for (const item of args.items) {
+    const batchIns = await db
+      .insert(schema.batches)
+      .values({
+        optionId: item.optionId,
+        purchaseId,
+        qtyIn: item.qty,
+        qtyRemaining: item.qty,
+        costPrice: item.costPrice,
+        location: args.location,
+        expiryDate: item.expiryDate ?? null,
+      })
+      .returning({ id: schema.batches.id });
+    const batchId = batchIns[0]?.id;
+    if (!batchId) throw new Error("Batch သိမ်းလို့ မရပါ");
+    statements.push(
+      db.insert(schema.purchaseItems).values({
+        purchaseId,
+        optionId: item.optionId,
+        batchId,
+        qty: item.qty,
+        costPrice: item.costPrice,
+        location: args.location,
+        expiryDate: item.expiryDate ?? null,
+      }),
+    );
+    if (item.sellingPrice !== undefined) {
+      statements.push(
+        db
+          .update(schema.productOptions)
+          .set({ price: item.sellingPrice })
+          .where(eq(schema.productOptions.id, item.optionId)),
+      );
+    }
+  }
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
+  // Weights typed on purchase lines save back to the product options
+  // (same rule as transfer lines: only a positive value overwrites).
+  await applyWeightOverrides(ctx, args.items);
+  return { id: purchaseId, totalCost };
+}
+
+// ---------- stationery control (Pyae, 2026-12-02) ----------
+//
+// COMPLETELY SEPARATE from selling stock: stationery items, batches,
+// purchases, issues and count adjustments live in their own tables
+// (see the schema note), so nothing here can leak into the Sell
+// screen, the website, or any sales / profit figure. The only bridge
+// to the selling books is deliberate and one-way: issuing an item out
+// posts its FIFO batch cost as a Stationery expense (buy = stock,
+// use = expense), and a stationery purchase never touches product
+// COGS or a supplier balance.
+
+/** Stationery issue Reference No, auto-generated: ISS-YYYYMMDD-NNNN. */
+function stationeryIssueRefFor(date: Date, seq: number): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `ISS-${y}${m}${d}-${String(seq).padStart(4, "0")}`;
+}
+
+/** Stationery count-adjustment Reference No: STA-YYYYMMDD-NNNN. */
+function stationeryAdjRefFor(date: Date, seq: number): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `STA-${y}${m}${d}-${String(seq).padStart(4, "0")}`;
+}
+
+export const STATIONERY_REASON_LABELS: Record<string, string> = {
+  count_error: "ရေတွက်လွဲ",
+  damaged: "ပျက်စီး",
+  expired: "သက်တမ်းကုန်",
+  lost: "ပျောက်",
+  other: "အခြား",
+};
+
+/** The 69-item starter catalog from Pyae's stationery list (1.9.26),
+ * prepared in Stationery_Import_for_POS.xlsx (goal workspace
+ * stationery-stock-pos-import-prep): SKU, name, category (4), unit,
+ * reorder level (the file's ALERT QUANTITY) and OPENING STOCK are the
+ * file's values verbatim. trackMode follows Pyae's approved split —
+ * "issue" (record every issue-out) for uniforms, brand / voucher
+ * cards, packaging boxes, receipt rolls and bags; "count" (monthly
+ * count only) for the cheap consumables — and stays editable per item.
+ * The file records NO purchase prices, so opening batches carry cost
+ * 0: issues out of opening stock post no expense until costed stock
+ * (from a stationery purchase) is what actually leaves. */
+const STATIONERY_SEED: {
+  sku: string;
+  name: string;
+  category: string;
+  unit: string;
+  reorderLevel: number;
+  openingStock: number;
+  trackMode: "issue" | "count";
+}[] = [
+  { sku: "STN-0001", name: "FANCY BAG(10\"*15\")", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 14, trackMode: "issue" },
+  { sku: "STN-0002", name: "VOUCHER BOOK", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 12, trackMode: "issue" },
+  { sku: "STN-0003", name: "BALL PEN(RED)", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 14, trackMode: "count" },
+  { sku: "STN-0004", name: "SHOP.COM TAPE", category: "Packaging", unit: "Pcs", reorderLevel: 2, openingStock: 2, trackMode: "count" },
+  { sku: "STN-0005", name: "လည်ဆွဲကြိုး", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 11, trackMode: "count" },
+  { sku: "STN-0006", name: "CANON PRINTER INK (BLACK)", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 3, trackMode: "count" },
+  { sku: "STN-0007", name: "CANON PRINTER INK (YELLOW)", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0008", name: "CANON PRINTER INK (CYAN)", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0009", name: "CANON PRINTER INK (MAGENTA)", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0010", name: "EPSON PRINTER INK (CYAN)", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 2, trackMode: "count" },
+  { sku: "STN-0011", name: "EPSON PRINTER INK (BLACK)", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0012", name: "EPSON PRINTER INK (YELLOW)", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 2, trackMode: "count" },
+  { sku: "STN-0013", name: "EPSON PRINTER INK (MAGENTA)", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0014", name: "MARKER (RED)", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 9, trackMode: "count" },
+  { sku: "STN-0015", name: "MARKER (BLUE)", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0016", name: "A4 SIZE စာအုပ်ဗြောင်ရှည်", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 9, trackMode: "count" },
+  { sku: "STN-0017", name: "ကတ်ထူစာအုပ်ရှည်", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 9, trackMode: "count" },
+  { sku: "STN-0018", name: "A4", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0019", name: "BEAUTY AND ME လက်ဆွဲအိတ်အကြည်(10\"*15\")", category: "Packaging", unit: "Pcs", reorderLevel: 50, openingStock: 900, trackMode: "issue" },
+  { sku: "STN-0020", name: "BEAUTY AND ME လက်ဆွဲအိတ်အကြည်(12\"*16\")", category: "Packaging", unit: "Pcs", reorderLevel: 50, openingStock: 1200, trackMode: "issue" },
+  { sku: "STN-0021", name: "PLASTIC အိတ်အကြည်", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 7, trackMode: "issue" },
+  { sku: "STN-0022", name: "TAPE (SMALL)", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 71, trackMode: "count" },
+  { sku: "STN-0023", name: "TAPE WHITE (BIG)", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 52, trackMode: "count" },
+  { sku: "STN-0024", name: "PRINTER ROLL", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 13, trackMode: "issue" },
+  { sku: "STN-0025", name: "PRINTER ROLL (အလွတ်)", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 27, trackMode: "issue" },
+  { sku: "STN-0026", name: "ဖော့", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 8, trackMode: "count" },
+  { sku: "STN-0027", name: "BEAUTY AND ME CARD", category: "Promo Cards", unit: "Pcs", reorderLevel: 10, openingStock: 43, trackMode: "issue" },
+  { sku: "STN-0028", name: "P.CALM CARD(GREEN CARD,WHITE CARD)", category: "Promo Cards", unit: "Pcs", reorderLevel: 10, openingStock: 87, trackMode: "issue" },
+  { sku: "STN-0029", name: "VALETINE CARD", category: "Promo Cards", unit: "Pcs", reorderLevel: 10, openingStock: 18, trackMode: "issue" },
+  { sku: "STN-0030", name: "KUNDAL CARD", category: "Promo Cards", unit: "Pcs", reorderLevel: 10, openingStock: 18, trackMode: "issue" },
+  { sku: "STN-0031", name: "ANUA CARD", category: "Promo Cards", unit: "Pcs", reorderLevel: 10, openingStock: 38, trackMode: "issue" },
+  { sku: "STN-0032", name: "COSRX MASK", category: "Promo Cards", unit: "Pcs", reorderLevel: 10, openingStock: 23, trackMode: "issue" },
+  { sku: "STN-0033", name: "KUNDAL MASK", category: "Promo Cards", unit: "Pcs", reorderLevel: 10, openingStock: 107, trackMode: "issue" },
+  { sku: "STN-0034", name: "STICKER PAPER", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 8, trackMode: "count" },
+  { sku: "STN-0035", name: "BUBBLE BAG(BIG)", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 112, trackMode: "issue" },
+  { sku: "STN-0036", name: "BUBBLE BAG(MEDIUM)", category: "Packaging", unit: "Pcs", reorderLevel: 50, openingStock: 331, trackMode: "issue" },
+  { sku: "STN-0037", name: "BUBBLE BAG(SMALL)", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 228, trackMode: "issue" },
+  { sku: "STN-0038", name: "NOTE BOOK", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0039", name: "A4 SIZE YELLOW ENVELOPE", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 41, trackMode: "count" },
+  { sku: "STN-0040", name: "BEAUTY AND ME BAG (PINK)BIG", category: "Packaging", unit: "Pcs", reorderLevel: 50, openingStock: 322, trackMode: "issue" },
+  { sku: "STN-0041", name: "နှုတ်ခမ်းနီထည့်ကဒ်", category: "Packaging", unit: "Pcs", reorderLevel: 2, openingStock: 3, trackMode: "count" },
+  { sku: "STN-0042", name: "BEAUTY AND ME BOX (PINK)", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 60, trackMode: "issue" },
+  { sku: "STN-0043", name: "BEAUTY AND ME BOX (VIOLET)", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 90, trackMode: "issue" },
+  { sku: "STN-0044", name: "Beauty and Me သီတင်းကျွတ်လက်ဆောင်ထည့်အကြည်အိတ် (ပန်းရောင်လိုင်း)", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 88, trackMode: "issue" },
+  { sku: "STN-0045", name: "A4 SIZE စာအုပ်ရှည်", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 9, trackMode: "count" },
+  { sku: "STN-0046", name: "BEBREEZE CARD", category: "Promo Cards", unit: "Pcs", reorderLevel: 10, openingStock: 67, trackMode: "issue" },
+  { sku: "STN-0047", name: "Permanent Marker (Black)", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 5, trackMode: "count" },
+  { sku: "STN-0048", name: "Coffee Cup", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 52, trackMode: "count" },
+  { sku: "STN-0049", name: "ခရင်း", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 21, trackMode: "count" },
+  { sku: "STN-0050", name: "တခါသုံးပန်းကန်ပြား", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0051", name: "Stapler 24/6 m", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 15, trackMode: "count" },
+  { sku: "STN-0052", name: "Stapler 10/1 m", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 14, trackMode: "count" },
+  { sku: "STN-0053", name: "Date Stamp", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0054", name: "Black T-Shirt", category: "Uniforms", unit: "Pcs", reorderLevel: 10, openingStock: 39, trackMode: "issue" },
+  { sku: "STN-0055", name: "Pink Girl Uniform", category: "Uniforms", unit: "Pcs", reorderLevel: 10, openingStock: 6, trackMode: "issue" },
+  { sku: "STN-0056", name: "Style Pants", category: "Uniforms", unit: "Pcs", reorderLevel: 10, openingStock: 5, trackMode: "issue" },
+  { sku: "STN-0057", name: "Pink Boy Uniform", category: "Uniforms", unit: "Pcs", reorderLevel: 2, openingStock: 2, trackMode: "issue" },
+  { sku: "STN-0058", name: "Yellow tap 6x17", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 102, trackMode: "count" },
+  { sku: "STN-0059", name: "Tissue", category: "Office Supplies", unit: "Pcs", reorderLevel: 10, openingStock: 205, trackMode: "count" },
+  { sku: "STN-0060", name: "Bebreeze Bag", category: "Packaging", unit: "Pcs", reorderLevel: 10, openingStock: 50, trackMode: "issue" },
+  { sku: "STN-0061", name: "Beauty & me pink small Bag", category: "Packaging", unit: "Pcs", reorderLevel: 50, openingStock: 960, trackMode: "issue" },
+  { sku: "STN-0062", name: "ပုံဆွဲစာအုပ် 100 page", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0063", name: "Exercise Book", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0064", name: "သီတင်းကျွတ်ကဒ်", category: "Promo Cards", unit: "Pcs", reorderLevel: 10, openingStock: 8, trackMode: "issue" },
+  { sku: "STN-0065", name: "တန်ဆောင်တိုင်ကဒ်", category: "Promo Cards", unit: "Pcs", reorderLevel: 10, openingStock: 56, trackMode: "issue" },
+  { sku: "STN-0066", name: "Envelop အဝါ", category: "Packaging", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0067", name: "Tripot", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 1, trackMode: "count" },
+  { sku: "STN-0068", name: "Gift Voucher 10,000 ks", category: "Promo Cards", unit: "Pcs", reorderLevel: 10, openingStock: 42, trackMode: "issue" },
+  { sku: "STN-0069", name: "Print Head", category: "Office Supplies", unit: "Pcs", reorderLevel: 2, openingStock: 2, trackMode: "count" },
+];
+
+/** Total live stock per stationery item (sum of batch remainders). */
+async function stationeryStockMap(
+  ctx: Ctx,
+): Promise<Map<number, { stock: number; lastCost: number; stockValue: number }>> {
+  const db = ctx.db<typeof schema>();
+  const batches = await db
+    .select()
+    .from(schema.stationeryBatches)
+    .orderBy(asc(schema.stationeryBatches.receivedAt), asc(schema.stationeryBatches.id));
+  const out = new Map<number, { stock: number; lastCost: number; stockValue: number }>();
+  for (const b of batches) {
+    const cur = out.get(b.itemId) ?? { stock: 0, lastCost: 0, stockValue: 0 };
+    cur.stock += b.qtyRemaining;
+    cur.stockValue += b.qtyRemaining * b.costPrice;
+    if (b.qtyIn > 0) cur.lastCost = b.costPrice;
+    out.set(b.itemId, cur);
+  }
+  return out;
+}
+
+/** Seeds the 69-item starter catalog ONCE, when the stationery items
+ * table is empty (same seed-on-first-read pattern as locations and
+ * expense categories): inserts every catalog item, then one opening
+ * batch per item with stock on Pyae's list, at cost 0 (the list
+ * records no purchase prices). A no-op forever after — staff edits,
+ * new items and counts are never overwritten. */
+async function ensureStationerySeed(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const existing = await db
+    .select({ c: sql<number>`count(*)` })
+    .from(schema.stationeryItems);
+  if ((existing[0]?.c ?? 0) > 0) return;
+  const itemStatements: BatchItem<"pg">[] = STATIONERY_SEED.map((s) =>
+    db.insert(schema.stationeryItems).values({
+      sku: s.sku,
+      name: s.name,
+      category: s.category,
+      unit: s.unit,
+      reorderLevel: s.reorderLevel,
+      trackMode: s.trackMode,
+      active: true,
+    }),
+  );
+  const [f1, ...r1] = itemStatements;
+  if (f1) await db.batch([f1, ...r1]);
+  const rows = await db.select().from(schema.stationeryItems);
+  const idBySku = new Map(rows.map((r) => [r.sku, r.id]));
+  const batchStatements: BatchItem<"pg">[] = [];
+  for (const s of STATIONERY_SEED) {
+    if (s.openingStock <= 0) continue;
+    const itemId = idBySku.get(s.sku);
+    if (itemId === undefined) continue;
+    batchStatements.push(
+      db.insert(schema.stationeryBatches).values({
+        itemId,
+        purchaseId: null,
+        qtyIn: s.openingStock,
+        qtyRemaining: s.openingStock,
+        costPrice: 0,
+      }),
+    );
+  }
+  const [f2, ...r2] = batchStatements;
+  if (f2) await db.batch([f2, ...r2]);
+}
+
+const stationeryItemOut = z.object({
+  id: z.number(),
+  sku: z.string(),
+  name: z.string(),
+  category: z.string(),
+  unit: z.string(),
+  reorderLevel: z.number(),
+  trackMode: z.string(),
+  active: z.boolean(),
+  stock: z.number(),
+  lowStock: z.boolean(),
+  lastCost: z.number().nullable(),
+  stockValue: z.number().nullable(),
+  // The item's own purchase price (ဝယ်ဈေး) as set in the item form —
+  // 0 while never filled in. Shown to every login (the manage form
+  // needs it to edit); batch-cost aggregates above stay Admin-only.
+  purchasePrice: z.number(),
+  // Resolved URL of the attached voucher / receipt photo, if any.
+  imageUrl: z.string().nullable(),
+});
+
+export const Actions = {
+  getAuthState: defineAction({
+    description:
+      "Login bootstrap for the POS start screen: whether any staff user exists yet. While none exists the app opens in setup mode (no login possible — the owner creates the first Admin user in the Users tab); once one exists, the app starts at the login screen and the logged-in user's role decides the view (Admin sees profit + cost prices, staff do not).",
+    request: z.object({}),
+    response: z.object({ hasUsers: z.boolean() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select({ c: sql<number>`count(*)` })
+        .from(schema.staffUsers);
+      return { hasUsers: (rows[0]?.c ?? 0) > 0 };
+    },
+  }),
+
+  getCatalog: defineAction({
+    description:
+      "Lists all products with their options (variations), retail + wholesale selling prices, and live stock totals split by location (retail / wholesale / warehouse).",
+    request: z.object({}),
+    response: z.object({ products: z.array(productOut) }),
+    async handler(ctx) {
+      return { products: await loadCatalog(ctx) };
+    },
+  }),
+
+  saveProduct: defineAction({
+    description:
+      "Creates a product (with its options/variations) or updates an existing one, including the website description and each option's SKU, barcode, retail price, wholesale price and unit weight in kg (weightKg — used to allocate transfer shipping into item cost by weight; 0 = not entered yet). The product photo is set separately via setProductImage so the quick-add form stays one simple save.",
+    request: z.object({
+      id: z.number().int().positive().optional(),
+      name: z.string().trim().min(1).max(200),
+      brand: z.string().trim().max(100).default(""),
+      category: z.string().trim().max(100).default(""),
+      description: z.string().trim().max(4000).default(""),
+      lowStockThreshold: z.number().int().min(0).max(100000).default(5),
+      active: z.boolean().default(true),
+      options: z
+        .array(
+          z.object({
+            id: z.number().int().positive().optional(),
+            name: z.string().trim().max(100).default(""),
+            sku: z.string().trim().max(100).default(""),
+            barcode: z.string().trim().max(100).default(""),
+            price: z.number().int().min(0).max(100000000),
+            wholesalePrice: z.number().int().min(0).max(100000000).default(0),
+            weightKg: z.number().min(0).max(10000).default(0),
+          }),
+        )
+        .min(1)
+        .max(60),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let productId = args.id;
+      if (productId) {
+        await db
+          .update(schema.products)
+          .set({
+            name: args.name,
+            brand: args.brand,
+            category: args.category,
+            description: args.description,
+            lowStockThreshold: args.lowStockThreshold,
+            active: args.active,
+          })
+          .where(eq(schema.products.id, productId));
+      } else {
+        const inserted = await db
+          .insert(schema.products)
+          .values({
+            name: args.name,
+            brand: args.brand,
+            category: args.category,
+            description: args.description,
+            lowStockThreshold: args.lowStockThreshold,
+            active: args.active,
+          })
+          .returning({ id: schema.products.id });
+        productId = inserted[0]?.id;
+        if (!productId) throw new Error("ပစ္စည်း သိမ်းလို့ မရပါ");
+      }
+      const existing = await db
+        .select()
+        .from(schema.productOptions)
+        .where(eq(schema.productOptions.productId, productId));
+      const keptIds = new Set<number>();
+      for (const opt of args.options) {
+        if (opt.id && existing.some((e) => e.id === opt.id)) {
+          keptIds.add(opt.id);
+          await db
+            .update(schema.productOptions)
+            .set({
+              name: opt.name,
+              sku: opt.sku,
+              barcode: opt.barcode,
+              price: opt.price,
+              wholesalePrice: opt.wholesalePrice,
+              weightKg: opt.weightKg,
+            })
+            .where(eq(schema.productOptions.id, opt.id));
+        } else {
+          const ins = await db
+            .insert(schema.productOptions)
+            .values({
+              productId,
+              name: opt.name,
+              sku: opt.sku,
+              barcode: opt.barcode,
+              price: opt.price,
+              wholesalePrice: opt.wholesalePrice,
+              weightKg: opt.weightKg,
+            })
+            .returning({ id: schema.productOptions.id });
+          const nid = ins[0]?.id;
+          if (nid) keptIds.add(nid);
+        }
+      }
+      // Remove options that were deleted in the form ONLY if they hold no
+      // stock and were never sold — otherwise keep them (history integrity).
+      for (const e of existing) {
+        if (keptIds.has(e.id)) continue;
+        const batchCount = await db
+          .select({ c: sql<number>`count(*)` })
+          .from(schema.batches)
+          .where(eq(schema.batches.optionId, e.id));
+        const soldCount = await db
+          .select({ c: sql<number>`count(*)` })
+          .from(schema.saleItems)
+          .where(eq(schema.saleItems.optionId, e.id));
+        if ((batchCount[0]?.c ?? 0) === 0 && (soldCount[0]?.c ?? 0) === 0) {
+          await db.delete(schema.productOptions).where(eq(schema.productOptions.id, e.id));
+        }
+      }
+      ctx.invalidateQueries();
+      return { id: productId };
+    },
+  }),
+
+  setProductImage: defineAction({
+    description:
+      "Sets or clears a product's photo (the image the website will show). The client sends the picked photo as base64 (JPEG/PNG only); the bytes are stored as an owned blob and only its key is kept on the product row. Passing no image clears the photo.",
+    request: z.object({
+      productId: z.number().int().positive(),
+      image: z
+        .object({ dataBase64: z.string().min(1).max(14000000), mimeType: z.string() })
+        .optional(),
+    }),
+    response: z.object({ imageUrl: z.string().nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.products)
+        .where(eq(schema.products.id, args.productId))
+        .limit(1);
+      const product = rows[0];
+      if (!product) throw new Error("ပစ္စည်း မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+      if (!args.image) {
+        await db
+          .update(schema.products)
+          .set({ imageBlobKey: null })
+          .where(eq(schema.products.id, args.productId));
+        ctx.invalidateQueries();
+        return { imageUrl: null };
+      }
+      if (args.image.mimeType !== "image/jpeg" && args.image.mimeType !== "image/png")
+        throw new Error("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+      const binary = atob(args.image.dataBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const ext = args.image.mimeType === "image/png" ? "png" : "jpg";
+      const key = `product-images/${args.productId}-${Date.now()}.${ext}`;
+      await ctx.blobs.put(key, bytes, { contentType: args.image.mimeType });
+      await db
+        .update(schema.products)
+        .set({ imageBlobKey: key })
+        .where(eq(schema.products.id, args.productId));
+      ctx.invalidateQueries();
+      return { imageUrl: await ctx.blobs.getUrl(key) };
+    },
+  }),
+
+  importProducts: defineAction({
+    description:
+      "Bulk-imports NEW products from spreadsheet rows (Excel/CSV import): rows are grouped by product name (case-insensitive) into one product with its options, appended to an existing product of the same name when there is one. ALL-OR-NOTHING (Pyae's rule): if ANY row's SKU duplicates another row in the same file or already exists in the catalog, the whole file is refused — nothing is imported — and the error lists every duplicate SKU with its reason. Existing products are never updated by an import. Stock quantities are never imported; stock enters only via purchases. Returns how many products/options were created.",
+    request: z.object({
+      rows: z
+        .array(
+          z.object({
+            name: z.string().trim().min(1).max(200),
+            brand: z.string().trim().max(100).default(""),
+            category: z.string().trim().max(100).default(""),
+            option: z.string().trim().max(100).default(""),
+            sku: z.string().trim().max(100).default(""),
+            barcode: z.string().trim().max(100).default(""),
+            price: z.number().int().min(0).max(100000000),
+            wholesalePrice: z.number().int().min(0).max(100000000).default(0),
+            description: z.string().trim().max(4000).default(""),
+          }),
+        )
+        .min(1)
+        .max(2000),
+    }),
+    response: z.object({
+      importedProducts: z.number(),
+      importedOptions: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const prods = await db.select().from(schema.products);
+      const opts = await db.select().from(schema.productOptions);
+      const nameById = new Map(prods.map((p) => [p.id, p.name]));
+      // SKU (lowercased) → name of the product that already owns it.
+      const skuOwner = new Map<string, string>();
+      for (const o of opts) {
+        const key = o.sku.trim().toLowerCase();
+        if (key) skuOwner.set(key, nameById.get(o.productId) ?? "");
+      }
+      const productByName = new Map(
+        prods.map((p) => [p.name.trim().toLowerCase(), p] as const),
+      );
+
+      // All-or-nothing gate: scan EVERY row for a duplicate SKU (repeated
+      // inside the file, or already in the catalog) BEFORE inserting
+      // anything. One duplicate refuses the whole file, so a partial import
+      // can never leave the catalog in an unknown half-imported state.
+      const duplicates: { sku: string; reason: string }[] = [];
+      const seenInFile = new Set<string>();
+      for (const row of args.rows) {
+        const skuKey = row.sku.trim().toLowerCase();
+        if (!skuKey) continue;
+        if (seenInFile.has(skuKey)) {
+          duplicates.push({ sku: row.sku, reason: "ဖိုင်ထဲမှာ SKU ထပ်နေပါတယ်" });
+          continue;
+        }
+        seenInFile.add(skuKey);
+        const owner = skuOwner.get(skuKey);
+        if (owner !== undefined) {
+          duplicates.push({
+            sku: row.sku,
+            reason: `SKU ရှိပြီးသား — «${owner}» မှာ သုံးထားပါတယ်`,
+          });
+        }
+      }
+      if (duplicates.length > 0) {
+        const list = duplicates
+          .map((d) => `SKU ${d.sku} — ${d.reason}`)
+          .join(" · ");
+        throw new Error(
+          `SKU ထပ်နေလို့ ဖိုင်တစ်ခုလုံး မထည့်လိုက်ပါ (တစ်ခုမှ မဝင်ပါ) — ${list}။ ပြင်ပြီး ပြန်တင်ပေးပါ`,
+        );
+      }
+
+      type ImportRow = (typeof args.rows)[number];
+      type Group = {
+        name: string;
+        brand: string;
+        category: string;
+        description: string;
+        rows: ImportRow[];
+      };
+      const groups = new Map<string, Group>();
+      for (const row of args.rows) {
+        const key = row.name.trim().toLowerCase();
+        let g = groups.get(key);
+        if (!g) {
+          g = {
+            name: row.name,
+            brand: row.brand,
+            category: row.category,
+            description: row.description,
+            rows: [],
+          };
+          groups.set(key, g);
+        }
+        g.rows.push(row);
+      }
+
+      let importedProducts = 0;
+      let importedOptions = 0;
+      for (const g of groups.values()) {
+        const existing = productByName.get(g.name.trim().toLowerCase());
+        let productId: number;
+        if (existing) {
+          // Same-name product already in the catalog: only the new options
+          // are appended — the product's own fields are never overwritten.
+          productId = existing.id;
+        } else {
+          const ins = await db
+            .insert(schema.products)
+            .values({
+              name: g.name,
+              brand: g.brand,
+              category: g.category,
+              description: g.description,
+            })
+            .returning({ id: schema.products.id });
+          const nid = ins[0]?.id;
+          if (!nid) throw new Error("ပစ္စည်း သိမ်းလို့ မရပါ");
+          productId = nid;
+          importedProducts++;
+        }
+        for (const row of g.rows) {
+          await db.insert(schema.productOptions).values({
+            productId,
+            name: row.option,
+            sku: row.sku,
+            barcode: row.barcode,
+            price: row.price,
+            wholesalePrice: row.wholesalePrice,
+          });
+          importedOptions++;
+        }
+      }
+      ctx.invalidateQueries();
+      return { importedProducts, importedOptions };
+    },
+  }),
+
+  updatePrices: defineAction({
+    description:
+      "Bulk price update from a re-imported price sheet (the export → edit prices in Excel → re-import flow). SKU is the key: each row is matched to an existing option by SKU (or by option id for options without a SKU) and ONLY its retail price and wholesale price are updated — no products or options are created, and nothing else about the product changes. ALL-OR-NOTHING, no skipping (Pyae's final rule, same as importProducts): if ANY row's SKU is unknown (not in the catalog) or duplicated in the file, the whole file is refused — no price changes at all — and the error lists every problem SKU. Only SKUs present in the list get their price changed; rows whose prices equal the current prices are counted as unchanged.",
+    request: z.object({
+      rows: z
+        .array(
+          z.object({
+            sku: z.string().trim().max(100).default(""),
+            optionId: z.number().int().positive().optional(),
+            price: z.number().int().min(0).max(100000000),
+            wholesalePrice: z.number().int().min(0).max(100000000).default(0),
+          }),
+        )
+        .min(1)
+        .max(2000),
+    }),
+    response: z.object({
+      updated: z.number(),
+      unchanged: z.number(),
+      changes: z.array(
+        z.object({
+          sku: z.string(),
+          name: z.string(),
+          oldPrice: z.number(),
+          newPrice: z.number(),
+          oldWholesalePrice: z.number(),
+          newWholesalePrice: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const prods = await db.select().from(schema.products);
+      const opts = await db.select().from(schema.productOptions);
+      const nameById = new Map(prods.map((p) => [p.id, p.name]));
+      const bySku = new Map<string, (typeof opts)[number]>();
+      const byId = new Map<number, (typeof opts)[number]>();
+      for (const o of opts) {
+        byId.set(o.id, o);
+        const key = o.sku.trim().toLowerCase();
+        if (key) bySku.set(key, o);
+      }
+
+      // All-or-nothing gate: resolve EVERY row BEFORE changing any price.
+      // An unknown SKU or a duplicate SKU refuses the whole file, so a
+      // price sheet can never end up half-applied.
+      const problems: { sku: string; reason: string }[] = [];
+      const resolved: {
+        row: (typeof args.rows)[number];
+        opt: (typeof opts)[number];
+      }[] = [];
+      const seenOptionIds = new Set<number>();
+      for (const row of args.rows) {
+        // Match by option id first (exported for SKU-less options), then SKU.
+        const opt =
+          (row.optionId ? byId.get(row.optionId) : undefined) ??
+          (row.sku ? bySku.get(row.sku.trim().toLowerCase()) : undefined);
+        if (!opt) {
+          problems.push({
+            sku: row.sku,
+            reason: "SKU မတွေ့ပါ — catalog မှာ မရှိတဲ့ SKU ပါ",
+          });
+          continue;
+        }
+        if (seenOptionIds.has(opt.id)) {
+          problems.push({
+            sku: row.sku || opt.sku,
+            reason: "ဖိုင်ထဲမှာ SKU ထပ်နေပါတယ်",
+          });
+          continue;
+        }
+        seenOptionIds.add(opt.id);
+        resolved.push({ row, opt });
+      }
+      if (problems.length > 0) {
+        const list = problems
+          .map((p) => `SKU ${p.sku || "(မပါ)"} — ${p.reason}`)
+          .join(" · ");
+        throw new Error(
+          `ပြဿနာရှိတဲ့ SKU ပါလို့ ဖိုင်တစ်ခုလုံး update မလုပ်လိုက်ပါ (ဈေး တစ်ခုမှ မပြောင်းပါ) — ${list}။ ပြင်ပြီး ပြန်တင်ပေးပါ`,
+        );
+      }
+
+      const changes: {
+        sku: string;
+        name: string;
+        oldPrice: number;
+        newPrice: number;
+        oldWholesalePrice: number;
+        newWholesalePrice: number;
+      }[] = [];
+      let unchanged = 0;
+      for (const { row, opt } of resolved) {
+        if (opt.price === row.price && opt.wholesalePrice === row.wholesalePrice) {
+          unchanged++;
+          continue;
+        }
+        await db
+          .update(schema.productOptions)
+          .set({ price: row.price, wholesalePrice: row.wholesalePrice })
+          .where(eq(schema.productOptions.id, opt.id));
+        const productName = nameById.get(opt.productId) ?? "";
+        changes.push({
+          sku: opt.sku,
+          name: opt.name ? `${productName} — ${opt.name}` : productName,
+          oldPrice: opt.price,
+          newPrice: row.price,
+          oldWholesalePrice: opt.wholesalePrice,
+          newWholesalePrice: row.wholesalePrice,
+        });
+      }
+      ctx.invalidateQueries();
+      return { updated: changes.length, unchanged, changes };
+    },
+  }),
+
+  createPurchase: defineAction({
+    description:
+      "Records a stock-in purchase into one location (retail / wholesale / warehouse): each line becomes its own batch in that location with its own cost price and expiry date, ready for FIFO selling. When a registered supplier is chosen (supplierId), the purchase links to that supplier and counts toward their purchase due; the supplier's business name is snapshotted into the free-text supplier field. A line may also carry a sellingPrice: when present it replaces that option's RETAIL selling price in the same save (the form prefills it with the current price, so an unchanged value is a no-op; the wholesale price is never touched). A line may also carry a weightKg (the option's unit weight in kg, prefilled from the product): a positive value saves back to the product option, so the weight is recorded once at purchase time and later stock transfers allocate shipping by it automatically. The weight is optional — a line without one still saves. Permission-gated: the login in viewerAuth must hold the purchase.add permission (the Admin role always does) — the same gate setPurchaseImage already enforces.",
+    request: z.object({
+      supplier: z.string().trim().max(200).default(""),
+      supplierId: z.number().int().positive().optional(),
+      note: z.string().trim().max(500).default(""),
+      location: stockLocation.default("warehouse"),
+      viewerAuth,
+      items: z
+        .array(
+          z.object({
+            optionId: z.number().int().positive(),
+            qty: z.number().int().positive().max(1000000),
+            costPrice: z.number().int().min(0).max(100000000),
+            expiryDate: z
+              .string()
+              .regex(/^\d{4}-\d{2}-\d{2}$/)
+              .optional(),
+            sellingPrice: z.number().int().min(0).max(100000000).optional(),
+            weightKg: z.number().min(0).max(10000).optional(),
+          }),
+        )
+        .min(1)
+        .max(200),
+    }),
+    response: z.object({ id: z.number(), totalCost: z.number() }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "purchase.add", "Purchase ထည့်ခွင့်");
+      const res = await insertPurchase(ctx, args);
+      ctx.invalidateQueries();
+      return res;
+    },
+  }),
+
+  importPurchase: defineAction({
+    description:
+      "Imports ONE purchase from spreadsheet rows (the Add Purchase Excel/CSV import): every row names an existing product option by SKU (matched case-insensitively) with a quantity, unit cost price, optional EXP date (YYYY-MM-DD) and optional new retail selling price. ALL-OR-NOTHING (Pyae's standing rule, same as importProducts / updatePrices): if ANY row's SKU is unknown (not in the catalog) or duplicated in the file, the whole file is refused — no purchase is recorded and no price changes — and the error lists every problem SKU. A clean file creates exactly one purchase (same supplier / location header as the manual form) with one batch per row, and applies each row's sellingPrice to that option's retail price when present. Permission-gated like createPurchase: the login in viewerAuth must hold the purchase.add permission (the Admin role always does).",
+    request: z.object({
+      supplier: z.string().trim().max(200).default(""),
+      supplierId: z.number().int().positive().optional(),
+      note: z.string().trim().max(500).default(""),
+      location: stockLocation.default("warehouse"),
+      viewerAuth,
+      rows: z
+        .array(
+          z.object({
+            sku: z.string().trim().min(1).max(100),
+            qty: z.number().int().positive().max(1000000),
+            costPrice: z.number().int().min(0).max(100000000),
+            expiryDate: z
+              .string()
+              .regex(/^\d{4}-\d{2}-\d{2}$/)
+              .optional(),
+            sellingPrice: z.number().int().min(0).max(100000000).optional(),
+          }),
+        )
+        .min(1)
+        .max(500),
+    }),
+    response: z.object({
+      id: z.number(),
+      totalCost: z.number(),
+      importedRows: z.number(),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "purchase.add", "Purchase ထည့်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const opts = await db.select().from(schema.productOptions);
+      const bySku = new Map<string, (typeof opts)[number]>();
+      for (const o of opts) {
+        const key = o.sku.trim().toLowerCase();
+        if (key) bySku.set(key, o);
+      }
+
+      // All-or-nothing gate: resolve EVERY row BEFORE writing anything.
+      // An unknown SKU or a duplicate SKU refuses the whole file, so an
+      // imported purchase can never end up half-recorded.
+      const problems: { sku: string; reason: string }[] = [];
+      const items: PurchaseLineInput[] = [];
+      const seenSkus = new Set<string>();
+      for (const row of args.rows) {
+        const key = row.sku.trim().toLowerCase();
+        if (seenSkus.has(key)) {
+          problems.push({ sku: row.sku, reason: "ဖိုင်ထဲမှာ SKU ထပ်နေပါတယ်" });
+          continue;
+        }
+        seenSkus.add(key);
+        const opt = bySku.get(key);
+        if (!opt) {
+          problems.push({
+            sku: row.sku,
+            reason: "SKU မတွေ့ပါ — catalog မှာ မရှိတဲ့ SKU ပါ",
+          });
+          continue;
+        }
+        items.push({
+          optionId: opt.id,
+          qty: row.qty,
+          costPrice: row.costPrice,
+          expiryDate: row.expiryDate,
+          sellingPrice: row.sellingPrice,
+        });
+      }
+      if (problems.length > 0) {
+        const list = problems
+          .map((p) => `SKU ${p.sku} — ${p.reason}`)
+          .join(" · ");
+        throw new Error(
+          `ပြဿနာရှိတဲ့ SKU ပါလို့ ဖိုင်တစ်ခုလုံး မသွင်းလိုက်ပါ (ဘာမှ မဝင်ပါ) — ${list}။ ပြင်ပြီး ပြန်တင်ပေးပါ`,
+        );
+      }
+
+      const res = await insertPurchase(ctx, {
+        supplier: args.supplier,
+        supplierId: args.supplierId,
+        note: args.note,
+        location: args.location,
+        items,
+      });
+      ctx.invalidateQueries();
+      return { ...res, importedRows: items.length };
+    },
+  }),
+
+  listPurchases: defineAction({
+    description:
+      "Lists recent stock-in purchases with their destination location, line items and batch details, plus each purchase's payment state: reference no, amount paid from its linked purchase payments, remaining due, and payment status (paid when the payments reach the total, due otherwise). Optional fromMs/toMs bound the list by creation date (the POS Date Range filter). Per-line unit cost prices are Admin-view only: null (with canViewCost false) unless viewerAuth verifies as an Admin-role login. The purchase total stays visible to staff — it is the basis of the purchase's Paid/Due, which are operational payment figures, not a cost display. Each purchase also resolves imageUrl from its supplier invoice / voucher photo blob key (null when no photo is attached).",
+    request: z.object({
+      limit: z.number().int().positive().max(500).default(30),
+      fromMs: z.number().int().min(0).optional(),
+      toMs: z.number().int().min(0).optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewCost: z.boolean(),
+      purchases: z.array(
+        z.object({
+          id: z.number(),
+          referenceNo: z.string(),
+          supplier: z.string(),
+          supplierId: z.number().nullable(),
+          note: z.string(),
+          location: z.string(),
+          totalCost: z.number(),
+          paidAmount: z.number(),
+          dueAmount: z.number(),
+          paymentStatus: z.enum(["paid", "due"]),
+          imageUrl: z.string().nullable(),
+          createdAt: z.string(),
+          editedBy: z.string(),
+          editedAt: z.string().nullable(),
+          items: z.array(
+            z.object({
+              id: z.number(),
+              optionId: z.number(),
+              productName: z.string(),
+              optionName: z.string(),
+              qty: z.number(),
+              costPrice: z.number().nullable(),
+              expiryDate: z.string().nullable(),
+            }),
+          ),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
+      const dateConds = [
+        ...(args.fromMs !== undefined
+          ? [gte(schema.purchases.createdAt, new Date(args.fromMs))]
+          : []),
+        ...(args.toMs !== undefined
+          ? [lt(schema.purchases.createdAt, new Date(args.toMs + 1))]
+          : []),
+      ];
+      const rows = await db
+        .select()
+        .from(schema.purchases)
+        .where(dateConds.length > 0 ? and(...dateConds) : undefined)
+        .orderBy(desc(schema.purchases.id))
+        .limit(args.limit);
+      const catalog = await loadCatalog(ctx);
+      const nameByOption = new Map<number, { productName: string; optionName: string }>();
+      for (const p of catalog)
+        for (const o of p.options)
+          nameByOption.set(o.id, { productName: p.name, optionName: o.name });
+      const paidMap = await purchasePaidMap(
+        ctx,
+        rows.map((r) => r.id),
+      );
+      const out = [];
+      for (const pur of rows) {
+        const items = await db
+          .select()
+          .from(schema.purchaseItems)
+          .where(eq(schema.purchaseItems.purchaseId, pur.id));
+        const paidAmount = paidMap.get(pur.id) ?? 0;
+        const dueAmount = Math.max(0, pur.totalCost - paidAmount);
+        out.push({
+          id: pur.id,
+          referenceNo: purchaseRefNo(pur.id, pur.createdAt),
+          supplier: pur.supplier,
+          supplierId: pur.supplierId,
+          note: pur.note,
+          location: pur.location,
+          totalCost: pur.totalCost,
+          paidAmount,
+          dueAmount,
+          paymentStatus: (dueAmount <= 0 ? "paid" : "due") as "paid" | "due",
+          imageUrl: pur.imageBlobKey
+            ? await ctx.blobs.getUrl(pur.imageBlobKey)
+            : null,
+          createdAt: pur.createdAt.toISOString(),
+          editedBy: pur.editedBy,
+          editedAt: pur.editedAt ? pur.editedAt.toISOString() : null,
+          items: items.map((i) => ({
+            id: i.id,
+            optionId: i.optionId,
+            productName: nameByOption.get(i.optionId)?.productName ?? "(ဖျက်ပြီး)",
+            optionName: nameByOption.get(i.optionId)?.optionName ?? "",
+            qty: i.qty,
+            costPrice: canViewCost ? i.costPrice : null,
+            expiryDate: i.expiryDate,
+          })),
+        });
+      }
+      return { canViewCost, purchases: out };
+    },
+  }),
+
+  updatePurchase: defineAction({
+    description:
+      "Edits an existing purchase (the Edit action in the Purchase list — both the general Yangon list and the MLM tab's list): replaces its lines (products, qty, cost price, expiry), supplier, note, and stamps editedBy / editedAt on the purchase. The original batch effect is reversed first, then the new lines are re-applied to the SAME batches (the restore-then-reapply pattern of updateSale): each kept line's batch keeps the units that already left it (sold at a Yangon location, or transferred out of MLM) and takes the new qty / cost / expiry around them. SAFETY BLOCK: when a line's new qty would leave fewer units than already left the batch (or a removed line's units already left, or a line's batch is held by a Pending transfer pick or referenced by a transfer / adjustment record), the edit is refused with a Burmese message naming the product and nothing is changed. The purchase total is recomputed, so the supplier Due (total − recorded payments) follows automatically; payments are never touched. A kept line may omit costPrice to keep its existing batch cost (staff without cost view edit blind on price); a new line must carry one. A line's sellingPrice, when present, replaces the option's RETAIL price exactly like createPurchase. A line's weightKg (unit weight in kg, prefilled from the product) saves back to the product option on a positive value, exactly like createPurchase. Permission-gated: the login in viewerAuth must hold the purchase.edit permission (the Admin role always does). The voucher photo is NOT handled here — it stays on setPurchaseImage, which the edit form calls after saving.",
+    request: z.object({
+      purchaseId: z.number().int().positive(),
+      supplier: z.string().trim().max(200).default(""),
+      supplierId: z.number().int().positive().optional(),
+      note: z.string().trim().max(500).default(""),
+      items: z
+        .array(
+          z.object({
+            itemId: z.number().int().positive().optional(),
+            optionId: z.number().int().positive(),
+            qty: z.number().int().positive().max(1000000),
+            costPrice: z.number().int().min(0).max(100000000).optional(),
+            expiryDate: z
+              .string()
+              .regex(/^\d{4}-\d{2}-\d{2}$/)
+              .optional(),
+            sellingPrice: z.number().int().min(0).max(100000000).optional(),
+            weightKg: z.number().min(0).max(10000).optional(),
+          }),
+        )
+        .min(1)
+        .max(200),
+      editedBy: z.string().trim().max(100).default(""),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      id: z.number(),
+      totalCost: z.number(),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "purchase.edit",
+        "Purchase ပြင်ခွင့်",
+      );
+      const db = ctx.db<typeof schema>();
+      const [purchase] = await db
+        .select()
+        .from(schema.purchases)
+        .where(eq(schema.purchases.id, args.purchaseId))
+        .limit(1);
+      if (!purchase) throw new Error("Purchase မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+
+      const catalog = await loadCatalog(ctx);
+      const nameByOption = new Map<number, string>();
+      const optionIds = new Set<number>();
+      for (const p of catalog)
+        for (const o of p.options) {
+          optionIds.add(o.id);
+          nameByOption.set(o.id, o.name ? `${p.name} (${o.name})` : p.name);
+        }
+
+      // The original lines and their exact batches — the reversal works
+      // on these batches, never on freshly created ones.
+      const origItems = await db
+        .select()
+        .from(schema.purchaseItems)
+        .where(eq(schema.purchaseItems.purchaseId, purchase.id));
+      type OrigLine = {
+        item: (typeof origItems)[number];
+        batch: typeof schema.batches.$inferSelect;
+        movedOut: number;
+      };
+      const origByItemId = new Map<number, OrigLine>();
+      for (const item of origItems) {
+        const [batch] = await db
+          .select()
+          .from(schema.batches)
+          .where(eq(schema.batches.id, item.batchId))
+          .limit(1);
+        if (!batch) throw new Error("Batch တစ်ခုခု မတွေ့တော့ပါ — ပြန်စစ်ပေးပါ");
+        origByItemId.set(item.id, {
+          item,
+          batch,
+          movedOut: batch.qtyIn - batch.qtyRemaining,
+        });
+      }
+      const origBatchIds = origItems.map((i) => i.batchId);
+
+      // Transfer picks against the original batches: picks on a Pending
+      // transfer have NOT deducted yet (the units are promised, not
+      // gone), and ANY pick / adjustment line referencing a batch keeps
+      // that batch in history — such a line can be re-quantified but
+      // never removed.
+      const pendingPickByBatch = new Map<number, number>();
+      const referencedBatches = new Set<number>();
+      if (origBatchIds.length > 0) {
+        const picks = await db
+          .select()
+          .from(schema.stockTransferItemBatches)
+          .where(inArray(schema.stockTransferItemBatches.batchId, origBatchIds));
+        for (const pk of picks) referencedBatches.add(pk.batchId);
+        const pickItemIds = [...new Set(picks.map((p) => p.itemId))];
+        if (pickItemIds.length > 0) {
+          const tItems = await db
+            .select()
+            .from(schema.stockTransferItems)
+            .where(inArray(schema.stockTransferItems.id, pickItemIds));
+          const transferIdByItem = new Map(tItems.map((t) => [t.id, t.transferId]));
+          const transferIds = [...new Set(tItems.map((t) => t.transferId))];
+          const tRows = await db
+            .select()
+            .from(schema.stockTransfers)
+            .where(inArray(schema.stockTransfers.id, transferIds));
+          const statusByTransfer = new Map(tRows.map((t) => [t.id, t.status]));
+          for (const pk of picks) {
+            const tid = transferIdByItem.get(pk.itemId);
+            if (tid !== undefined && statusByTransfer.get(tid) === "pending") {
+              pendingPickByBatch.set(
+                pk.batchId,
+                (pendingPickByBatch.get(pk.batchId) ?? 0) + pk.qty,
+              );
+            }
+          }
+        }
+        const adjRefs = await db
+          .select({ batchId: schema.stockAdjustmentItems.batchId })
+          .from(schema.stockAdjustmentItems)
+          .where(inArray(schema.stockAdjustmentItems.batchId, origBatchIds));
+        for (const r of adjRefs) referencedBatches.add(r.batchId);
+      }
+
+      // ---- Validate EVERYTHING before writing (all-or-nothing) ----
+      const seenItemIds = new Set<number>();
+      const keptItemIds = new Set<number>();
+      for (const line of args.items) {
+        if (!optionIds.has(line.optionId))
+          throw new Error("ပစ္စည်း မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+        if (line.itemId === undefined) {
+          if (line.costPrice === undefined)
+            throw new Error(
+              `${nameByOption.get(line.optionId) ?? "ပစ္စည်း"} — လိုင်းအသစ်မှာ ဝယ်ဈေး ထည့်ပါ`,
+            );
+          continue;
+        }
+        if (seenItemIds.has(line.itemId))
+          throw new Error("လိုင်း ထပ်နေပါတယ် — ပြန်စစ်ပေးပါ");
+        seenItemIds.add(line.itemId);
+        const orig = origByItemId.get(line.itemId);
+        if (!orig)
+          throw new Error("မူလ Purchase လိုင်း မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+        if (orig.item.optionId !== line.optionId)
+          throw new Error(
+            "လိုင်းရဲ့ ပစ္စည်းကို ပြောင်းလို့ မရပါ — လိုင်း ဖယ်ပြီး အသစ် ထည့်ပါ",
+          );
+        keptItemIds.add(line.itemId);
+        const name = nameByOption.get(line.optionId) ?? "ပစ္စည်း";
+        // The negative-stock block: the new qty must still cover every
+        // unit that already left this batch (sold / transferred out).
+        if (line.qty < orig.movedOut)
+          throw new Error(
+            `ပြင်လို့ မရပါ — ${name}: ${orig.movedOut} ခု ရောင်းထွက်/ရွှေ့ပြီး ဖြစ်နေလို့ အရေအတွက်ကို ${orig.movedOut} ခုအောက် လျှော့လို့ မရပါ (stock အနုတ် ဖြစ်သွားပါမယ်) — ဘာမှ မပြောင်းထားပါ`,
+          );
+        const pendingQty = pendingPickByBatch.get(orig.batch.id) ?? 0;
+        if (line.qty - orig.movedOut < pendingQty)
+          throw new Error(
+            `ပြင်လို့ မရပါ — ${name}: Pending transfer မှာ ${pendingQty} ခု ရွေးထားပြီးသားမို့ အရေအတွက် အဲ့လောက် လျှော့လို့ မရပါ — ဘာမှ မပြောင်းထားပါ`,
+          );
+      }
+      // Removed lines: nothing may have left their batch, and no
+      // transfer / adjustment record may reference the batch.
+      for (const orig of origByItemId.values()) {
+        if (keptItemIds.has(orig.item.id)) continue;
+        const name = nameByOption.get(orig.item.optionId) ?? "ပစ္စည်း";
+        if (orig.movedOut > 0)
+          throw new Error(
+            `ပြင်လို့ မရပါ — ${name}: ${orig.movedOut} ခု ရောင်းထွက်/ရွှေ့ပြီး ဖြစ်နေလို့ ဒီလိုင်းကို ဖယ်လို့ မရပါ (stock အနုတ် ဖြစ်သွားပါမယ်) — ဘာမှ မပြောင်းထားပါ`,
+          );
+        if (referencedBatches.has(orig.batch.id))
+          throw new Error(
+            `ပြင်လို့ မရပါ — ${name} လိုင်းကို ဖယ်လို့ မရပါ: transfer / adjustment မှတ်တမ်းမှာ ဒီ batch ပါနေပါတယ် — အရေအတွက် ပြင်တာပဲ လုပ်ပါ`,
+          );
+      }
+
+      // Supplier: a chosen supplier wins and snapshots its name,
+      // exactly like insertPurchase; otherwise the free text stands
+      // and the link clears.
+      let supplierName = args.supplier;
+      let supplierId: number | null = null;
+      if (args.supplierId) {
+        const sup = await db
+          .select()
+          .from(schema.suppliers)
+          .where(eq(schema.suppliers.id, args.supplierId))
+          .limit(1);
+        if (!sup[0]) throw new Error("Supplier မတွေ့ပါ — ပြန်ရွေးပေးပါ");
+        supplierId = sup[0].id;
+        supplierName = sup[0].businessName;
+      }
+
+      // ---- Apply: reverse each original batch, re-apply the new
+      // lines onto the same batches; new lines get fresh batches and
+      // removed lines lose theirs. ----
+      const statements: BatchItem<"pg">[] = [];
+      let totalCost = 0;
+      for (const line of args.items) {
+        if (line.itemId !== undefined) {
+          const orig = origByItemId.get(line.itemId);
+          if (!orig) continue; // validated above — unreachable
+          const cost = line.costPrice ?? orig.item.costPrice;
+          totalCost += line.qty * cost;
+          statements.push(
+            db
+              .update(schema.batches)
+              .set({
+                qtyIn: line.qty,
+                qtyRemaining: line.qty - orig.movedOut,
+                costPrice: cost,
+                expiryDate: line.expiryDate ?? null,
+              })
+              .where(eq(schema.batches.id, orig.batch.id)),
+            db
+              .update(schema.purchaseItems)
+              .set({
+                qty: line.qty,
+                costPrice: cost,
+                expiryDate: line.expiryDate ?? null,
+              })
+              .where(eq(schema.purchaseItems.id, orig.item.id)),
+          );
+        } else {
+          const cost = line.costPrice ?? 0; // validated above
+          totalCost += line.qty * cost;
+          const batchIns = await db
+            .insert(schema.batches)
+            .values({
+              optionId: line.optionId,
+              purchaseId: purchase.id,
+              qtyIn: line.qty,
+              qtyRemaining: line.qty,
+              costPrice: cost,
+              location: purchase.location,
+              expiryDate: line.expiryDate ?? null,
+            })
+            .returning({ id: schema.batches.id });
+          const batchId = batchIns[0]?.id;
+          if (!batchId) throw new Error("Batch သိမ်းလို့ မရပါ");
+          statements.push(
+            db.insert(schema.purchaseItems).values({
+              purchaseId: purchase.id,
+              optionId: line.optionId,
+              batchId,
+              qty: line.qty,
+              costPrice: cost,
+              location: purchase.location,
+              expiryDate: line.expiryDate ?? null,
+            }),
+          );
+        }
+        if (line.sellingPrice !== undefined) {
+          statements.push(
+            db
+              .update(schema.productOptions)
+              .set({ price: line.sellingPrice })
+              .where(eq(schema.productOptions.id, line.optionId)),
+          );
+        }
+      }
+      for (const orig of origByItemId.values()) {
+        if (keptItemIds.has(orig.item.id)) continue;
+        statements.push(
+          db
+            .delete(schema.purchaseItems)
+            .where(eq(schema.purchaseItems.id, orig.item.id)),
+          db
+            .delete(schema.batches)
+            .where(eq(schema.batches.id, orig.batch.id)),
+        );
+      }
+      statements.push(
+        db
+          .update(schema.purchases)
+          .set({
+            supplier: supplierName,
+            supplierId,
+            note: args.note,
+            totalCost,
+            editedBy: args.editedBy,
+            editedAt: new Date(),
+          })
+          .where(eq(schema.purchases.id, purchase.id)),
+      );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      // Weights typed on the edit form's lines save back to the product
+      // options, exactly like createPurchase (positive values only).
+      await applyWeightOverrides(ctx, args.items);
+      ctx.invalidateQueries();
+      return { ok: true as const, id: purchase.id, totalCost };
+    },
+  }),
+
+  setPurchaseImage: defineAction({
+    description:
+      "Sets or clears the supplier invoice / voucher photo attached to one purchase (Pyae, 2026-12-03 — the same camera/gallery attach as the Stationery item photo and the Expense photo). The client sends the picked photo as base64 (JPEG/PNG only — snapped with the rear camera or picked from the gallery); the bytes are stored as an owned blob and only its key is kept on the purchase row. Passing no image clears the photo. Permission-gated: purchase.add.",
+    request: z.object({
+      purchaseId: z.number().int().positive(),
+      image: z
+        .object({ dataBase64: z.string().min(1).max(14000000), mimeType: z.string() })
+        .optional(),
+      viewerAuth,
+    }),
+    response: z.object({ imageUrl: z.string().nullable() }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "purchase.add", "Purchase ဘောင်ချာ ပုံ ထည့်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.purchases)
+        .where(eq(schema.purchases.id, args.purchaseId))
+        .limit(1);
+      if (!row) throw new Error("Purchase မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+      if (!args.image) {
+        await db
+          .update(schema.purchases)
+          .set({ imageBlobKey: null })
+          .where(eq(schema.purchases.id, args.purchaseId));
+        ctx.invalidateQueries();
+        return { imageUrl: null };
+      }
+      if (args.image.mimeType !== "image/jpeg" && args.image.mimeType !== "image/png")
+        throw new Error("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+      const binary = atob(args.image.dataBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const ext = args.image.mimeType === "image/png" ? "png" : "jpg";
+      const key = `purchase-images/${args.purchaseId}-${Date.now()}.${ext}`;
+      await ctx.blobs.put(key, bytes, { contentType: args.image.mimeType });
+      await db
+        .update(schema.purchases)
+        .set({ imageBlobKey: key })
+        .where(eq(schema.purchases.id, args.purchaseId));
+      ctx.invalidateQueries();
+      return { imageUrl: await ctx.blobs.getUrl(key) };
+    },
+  }),
+
+  getPurchasePayments: defineAction({
+    description:
+      "Returns one purchase's View Payments detail (the popup behind the Paid/Due badge in List Purchase): supplier name + mobile, reference no, date, location, total, paid so far, remaining due, payment status, the supplier's advance balance, and every payment recorded against this purchase (newest first) with its auto reference no.",
+    request: z.object({ purchaseId: z.number().int().positive() }),
+    response: z.object({
+      purchase: z.object({
+        id: z.number(),
+        referenceNo: z.string(),
+        supplier: z.string(),
+        supplierId: z.number().nullable(),
+        supplierMobile: z.string(),
+        location: z.string(),
+        totalCost: z.number(),
+        paidAmount: z.number(),
+        dueAmount: z.number(),
+        paymentStatus: z.enum(["paid", "due"]),
+        advanceBalance: z.number(),
+        createdAt: z.string(),
+      }),
+      payments: z.array(paymentOut),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [pur] = await db
+        .select()
+        .from(schema.purchases)
+        .where(eq(schema.purchases.id, args.purchaseId))
+        .limit(1);
+      if (!pur) throw new Error("Purchase မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+      let supplierMobile = "";
+      let advanceBalance = 0;
+      if (pur.supplierId) {
+        const [sup] = await db
+          .select()
+          .from(schema.suppliers)
+          .where(eq(schema.suppliers.id, pur.supplierId))
+          .limit(1);
+        if (sup) {
+          supplierMobile = sup.mobile;
+          const money = await supplierMoney(ctx, sup.id, sup.openingBalance);
+          advanceBalance = money.advance;
+        }
+      }
+      const payRows = await db
+        .select()
+        .from(schema.purchasePayments)
+        .where(eq(schema.purchasePayments.purchaseId, pur.id))
+        .orderBy(desc(schema.purchasePayments.paidAt), desc(schema.purchasePayments.id));
+      const paidAmount = payRows.reduce((s, p) => s + p.amount, 0);
+      const dueAmount = Math.max(0, pur.totalCost - paidAmount);
+      return {
+        purchase: {
+          id: pur.id,
+          referenceNo: purchaseRefNo(pur.id, pur.createdAt),
+          supplier: pur.supplier,
+          supplierId: pur.supplierId,
+          supplierMobile,
+          location: pur.location,
+          totalCost: pur.totalCost,
+          paidAmount,
+          dueAmount,
+          paymentStatus: (dueAmount <= 0 ? "paid" : "due") as "paid" | "due",
+          advanceBalance,
+          createdAt: pur.createdAt.toISOString(),
+        },
+        payments: payRows.map((p) => ({
+          id: p.id,
+          referenceNo: p.referenceNo,
+          amount: p.amount,
+          method: p.method,
+          note: p.note,
+          paidAt: p.paidAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  addPurchasePayment: defineAction({
+    description:
+      "Records a payment against ONE purchase (the Add payment form in View Payments): amount (prefilled client-side with the remaining due), method, paid-on date and note. Payments are partial-friendly: any amount up to the remaining due is accepted, so a purchase's due can be paid down in 2, 3 or more separate payments. The payment gets an auto reference no (PP-YYYYMMDD-NNNN) and also counts toward the supplier's total paid when the purchase is linked to a supplier. Permission-gated like voucher Edit: the login in viewerAuth must hold the purchase.payment permission (the Admin role always does).",
+    request: z.object({
+      purchaseId: z.number().int().positive(),
+      amount: z.number().int().positive().max(1000000000),
+      method: paymentMethod.default("cash"),
+      note: z.string().trim().max(500).default(""),
+      paidAt: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      id: z.number(),
+      referenceNo: z.string(),
+      paidAmount: z.number(),
+      dueAmount: z.number(),
+      paymentStatus: z.enum(["paid", "due"]),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "purchase.payment", "Payment ထည့်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [pur] = await db
+        .select()
+        .from(schema.purchases)
+        .where(eq(schema.purchases.id, args.purchaseId))
+        .limit(1);
+      if (!pur) throw new Error("Purchase မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+      const paidMap = await purchasePaidMap(ctx, [pur.id]);
+      const paidBefore = paidMap.get(pur.id) ?? 0;
+      const dueBefore = Math.max(0, pur.totalCost - paidBefore);
+      if (dueBefore <= 0)
+        throw new Error("ဒီ purchase က ငွေ အကုန် ပေးပြီးသားပါ — ကျန်ငွေ မရှိပါ");
+      if (args.amount > dueBefore)
+        throw new Error(
+          `ပေးငွေ က ကျန်ငွေ ${dueBefore.toLocaleString("en-US")} Ks ထက် များနေပါတယ် — ကျန်ငွေ အတိအကျ ပဲ ထည့်ပါ`,
+        );
+      const referenceNo = await nextPaymentRef(ctx, "purchase");
+      const paidAt = args.paidAt ? new Date(`${args.paidAt}T12:00:00`) : new Date();
+      const ins = await db
+        .insert(schema.purchasePayments)
+        .values({
+          purchaseId: pur.id,
+          amount: args.amount,
+          method: args.method,
+          note: args.note,
+          referenceNo,
+          paidAt,
+        })
+        .returning({ id: schema.purchasePayments.id });
+      const id = ins[0]?.id;
+      if (!id) throw new Error("ငွေပေးချေမှု သိမ်းလို့ မရပါ");
+      const paidAmount = paidBefore + args.amount;
+      const dueAmount = Math.max(0, pur.totalCost - paidAmount);
+      ctx.invalidateQueries();
+      return {
+        id,
+        referenceNo,
+        paidAmount,
+        dueAmount,
+        paymentStatus: (dueAmount <= 0 ? "paid" : "due") as "paid" | "due",
+      };
+    },
+  }),
+
+  updatePurchasePayment: defineAction({
+    description:
+      "Edits one purchase payment (amount, method, paid-on date, note) from the View Payments list. The new amount may not push the purchase's total paid above its total cost. Permission-gated: the login in viewerAuth must hold the purchase.payment permission (the Admin role always does).",
+    request: z.object({
+      paymentId: z.number().int().positive(),
+      amount: z.number().int().positive().max(1000000000),
+      method: paymentMethod.default("cash"),
+      note: z.string().trim().max(500).default(""),
+      paidAt: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional(),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "purchase.payment", "Payment ပြင်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [pay] = await db
+        .select()
+        .from(schema.purchasePayments)
+        .where(eq(schema.purchasePayments.id, args.paymentId))
+        .limit(1);
+      if (!pay) throw new Error("Payment မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+      const [pur] = await db
+        .select()
+        .from(schema.purchases)
+        .where(eq(schema.purchases.id, pay.purchaseId))
+        .limit(1);
+      if (!pur) throw new Error("Purchase မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+      const paidMap = await purchasePaidMap(ctx, [pur.id]);
+      const paidOthers = (paidMap.get(pur.id) ?? 0) - pay.amount;
+      if (paidOthers + args.amount > pur.totalCost)
+        throw new Error(
+          `ပေးငွေ ပြင်လိုက်ရင် စုစုပေါင်း ပေးပြီးငွေ က purchase စုစုပေါင်း ${pur.totalCost.toLocaleString("en-US")} Ks ထက် ကျော်သွားပါမယ်`,
+        );
+      await db
+        .update(schema.purchasePayments)
+        .set({
+          amount: args.amount,
+          method: args.method,
+          note: args.note,
+          ...(args.paidAt ? { paidAt: new Date(`${args.paidAt}T12:00:00`) } : {}),
+        })
+        .where(eq(schema.purchasePayments.id, args.paymentId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deletePurchasePayment: defineAction({
+    description:
+      "Deletes one purchase payment from the View Payments list; the purchase's due grows back by that amount and its status returns to Due if it was Paid. Permission-gated: the login in viewerAuth must hold the purchase.payment permission (the Admin role always does).",
+    request: z.object({ paymentId: z.number().int().positive(), viewerAuth }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "purchase.payment", "Payment ဖျက်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [pay] = await db
+        .select()
+        .from(schema.purchasePayments)
+        .where(eq(schema.purchasePayments.id, args.paymentId))
+        .limit(1);
+      if (!pay) throw new Error("Payment မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+      await db
+        .delete(schema.purchasePayments)
+        .where(eq(schema.purchasePayments.id, args.paymentId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  getOptionBatches: defineAction({
+    description:
+      "Lists the live batches of one product option at one location in FIFO order (earliest expiry first, no-expiry last), so the Add Stock Transfer form can show stock grouped by expiry and let the user pick exactly which batches move. Batch cost price is Admin-view only: null unless viewerAuth verifies as an Admin-role login.",
+    request: z.object({
+      optionId: z.number().int().positive(),
+      location: stockLocation,
+      today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewCost: z.boolean(),
+      batches: z.array(
+        z.object({
+          id: z.number(),
+          qtyRemaining: z.number(),
+          costPrice: z.number().nullable(),
+          expiryDate: z.string().nullable(),
+          daysToExpiry: z.number().nullable(),
+          receivedAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.batches)
+        .where(
+          and(
+            eq(schema.batches.optionId, args.optionId),
+            eq(schema.batches.location, args.location),
+            sql`${schema.batches.qtyRemaining} > 0`,
+          ),
+        )
+        .orderBy(
+          sql`(${schema.batches.expiryDate} is null)`,
+          asc(schema.batches.expiryDate),
+          asc(schema.batches.receivedAt),
+          asc(schema.batches.id),
+        );
+      const todayMs = new Date(`${args.today}T00:00:00`).getTime();
+      const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
+      return {
+        canViewCost,
+        batches: rows.map((b) => ({
+          id: b.id,
+          qtyRemaining: b.qtyRemaining,
+          costPrice: canViewCost ? b.costPrice : null,
+          expiryDate: b.expiryDate,
+          daysToExpiry: b.expiryDate
+            ? Math.round((new Date(`${b.expiryDate}T00:00:00`).getTime() - todayMs) / 86400000)
+            : null,
+          receivedAt: b.receivedAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  createTransfer: defineAction({
+    description:
+      "Creates a stock transfer document: auto Reference No (ST-YYYYMMDD-NNNN), from/to locations, shipping charges (the trip's TOTAL transport cost), notes, created-by, and one or more product lines — each line moves the EXACT source batches the user picked (grouped by expiry, FIFO). Owner-approval gate (Pyae, 2026-12-09): a transfer is ALWAYS created Pending (the awaiting-approval queue, no stock moves) — creating it already In Transit / Completed is refused; only approveTransfer (logged-in Admin account) sends it, deducting the picked batches at the source, and receiveTransfer then lands it at the destination. Shipping treatment splits by route (Pyae, 2026-12-04): on an MLM transfer (From is MLM Warehouse) company-paid shipping is NEVER a Delivery expense — it is allocated BY WEIGHT (kg) into the destination batch cost (batch cost + transport per unit, from each option's weightKg) when the goods land at receipt; a line may carry weightKg (the unit weight typed on the transfer form), which saves back to the product option, and a company-paid MLM trip with shipping > 0 refuses any line whose product has no weight yet. On a NORMAL (Yangon internal) transfer there is no kg allocation and no weight requirement: company-paid shipping is recorded as an auto Delivery expense row in the same write. Permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does).",
+    request: z.object({
+      fromLocation: stockLocation,
+      toLocation: stockLocation,
+      status: z.enum(schema.TRANSFER_STATUSES).default("pending"),
+      shippingCharges: z.number().int().min(0).max(100000000).default(0),
+      shippingPaidBy: z.enum(["company", "other"]).default("company"),
+      note: z.string().trim().max(500).default(""),
+      createdBy: z.string().trim().max(100).default(""),
+      viewerAuth,
+      items: z
+        .array(
+          z.object({
+            optionId: z.number().int().positive(),
+            // Unit weight (kg) typed on the transfer line — saves back
+            // to the product option (see applyWeightOverrides).
+            weightKg: z.number().min(0).max(10000).optional(),
+            batches: z
+              .array(
+                z.object({
+                  batchId: z.number().int().positive(),
+                  qty: z.number().int().positive().max(1000000),
+                }),
+              )
+              .min(1)
+              .max(100),
+          }),
+        )
+        .min(1)
+        .max(100),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      transferId: z.number(),
+      referenceNo: z.string(),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; transferId: number; referenceNo: string }> {
+      await requirePermission(ctx, args.viewerAuth, "stock.transfer", "Stock Transfer လုပ်ခွင့်");
+      // Owner-approval gate (2026-12-09): submission is Pending only —
+      // stock leaves the source only when an Admin approves the send
+      // (approveTransfer), never at creation.
+      if (args.status !== "pending")
+        throw new Error(
+          "Transfer ကို Pending (ခွင့်ပြုစောင့်) အနေနဲ့ပဲ တင်လို့ ရပါတယ် — Admin က ခွင့်ပြုမှ In Transit ဖြစ်ပြီး stock ထွက်ပါမယ်",
+        );
+      const db = ctx.db<typeof schema>();
+      if (args.fromLocation === args.toLocation)
+        throw new Error("နေရာ အတူတူကို ရွှေ့လို့ မရပါ — တခြားနေရာ ရွေးပါ");
+      await requireStockLocation(ctx, args.fromLocation);
+      await requireStockLocation(ctx, args.toLocation);
+      const catalog = await loadCatalog(ctx);
+      const nameByOption = new Map<number, string>();
+      for (const p of catalog)
+        for (const o of p.options)
+          nameByOption.set(o.id, o.name ? `${p.name} (${o.name})` : p.name);
+
+      // Validate every picked batch against live stock before writing
+      // anything, so a bad pick rejects the whole transfer.
+      type Pick = { batchId: number; qty: number; costPrice: number; expiryDate: string | null; purchaseId: number | null };
+      const lines: { optionId: number; qty: number; picks: Pick[] }[] = [];
+      const seenBatch = new Set<number>();
+      for (const item of args.items) {
+        if (!nameByOption.has(item.optionId))
+          throw new Error("ပစ္စည်း တစ်ခုခု မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+        const picks: Pick[] = [];
+        let lineQty = 0;
+        for (const pick of item.batches) {
+          if (seenBatch.has(pick.batchId))
+            throw new Error("Batch တစ်ခုတည်း နှစ်ခါ ရွေးထားပါတယ် — ပြန်စစ်ပေးပါ");
+          seenBatch.add(pick.batchId);
+          const [b] = await db
+            .select()
+            .from(schema.batches)
+            .where(eq(schema.batches.id, pick.batchId))
+            .limit(1);
+          if (!b || b.optionId !== item.optionId || b.location !== args.fromLocation)
+            throw new Error(
+              `${nameByOption.get(item.optionId)} — ရွေးထားတဲ့ batch က ${locLabel(args.fromLocation)} မှာ မရှိပါ`,
+            );
+          if (pick.qty > b.qtyRemaining)
+            throw new Error(
+              `${nameByOption.get(item.optionId)} — batch မှာ ${b.qtyRemaining} ပဲ ကျန်ပါတယ်၊ ${pick.qty} ရွှေ့လို့ မရပါ`,
+            );
+          picks.push({
+            batchId: b.id,
+            qty: pick.qty,
+            costPrice: b.costPrice,
+            expiryDate: b.expiryDate,
+            purchaseId: b.purchaseId,
+          });
+          lineQty += pick.qty;
+        }
+        lines.push({ optionId: item.optionId, qty: lineQty, picks });
+      }
+
+      // Weights typed on the lines save back to the products. The
+      // by-kg shipping shares are settled when the goods LAND (receipt
+      // recomputes them from the counts that actually arrive); this
+      // call validates up front that a company-paid MLM trip with
+      // shipping has a weight for every line, so a Pending submission
+      // never waits for approval only to fail at receipt.
+      await applyWeightOverrides(ctx, args.items);
+      await computeTransportPerUnit(
+        ctx,
+        {
+          shippingCharges: args.shippingCharges,
+          shippingPaidBy: args.shippingPaidBy,
+          fromLocation: args.fromLocation,
+          toLocation: args.toLocation,
+        },
+        lines.flatMap((l) => l.picks.map((p) => ({ optionId: l.optionId, qty: p.qty }))),
+      );
+
+      const now = new Date();
+      const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const dayEnd = new Date(dayStart.getTime() + 86400000);
+      const todays = await db
+        .select({ id: schema.stockTransfers.id })
+        .from(schema.stockTransfers)
+        .where(
+          and(
+            gte(schema.stockTransfers.createdAt, dayStart),
+            lt(schema.stockTransfers.createdAt, dayEnd),
+          ),
+        );
+      const referenceNo = transferRefFor(now, todays.length + 1);
+
+      // Header + lines + batch picks first (batch() has no RETURNING, so
+      // ids are read back after each insert, matching createPurchase).
+      const [header] = await db
+        .insert(schema.stockTransfers)
+        .values({
+          referenceNo,
+          status: "pending",
+          fromLocation: args.fromLocation,
+          toLocation: args.toLocation,
+          shippingCharges: args.shippingCharges,
+          shippingPaidBy: args.shippingPaidBy,
+          note: args.note,
+          createdBy: args.createdBy,
+          // Step log stamps stay empty until the Admin approves the
+          // send (approveTransfer) and the destination receives it.
+          sentBy: "",
+          sentAt: null,
+          receivedBy: "",
+          receivedAt: null,
+          createdAt: now,
+        })
+        .returning({ id: schema.stockTransfers.id });
+      if (!header) throw new Error("Transfer သိမ်းလို့ မရပါ — ပြန်ကြိုးစားပါ");
+      const transferId = header.id;
+
+      const statements: BatchItem<"pg">[] = [];
+      for (const line of lines) {
+        const [itemRow] = await db
+          .insert(schema.stockTransferItems)
+          .values({ transferId, optionId: line.optionId, qty: line.qty })
+          .returning({ id: schema.stockTransferItems.id });
+        if (!itemRow) throw new Error("Transfer သိမ်းလို့ မရပါ — ပြန်ကြိုးစားပါ");
+        for (const pick of line.picks) {
+          // Pending submission: no stock moves and no destination batch
+          // exists yet — approval deducts the source, receipt creates
+          // the destination batch (with its by-kg transport share on an
+          // MLM trip).
+          statements.push(
+            db.insert(schema.stockTransferItemBatches).values({
+              itemId: itemRow.id,
+              batchId: pick.batchId,
+              qty: pick.qty,
+              costPrice: pick.costPrice,
+              expiryDate: pick.expiryDate,
+              receivedQty: null,
+              destBatchId: null,
+              transportPerUnit: 0,
+            }),
+          );
+        }
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      // Shipping money (Pyae, 2026-12-04): an MLM trip's company-paid
+      // transport was allocated by kg into the destination batch costs
+      // above (or lands at receipt); a NORMAL trip's company-paid
+      // shipping posts to its auto Delivery expense row instead.
+      await syncTransferDeliveryExpense(ctx, {
+        id: transferId,
+        referenceNo,
+        fromLocation: args.fromLocation,
+        toLocation: args.toLocation,
+        shippingCharges: args.shippingCharges,
+        shippingPaidBy: args.shippingPaidBy,
+      });
+      ctx.invalidateQueries();
+      return { ok: true as const, transferId, referenceNo };
+    },
+  }),
+
+  updateTransferStatus: defineAction({
+    description:
+      "Changes a stock transfer's status (the List view's quick control). → pending returns everything to the source (out of the destination first when completed, taking back exactly the received units) and clears the send-approval stamps, so sending again needs a fresh approval. Pending → In Transit / Completed is REFUSED here (owner-approval gate, 2026-12-09): a Pending transfer is sent only by approveTransfer, pressed by a logged-in Admin account. In Transit → Completed is REFUSED here: receipt must be confirmed with receiveTransfer so the destination counts what arrived. Moving OUT of Completed (back to Pending or In Transit) is Admin-only: the request must carry adminApproval (phone + PIN of a staff user holding the Admin role), verified server-side — that approval is the authorization for the backward move, so no role permission is asked of the caller there. Every other status change is permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does). A backward move out of Completed is also blocked when the destination no longer holds all the received units (e.g. some were already sold there), and it deletes the receipt's auto shortfall adjustment.",
+    request: z.object({
+      transferId: z.number().int().positive(),
+      status: z.enum(schema.TRANSFER_STATUSES),
+      actorName: z.string().trim().max(100).default(""),
+      adminApproval: adminApproval.optional(),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), status: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; status: string }> {
+      const db = ctx.db<typeof schema>();
+      const [t] = await db
+        .select()
+        .from(schema.stockTransfers)
+        .where(eq(schema.stockTransfers.id, args.transferId))
+        .limit(1);
+      if (!t) throw new Error("Transfer မတွေ့ပါ");
+      if (t.status === args.status) throw new Error("Status က အတူတူပဲ ဖြစ်နေပါတယ်");
+      // Owner-approval gate (2026-12-09): Pending never moves forward
+      // through the plain status control — approveTransfer is the only
+      // way stock leaves the source.
+      if (t.status === "pending")
+        throw new Error(
+          "ဒီ transfer က Admin ခွင့်ပြုချက် စောင့်နေပါတယ် — Admin account နဲ့ login ဝင်ပြီး «ခွင့်ပြုမယ်» နှိပ်မှ In Transit ဖြစ်ပါမယ်",
+        );
+      if (t.status === "completed")
+        await requireAdminApproval(ctx, args.adminApproval);
+      else
+        await requirePermission(ctx, args.viewerAuth, "stock.transfer", "Stock Transfer လုပ်ခွင့်");
+      const statements = await transitionStatements(ctx, t, args.status, args.actorName);
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true as const, status: args.status };
+    },
+  }),
+
+  approveTransfer: defineAction({
+    description:
+      "Approves a Pending stock transfer's send (owner-approval gate, Pyae, 2026-12-09): the transfer moves Pending → In Transit and the picked batches are deducted at the source — this is the ONLY way stock leaves on a transfer. The login in viewerAuth must hold the Admin role (managers do not count, no Roles toggle); no phone+PIN re-entry — the logged-in Admin account pressing Approve is the identity check, re-verified server-side from viewerAuth. Stamps approved_by / approved_at (clearing any earlier rejection stamp), stamps the sender (actorName, falling back to the approver, then the creator), and writes the decision to the approval log. Receiving afterwards needs no second approval. Applies to all transfers, MLM included.",
+    request: z.object({
+      transferId: z.number().int().positive(),
+      actorName: z.string().trim().max(100).default(""),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), referenceNo: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; referenceNo: string }> {
+      const approver = await requireAdminLogin(
+        ctx,
+        args.viewerAuth,
+        "Transfer ခွင့်ပြုတာ",
+      );
+      const db = ctx.db<typeof schema>();
+      const [t] = await db
+        .select()
+        .from(schema.stockTransfers)
+        .where(eq(schema.stockTransfers.id, args.transferId))
+        .limit(1);
+      if (!t) throw new Error("Transfer မတွေ့ပါ");
+      if (t.status !== "pending")
+        throw new Error(
+          t.status === "in_transit"
+            ? "ဒီ transfer က ပို့ပြီးသားပါ — In Transit ဖြစ်နေပါပြီ"
+            : "ဒီ transfer က လက်ခံပြီးသားပါ — Received ဖြစ်နေပါပြီ",
+        );
+      const now = new Date();
+      const statements = await transitionStatements(
+        ctx,
+        t,
+        "in_transit",
+        args.actorName || approver,
+      );
+      statements.push(
+        db
+          .update(schema.stockTransfers)
+          .set({
+            approvedBy: approver,
+            approvedAt: now,
+            rejectedBy: "",
+            rejectedAt: null,
+            rejectReason: "",
+          })
+          .where(eq(schema.stockTransfers.id, t.id)),
+        db.insert(schema.stockTransferApprovalLog).values({
+          transferId: t.id,
+          action: "approved",
+          actorName: approver,
+          reason: "",
+          createdAt: now,
+        }),
+      );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true as const, referenceNo: t.referenceNo };
+    },
+  }),
+
+  rejectTransfer: defineAction({
+    description:
+      "Rejects a Pending stock transfer (owner-approval gate, Pyae, 2026-12-09): the transfer STAYS Pending — no stock moves — so staff can edit it and resubmit, or delete it. The login in viewerAuth must hold the Admin role (managers do not count, no Roles toggle, no phone+PIN re-entry — the logged-in Admin account is the identity check, re-verified server-side). Stamps rejected_by / rejected_at / reject_reason on the header (an optional reason staff can read) and writes the decision to the approval log, where it remains even after the transfer is edited and resubmitted. Applies to all transfers, MLM included.",
+    request: z.object({
+      transferId: z.number().int().positive(),
+      reason: z.string().trim().max(500).default(""),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), referenceNo: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; referenceNo: string }> {
+      const rejecter = await requireAdminLogin(
+        ctx,
+        args.viewerAuth,
+        "Transfer Reject လုပ်တာ",
+      );
+      const db = ctx.db<typeof schema>();
+      const [t] = await db
+        .select()
+        .from(schema.stockTransfers)
+        .where(eq(schema.stockTransfers.id, args.transferId))
+        .limit(1);
+      if (!t) throw new Error("Transfer မတွေ့ပါ");
+      if (t.status !== "pending")
+        throw new Error(
+          "ပို့ပြီးသား transfer ကို Reject လုပ်လို့ မရပါ — Pending (ခွင့်ပြုစောင့်) ဖြစ်နေတဲ့ transfer ကိုပဲ Reject လုပ်လို့ ရပါတယ်",
+        );
+      const now = new Date();
+      await db.batch([
+        db
+          .update(schema.stockTransfers)
+          .set({
+            rejectedBy: rejecter,
+            rejectedAt: now,
+            rejectReason: args.reason,
+          })
+          .where(eq(schema.stockTransfers.id, t.id)),
+        db.insert(schema.stockTransferApprovalLog).values({
+          transferId: t.id,
+          action: "rejected",
+          actorName: rejecter,
+          reason: args.reason,
+          createdAt: now,
+        }),
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true as const, referenceNo: t.referenceNo };
+    },
+  }),
+
+  receiveTransfer: defineAction({
+    description:
+      "Confirms receipt of an In Transit stock transfer at its destination (the receive-confirm step): the receiver counts every picked batch — each line carries the RECEIVED qty for one pick (prefilled with the sent qty in the UI, editable down to 0; more than sent is refused). Destination batches are created with exactly the received quantities (expiry preserved), each pick records its received_qty, and the header is stamped received_by / received_at and moves to Completed. On an MLM transfer the trip's company-paid shipping is settled HERE, by kg (Pyae, 2026-12-03): the rate is the total shipping ÷ total kg shipped, each RECEIVED unit's destination batch cost = source batch cost + its per-unit share, and each pick records transport_per_unit. On a NORMAL transfer there is no kg settlement — destination batches land at the plain source batch cost and the shipping stays in the transfer's auto Delivery expense row. Any shortfall (received < sent across the transfer) is auto-recorded in the same write as a Stock Adjustment document: reason transfer_shortfall, located at the destination, created by the receiver, lines carrying sent as system qty and received as counted qty against the source batch at the LANDED cost (batch cost + transport per unit on an MLM transfer), so on an MLM trip the transport paid for lost units sits in the adjustment loss — never silently swallowed (no batch qty changes — the source was already deducted at send). Only an In Transit transfer can be received. Returns the shortfall total and the adjustment's Reference No when one was written. Permission-gated: the login in viewerAuth must hold the stock.transfer_receive permission (the Admin role always does) — receiving confirms stock in and writes the shortfall adjustment, so it is its own Roles toggle, separate from stock.transfer.",
+    request: z.object({
+      transferId: z.number().int().positive(),
+      receivedBy: z.string().trim().max(100).default(""),
+      note: z.string().trim().max(500).default(""),
+      viewerAuth,
+      lines: z
+        .array(
+          z.object({
+            pickId: z.number().int().positive(),
+            receivedQty: z.number().int().min(0).max(1000000),
+          }),
+        )
+        .min(1)
+        .max(500),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      referenceNo: z.string(),
+      shortfallQty: z.number(),
+      adjustmentReferenceNo: z.string().nullable(),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{
+      ok: true;
+      referenceNo: string;
+      shortfallQty: number;
+      adjustmentReferenceNo: string | null;
+    }> {
+      await requirePermission(ctx, args.viewerAuth, "stock.transfer_receive", "Transfer လက်ခံခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [t] = await db
+        .select()
+        .from(schema.stockTransfers)
+        .where(eq(schema.stockTransfers.id, args.transferId))
+        .limit(1);
+      if (!t) throw new Error("Transfer မတွေ့ပါ");
+      if (t.status === "completed")
+        throw new Error("ဒီ transfer ကို လက်ခံပြီးသားပါ — Received ဖြစ်နေပါပြီ");
+      if (t.status !== "in_transit")
+        throw new Error(
+          "အရင် ပို့ပြီး (In Transit) ဖြစ်မှ လက်ခံလို့ ရပါတယ် — ဒီ transfer က Admin ခွင့်ပြုချက် စောင့်နေသေးလို့ မပို့ရသေးပါ",
+        );
+      const catalog = await loadCatalog(ctx);
+      const nameByOption = new Map<number, string>();
+      for (const p of catalog)
+        for (const o of p.options)
+          nameByOption.set(o.id, o.name ? `${p.name} (${o.name})` : p.name);
+
+      // Gather every pick of the transfer; the receive must account for
+      // ALL of them exactly once (the screen shows every line).
+      type ItemRow = typeof schema.stockTransferItems.$inferSelect;
+      type PickRow = typeof schema.stockTransferItemBatches.$inferSelect;
+      const items = await db
+        .select()
+        .from(schema.stockTransferItems)
+        .where(eq(schema.stockTransferItems.transferId, t.id));
+      const pickById = new Map<number, { pick: PickRow; item: ItemRow }>();
+      for (const item of items) {
+        const picks = await db
+          .select()
+          .from(schema.stockTransferItemBatches)
+          .where(eq(schema.stockTransferItemBatches.itemId, item.id));
+        for (const pick of picks) pickById.set(pick.id, { pick, item });
+      }
+      const receivedByPick = new Map<number, number>();
+      for (const line of args.lines) {
+        if (receivedByPick.has(line.pickId))
+          throw new Error("လိုင်း တစ်ခုတည်း နှစ်ခါ ပါလာပါတယ် — ပြန်စစ်ပေးပါ");
+        const entry = pickById.get(line.pickId);
+        if (!entry) throw new Error("လိုင်း တစ်ခုခု မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+        if (line.receivedQty > entry.pick.qty)
+          throw new Error(
+            `${nameByOption.get(entry.item.optionId) ?? "ပစ္စည်း"} — ပို့တာက ${entry.pick.qty} ပဲ ရှိလို့ ${line.receivedQty} လက်ခံလို့ မရပါ (ပိုရောက်ရင် Purchase / Adjustment သပ်သပ် ထည့်ပါ)`,
+          );
+        receivedByPick.set(line.pickId, line.receivedQty);
+      }
+      for (const id of pickById.keys())
+        if (!receivedByPick.has(id))
+          throw new Error("လိုင်းအားလုံးအတွက် လက်ခံအရေအတွက် ထည့်ပေးပါ");
+
+      // Settle the trip's transport by kg now that the real counts are
+      // known (MLM transfers only — a normal transfer gets all-zero
+      // shares from computeTransportPerUnit and its shipping stays in
+      // its Delivery expense row): the per-unit share comes from the
+      // SHIPPED load (rate = total shipping ÷ total kg shipped); the
+      // received units take it into their batch cost below, the lost
+      // units take it into the shortfall adjustment's line cost.
+      const transportByOption = await computeTransportPerUnit(
+        ctx,
+        t,
+        [...pickById.values()].map(({ pick, item }) => ({
+          optionId: item.optionId,
+          qty: pick.qty,
+        })),
+      );
+
+      const now = new Date();
+      const statements: BatchItem<"pg">[] = [];
+      let sentTotal = 0;
+      let receivedTotal = 0;
+      type ShortLine = {
+        optionId: number;
+        batchId: number;
+        sentQty: number;
+        receivedQty: number;
+        costPrice: number;
+        expiryDate: string | null;
+      };
+      const shortLines: ShortLine[] = [];
+      for (const [pickId, receivedQty] of receivedByPick) {
+        const entry = pickById.get(pickId);
+        if (!entry) continue;
+        const { pick, item } = entry;
+        const unitTransport = transportByOption.get(item.optionId) ?? 0;
+        sentTotal += pick.qty;
+        receivedTotal += receivedQty;
+        if (receivedQty > 0) {
+          // The destination batch holds exactly what arrived, at the
+          // LANDED cost: source batch cost + this unit's share of the
+          // trip's shipping (allocated by kg).
+          const [src] = await db
+            .select()
+            .from(schema.batches)
+            .where(eq(schema.batches.id, pick.batchId))
+            .limit(1);
+          const [nb] = await db
+            .insert(schema.batches)
+            .values({
+              optionId: item.optionId,
+              purchaseId: src?.purchaseId ?? null,
+              qtyIn: receivedQty,
+              qtyRemaining: receivedQty,
+              costPrice: pick.costPrice + unitTransport,
+              location: t.toLocation,
+              expiryDate: pick.expiryDate,
+            })
+            .returning({ id: schema.batches.id });
+          if (!nb) throw new Error("လက်ခံလို့ မရပါ — ပြန်ကြိုးစားပါ");
+          statements.push(
+            db
+              .update(schema.stockTransferItemBatches)
+              .set({ destBatchId: nb.id, receivedQty, transportPerUnit: unitTransport })
+              .where(eq(schema.stockTransferItemBatches.id, pick.id)),
+          );
+        } else {
+          statements.push(
+            db
+              .update(schema.stockTransferItemBatches)
+              .set({ receivedQty: 0, transportPerUnit: unitTransport })
+              .where(eq(schema.stockTransferItemBatches.id, pick.id)),
+          );
+        }
+        if (receivedQty < pick.qty) {
+          shortLines.push({
+            optionId: item.optionId,
+            batchId: pick.batchId,
+            sentQty: pick.qty,
+            receivedQty,
+            // Landed cost: the lost units' loss includes the transport
+            // paid for them, so the whole trip cost stays accounted.
+            costPrice: pick.costPrice + unitTransport,
+            expiryDate: pick.expiryDate,
+          });
+        }
+      }
+      const shortfallQty = sentTotal - receivedTotal;
+
+      // Auto Stock Adjustment for the shortfall — a record only (no batch
+      // qty changes: the source was deducted at send, the destination
+      // batch above holds exactly what arrived). It flows into the Stock
+      // Adjustment list/report and the P&L adjustment line like any
+      // other adjustment document.
+      let adjustmentReferenceNo: string | null = null;
+      if (shortfallQty > 0) {
+        const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const dayEnd = new Date(dayStart.getTime() + 86400000);
+        const todays = await db
+          .select({ id: schema.stockAdjustments.id })
+          .from(schema.stockAdjustments)
+          .where(
+            and(
+              gte(schema.stockAdjustments.createdAt, dayStart),
+              lt(schema.stockAdjustments.createdAt, dayEnd),
+            ),
+          );
+        adjustmentReferenceNo = adjustmentRefFor(now, todays.length + 1);
+        const [adj] = await db
+          .insert(schema.stockAdjustments)
+          .values({
+            referenceNo: adjustmentReferenceNo,
+            location: t.toLocation,
+            reason: "transfer_shortfall",
+            note:
+              `Transfer ${t.referenceNo} လက်ခံရာမှာ လျော့ — ပို့ ${sentTotal} ခု၊ ရောက် ${receivedTotal} ခု` +
+              (args.note ? ` · ${args.note}` : ""),
+            transferId: t.id,
+            createdBy: args.receivedBy,
+            createdAt: now,
+          })
+          .returning({ id: schema.stockAdjustments.id });
+        if (!adj) throw new Error("လက်ခံလို့ မရပါ — ပြန်ကြိုးစားပါ");
+        for (const sl of shortLines) {
+          statements.push(
+            db.insert(schema.stockAdjustmentItems).values({
+              adjustmentId: adj.id,
+              optionId: sl.optionId,
+              batchId: sl.batchId,
+              systemQty: sl.sentQty,
+              countedQty: sl.receivedQty,
+              qtyChange: sl.receivedQty - sl.sentQty,
+              costPrice: sl.costPrice,
+              expiryDate: sl.expiryDate,
+            }),
+          );
+        }
+      }
+
+      statements.push(
+        db
+          .update(schema.stockTransfers)
+          .set({ status: "completed", receivedBy: args.receivedBy, receivedAt: now })
+          .where(eq(schema.stockTransfers.id, t.id)),
+      );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        referenceNo: t.referenceNo,
+        shortfallQty,
+        adjustmentReferenceNo,
+      };
+    },
+  }),
+
+  updateTransfer: defineAction({
+    description:
+      "Edits a stock transfer from its edit form. While the transfer is Pending, its lines (products + picked batches, each optionally carrying a weightKg that saves back to the product), from/to locations, shipping, created-by and note can be edited freely (a NORMAL transfer's edited shipping re-syncs its auto Delivery expense row) — but the save may NOT move it forward: Pending → In Transit happens only through approveTransfer (owner-approval gate, 2026-12-09), and editing a rejected transfer clears its rejection stamp (resubmitted; the decision stays in the approval log). While In Transit / Completed the document is locked — only the note and a status change are accepted; staff move it back to Pending first to edit the lines again. In Transit → Completed is refused here: receipt is confirmed via receiveTransfer. Moving OUT of Completed (to Pending or In Transit) is Admin-only: the request must carry adminApproval (phone + PIN of a staff user holding the Admin role), verified server-side — that approval is the authorization for that move. Every other edit is permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does).",
+    request: z.object({
+      transferId: z.number().int().positive(),
+      note: z.string().trim().max(500).optional(),
+      status: z.enum(schema.TRANSFER_STATUSES).optional(),
+      actorName: z.string().trim().max(100).optional(),
+      adminApproval: adminApproval.optional(),
+      fromLocation: stockLocation.optional(),
+      toLocation: stockLocation.optional(),
+      shippingCharges: z.number().int().min(0).max(100000000).optional(),
+      shippingPaidBy: z.enum(["company", "other"]).optional(),
+      createdBy: z.string().trim().max(100).optional(),
+      viewerAuth,
+      items: z
+        .array(
+          z.object({
+            optionId: z.number().int().positive(),
+            weightKg: z.number().min(0).max(10000).optional(),
+            batches: z
+              .array(
+                z.object({
+                  batchId: z.number().int().positive(),
+                  qty: z.number().int().positive().max(1000000),
+                }),
+              )
+              .min(1)
+              .max(100),
+          }),
+        )
+        .min(1)
+        .max(100)
+        .optional(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const [t] = await db
+        .select()
+        .from(schema.stockTransfers)
+        .where(eq(schema.stockTransfers.id, args.transferId))
+        .limit(1);
+      if (!t) throw new Error("Transfer မတွေ့ပါ");
+      const fullEdit =
+        args.items !== undefined ||
+        args.fromLocation !== undefined ||
+        args.toLocation !== undefined ||
+        args.shippingCharges !== undefined ||
+        args.shippingPaidBy !== undefined ||
+        args.createdBy !== undefined;
+      if (fullEdit && t.status !== "pending")
+        throw new Error(
+          "In Transit / Received transfer ရဲ့ ပစ္စည်းစာရင်းကို ပြင်လို့ မရပါ — အရင် Pending ပြန်ပြောင်းပြီးမှ ပြင်ပါ (Status နဲ့ မှတ်ချက်ကတော့ ပြင်လို့ ရပါတယ်)",
+        );
+      const targetStatus = args.status ?? t.status;
+      // Owner-approval gate (2026-12-09): an edit save never sends a
+      // Pending transfer — approveTransfer is the only way forward.
+      if (t.status === "pending" && targetStatus !== "pending")
+        throw new Error(
+          "ဒီ transfer က Admin ခွင့်ပြုချက် စောင့်နေပါတယ် — Admin account နဲ့ login ဝင်ပြီး «ခွင့်ပြုမယ်» နှိပ်မှ In Transit ဖြစ်ပါမယ် (ဒီမှာ Status ပြောင်းပြီး သိမ်းလို့ မရပါ)",
+        );
+      // Permission gate: every edit except the Admin-approved move OUT
+      // of Completed needs the caller's own stock.transfer permission
+      // (that move is authorized by the verified adminApproval below).
+      if (!(t.status === "completed" && targetStatus !== "completed"))
+        await requirePermission(ctx, args.viewerAuth, "stock.transfer", "Stock Transfer ပြင်ခွင့်");
+      const fromLocation = args.fromLocation ?? t.fromLocation;
+      const toLocation = args.toLocation ?? t.toLocation;
+      if (fromLocation === toLocation)
+        throw new Error("နေရာ အတူတူကို ရွှေ့လို့ မရပါ — တခြားနေရာ ရွေးပါ");
+      if (args.fromLocation !== undefined)
+        await requireStockLocation(ctx, args.fromLocation);
+      if (args.toLocation !== undefined)
+        await requireStockLocation(ctx, args.toLocation);
+      const shippingCharges = args.shippingCharges ?? t.shippingCharges;
+      const shippingPaidBy = args.shippingPaidBy ?? t.shippingPaidBy;
+
+      const statements: BatchItem<"pg">[] = [];
+
+      if (args.items !== undefined) {
+        // Pending full edit: validate the new picks against live stock,
+        // then replace lines + batch picks wholesale.
+        const catalog = await loadCatalog(ctx);
+        const nameByOption = new Map<number, string>();
+        for (const p of catalog)
+          for (const o of p.options)
+            nameByOption.set(o.id, o.name ? `${p.name} (${o.name})` : p.name);
+        const seenBatch = new Set<number>();
+        type NewPick = {
+          batchId: number;
+          qty: number;
+          costPrice: number;
+          expiryDate: string | null;
+          purchaseId: number | null;
+        };
+        const newLines: { optionId: number; qty: number; picks: NewPick[] }[] = [];
+        for (const item of args.items) {
+          if (!nameByOption.has(item.optionId))
+            throw new Error("ပစ္စည်း တစ်ခုခု မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+          const picks: NewPick[] = [];
+          let lineQty = 0;
+          for (const pick of item.batches) {
+            if (seenBatch.has(pick.batchId))
+              throw new Error("Batch တစ်ခုတည်း နှစ်ခါ ရွေးထားပါတယ် — ပြန်စစ်ပေးပါ");
+            seenBatch.add(pick.batchId);
+            const [b] = await db
+              .select()
+              .from(schema.batches)
+              .where(eq(schema.batches.id, pick.batchId))
+              .limit(1);
+            if (!b || b.optionId !== item.optionId || b.location !== fromLocation)
+              throw new Error(
+                `${nameByOption.get(item.optionId)} — ရွေးထားတဲ့ batch က ${locLabel(fromLocation)} မှာ မရှိပါ`,
+              );
+            if (pick.qty > b.qtyRemaining)
+              throw new Error(
+                `${nameByOption.get(item.optionId)} — batch မှာ ${b.qtyRemaining} ပဲ ကျန်ပါတယ်၊ ${pick.qty} ရွှေ့လို့ မရပါ`,
+              );
+            picks.push({
+              batchId: b.id,
+              qty: pick.qty,
+              costPrice: b.costPrice,
+              expiryDate: b.expiryDate,
+              purchaseId: b.purchaseId,
+            });
+            lineQty += pick.qty;
+          }
+          newLines.push({ optionId: item.optionId, qty: lineQty, picks });
+        }
+        // Weights typed on the lines save back to the products; the
+        // by-kg transport shares are settled for a save that lands the
+        // goods directly at Completed (otherwise receipt settles them)
+        // — MLM transfers only; a normal transfer gets zero shares.
+        await applyWeightOverrides(ctx, args.items);
+        const transportByOption = await computeTransportPerUnit(
+          ctx,
+          { id: t.id, shippingCharges, shippingPaidBy, fromLocation, toLocation },
+          newLines.flatMap((l) =>
+            l.picks.map((p) => ({ optionId: l.optionId, qty: p.qty })),
+          ),
+        );
+        const oldItems = await db
+          .select()
+          .from(schema.stockTransferItems)
+          .where(eq(schema.stockTransferItems.transferId, t.id));
+        for (const oi of oldItems) {
+          statements.push(
+            db
+              .delete(schema.stockTransferItemBatches)
+              .where(eq(schema.stockTransferItemBatches.itemId, oi.id)),
+          );
+        }
+        // Delete the OLD items by id, not by transferId: the new lines
+        // are inserted below BEFORE this batch runs, so a transferId
+        // delete would take the new items (and break their picks' FK).
+        if (oldItems.length > 0)
+          statements.push(
+            db
+              .delete(schema.stockTransferItems)
+              .where(
+                inArray(
+                  schema.stockTransferItems.id,
+                  oldItems.map((oi) => oi.id),
+                ),
+              ),
+          );
+        // Insert the new lines now (ids needed for their batch picks);
+        // when the same save completes the transfer, each destination
+        // batch is created now too so the pick can record its id.
+        for (const line of newLines) {
+          const [itemRow] = await db
+            .insert(schema.stockTransferItems)
+            .values({ transferId: t.id, optionId: line.optionId, qty: line.qty })
+            .returning({ id: schema.stockTransferItems.id });
+          if (!itemRow) throw new Error("Transfer ပြင်လို့ မရပါ — ပြန်ကြိုးစားပါ");
+          for (const pick of line.picks) {
+            const unitTransport = transportByOption.get(line.optionId) ?? 0;
+            let destBatchId: number | null = null;
+            if (targetStatus === "completed") {
+              const [nb] = await db
+                .insert(schema.batches)
+                .values({
+                  optionId: line.optionId,
+                  purchaseId: pick.purchaseId,
+                  qtyIn: pick.qty,
+                  qtyRemaining: pick.qty,
+                  costPrice: pick.costPrice + unitTransport,
+                  location: toLocation,
+                  expiryDate: pick.expiryDate,
+                })
+                .returning({ id: schema.batches.id });
+              if (!nb) throw new Error("Transfer ပြင်လို့ မရပါ — ပြန်ကြိုးစားပါ");
+              destBatchId = nb.id;
+            }
+            await db.insert(schema.stockTransferItemBatches).values({
+              itemId: itemRow.id,
+              batchId: pick.batchId,
+              qty: pick.qty,
+              costPrice: pick.costPrice,
+              expiryDate: pick.expiryDate,
+              // A Pending edit saved straight to Completed = full receipt.
+              receivedQty: targetStatus === "completed" ? pick.qty : null,
+              destBatchId,
+              transportPerUnit: targetStatus === "completed" ? unitTransport : 0,
+            });
+            if (targetStatus !== "pending") {
+              statements.push(
+                db
+                  .update(schema.batches)
+                  .set({ qtyRemaining: sql`${schema.batches.qtyRemaining} - ${pick.qty}` })
+                  .where(eq(schema.batches.id, pick.batchId)),
+              );
+            }
+          }
+        }
+        // Shipping money follows the route (Pyae, 2026-12-04): an MLM
+        // transfer's company-paid transport is allocated by kg into
+        // the destination batch costs when the goods land, and it
+        // never carries a Delivery expense row; a NORMAL transfer's
+        // auto Delivery expense row is re-synced to the edited
+        // shipping after the batch below (syncTransferDeliveryExpense
+        // — a no-op for MLM transfers, and it also preserves the
+        // legacy guard: a transfer carrying an expense row is never
+        // allocated, so nothing double-counts).
+        // Step log for a Pending edit saved forward: In Transit stamps
+        // the sender, Completed stamps sender + receiver (full receipt).
+        const editNow = new Date();
+        const editorName = args.actorName ?? args.createdBy ?? t.createdBy;
+        statements.push(
+          db
+            .update(schema.stockTransfers)
+            .set({
+              fromLocation,
+              toLocation,
+              shippingCharges,
+              shippingPaidBy,
+              status: targetStatus,
+              ...(targetStatus !== "pending"
+                ? { sentBy: editorName, sentAt: editNow }
+                : {}),
+              ...(targetStatus === "completed"
+                ? { receivedBy: editorName, receivedAt: editNow }
+                : {}),
+              ...(args.note !== undefined ? { note: args.note } : {}),
+              ...(args.createdBy !== undefined ? { createdBy: args.createdBy } : {}),
+              // Resubmitted after a rejection: the header stamp clears
+              // (the decision itself stays in the approval log).
+              rejectedBy: "",
+              rejectedAt: null,
+              rejectReason: "",
+            })
+            .where(eq(schema.stockTransfers.id, t.id)),
+        );
+      } else {
+        // Locked (or note/status-only) save: status movement goes through
+        // the shared reversible transition; the note updates alongside.
+        // Leaving Completed is Admin-only (verified server-side).
+        if (args.status !== undefined && args.status !== t.status) {
+          if (t.status === "completed")
+            await requireAdminApproval(ctx, args.adminApproval);
+          statements.push(
+            ...(await transitionStatements(ctx, t, args.status, args.actorName ?? "")),
+          );
+        }
+        if (args.note !== undefined) {
+          statements.push(
+            db
+              .update(schema.stockTransfers)
+              .set({ note: args.note })
+              .where(eq(schema.stockTransfers.id, t.id)),
+          );
+        }
+      }
+
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      // A full (Pending) edit may have changed the shipping or the
+      // route — re-sync the auto Delivery expense row to match (a
+      // no-op for MLM transfers and for note/status-only saves).
+      if (fullEdit) {
+        await syncTransferDeliveryExpense(ctx, {
+          id: t.id,
+          referenceNo: t.referenceNo,
+          fromLocation,
+          toLocation,
+          shippingCharges,
+          shippingPaidBy,
+        });
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deleteTransfer: defineAction({
+    description:
+      "Deletes a stock transfer — ONLY while it is Pending (no stock has moved yet, so nothing needs restoring). In Transit / Completed transfers are refused: to undo a completed transfer, create a reverse transfer instead. The transfer's auto Delivery expense row (a normal transfer's company-paid shipping record; legacy rows included) is removed with it. Permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does).",
+    request: z.object({ transferId: z.number().int().positive(), viewerAuth }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "stock.transfer", "Stock Transfer ဖျက်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [t] = await db
+        .select()
+        .from(schema.stockTransfers)
+        .where(eq(schema.stockTransfers.id, args.transferId))
+        .limit(1);
+      if (!t) throw new Error("Transfer မတွေ့ပါ");
+      if (t.status !== "pending")
+        throw new Error(
+          t.status === "completed"
+            ? "Received transfer ကို တန်းဖျက်လို့ မရပါ — အရင် Status ကို Pending ပြန်ပြောင်းပြီးမှ ဖျက်ပါ (Received ကနေ Pending ပြန်ပြောင်းတာကို Admin ပဲ လုပ်လို့ ရပါတယ် — ဒါမှမဟုတ် From/To ပြောင်းပြီး reverse transfer လုပ်ပါ)"
+            : "In Transit transfer ကို တန်းဖျက်လို့ မရပါ — အရင် Status ကို Pending ပြန်ပြောင်းပြီးမှ ဖျက်ပါ",
+        );
+      const items = await db
+        .select()
+        .from(schema.stockTransferItems)
+        .where(eq(schema.stockTransferItems.transferId, t.id));
+      const statements: BatchItem<"pg">[] = [];
+      for (const item of items) {
+        statements.push(
+          db
+            .delete(schema.stockTransferItemBatches)
+            .where(eq(schema.stockTransferItemBatches.itemId, item.id)),
+        );
+      }
+      statements.push(
+        db
+          .delete(schema.stockTransferItems)
+          .where(eq(schema.stockTransferItems.transferId, t.id)),
+        db
+          .delete(schema.stockTransferApprovalLog)
+          .where(eq(schema.stockTransferApprovalLog.transferId, t.id)),
+        db.delete(schema.expenses).where(eq(schema.expenses.transferId, t.id)),
+        db.delete(schema.stockTransfers).where(eq(schema.stockTransfers.id, t.id)),
+      );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  listTransfers: defineAction({
+    description:
+      "Lists recent stock transfer documents, newest first: reference no, status, from/to locations, shipping charges, created-by, notes, the step log (sent by/at, received by/at), the owner-approval stamps (approved by/at; latest rejection by/at + reason while a rejected transfer sits Pending) with the full approvalLog (every approve/reject decision, oldest first), and every line with its picked batches (expiry + sent qty + received qty + cost). Each batch carries its pick id and receivedQty (null until receipt is confirmed; on Completed transfers a null legacy value means fully received), and each transfer carries totalReceivedQty on the same basis (null while nothing has been received). Transport-by-kg (MLM transfers only, Pyae, 2026-12-03/04): each line carries its product's unit weightKg, each MLM transfer carries totalWeightKg (Σ sent qty × unit weight) and perKgCost (company-paid shipping ÷ total kg — null on NORMAL transfers, whose shipping is a Delivery expense, and whenever not applicable), and each landed MLM pick carries transportPerUnit — the MMK of shipping inside one unit's destination cost (Admin-view only, like the batch cost). Optional fromMs/toMs bound the list by creation date (the POS Date Range filter). Batch costs and the total value (cost-based) are Admin-view only: null unless viewerAuth verifies as an Admin-role login.",
+    request: z.object({
+      limit: z.number().int().positive().max(500).default(20),
+      fromMs: z.number().int().min(0).optional(),
+      toMs: z.number().int().min(0).optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewCost: z.boolean(),
+      transfers: z.array(
+        z.object({
+          id: z.number(),
+          referenceNo: z.string(),
+          status: z.string(),
+          fromLocation: z.string(),
+          toLocation: z.string(),
+          shippingCharges: z.number(),
+          shippingPaidBy: z.string(),
+          note: z.string(),
+          createdBy: z.string(),
+          sentBy: z.string(),
+          sentAt: z.string().nullable(),
+          receivedBy: z.string(),
+          receivedAt: z.string().nullable(),
+          approvedBy: z.string(),
+          approvedAt: z.string().nullable(),
+          rejectedBy: z.string(),
+          rejectedAt: z.string().nullable(),
+          rejectReason: z.string(),
+          approvalLog: z.array(
+            z.object({
+              action: z.string(),
+              actorName: z.string(),
+              reason: z.string(),
+              createdAt: z.string(),
+            }),
+          ),
+          totalQty: z.number(),
+          totalReceivedQty: z.number().nullable(),
+          totalValue: z.number().nullable(),
+          totalWeightKg: z.number(),
+          perKgCost: z.number().nullable(),
+          createdAt: z.string(),
+          items: z.array(
+            z.object({
+              optionId: z.number(),
+              productName: z.string(),
+              optionName: z.string(),
+              weightKg: z.number(),
+              qty: z.number(),
+              receivedQty: z.number().nullable(),
+              batches: z.array(
+                z.object({
+                  pickId: z.number(),
+                  batchId: z.number(),
+                  expiryDate: z.string().nullable(),
+                  qty: z.number(),
+                  receivedQty: z.number().nullable(),
+                  costPrice: z.number().nullable(),
+                  transportPerUnit: z.number().nullable(),
+                }),
+              ),
+            }),
+          ),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
+      const dateConds = [
+        ...(args.fromMs !== undefined
+          ? [gte(schema.stockTransfers.createdAt, new Date(args.fromMs))]
+          : []),
+        ...(args.toMs !== undefined
+          ? [lt(schema.stockTransfers.createdAt, new Date(args.toMs + 1))]
+          : []),
+      ];
+      const rows = await db
+        .select()
+        .from(schema.stockTransfers)
+        .where(dateConds.length > 0 ? and(...dateConds) : undefined)
+        .orderBy(desc(schema.stockTransfers.id))
+        .limit(args.limit);
+      const catalog = await loadCatalog(ctx);
+      const mlmCode = await mlmLocationCode(ctx);
+      const nameByOption = new Map<number, { productName: string; optionName: string }>();
+      const weightByOption = new Map<number, number>();
+      for (const p of catalog)
+        for (const o of p.options) {
+          nameByOption.set(o.id, { productName: p.name, optionName: o.name });
+          weightByOption.set(o.id, o.weightKg);
+        }
+      const out = [];
+      for (const t of rows) {
+        const itemRows = await db
+          .select()
+          .from(schema.stockTransferItems)
+          .where(eq(schema.stockTransferItems.transferId, t.id));
+        const items = [];
+        let totalQty = 0;
+        let totalValue = 0;
+        let totalWeightKg = 0;
+        // Received totals: a pick counts as received once its
+        // receivedQty is recorded; on a Completed transfer a legacy
+        // null still means the full qty arrived. While nothing has been
+        // received the totals stay null (not 0 — nothing counted yet).
+        let totalReceivedQty: number | null = null;
+        for (const it of itemRows) {
+          const picks = await db
+            .select()
+            .from(schema.stockTransferItemBatches)
+            .where(eq(schema.stockTransferItemBatches.itemId, it.id));
+          totalQty += it.qty;
+          // Total weight is an MLM-outbound figure only (Pyae,
+          // 2026-12-04): a normal transfer reports 0 even when its
+          // products carry saved weights — no kg math exists on that
+          // route, so no kg total is shown for it.
+          if (t.fromLocation === mlmCode)
+            totalWeightKg += it.qty * (weightByOption.get(it.optionId) ?? 0);
+          totalValue += picks.reduce((s, pk) => s + pk.qty * pk.costPrice, 0);
+          let itemReceived: number | null = null;
+          for (const pk of picks) {
+            const r =
+              pk.receivedQty ?? (t.status === "completed" ? pk.qty : null);
+            if (r !== null) {
+              itemReceived = (itemReceived ?? 0) + r;
+              totalReceivedQty = (totalReceivedQty ?? 0) + r;
+            }
+          }
+          items.push({
+            optionId: it.optionId,
+            productName: nameByOption.get(it.optionId)?.productName ?? "(ဖျက်ပြီး)",
+            optionName: nameByOption.get(it.optionId)?.optionName ?? "",
+            weightKg: weightByOption.get(it.optionId) ?? 0,
+            qty: it.qty,
+            receivedQty: itemReceived,
+            batches: picks.map((pk) => ({
+              pickId: pk.id,
+              batchId: pk.batchId,
+              expiryDate: pk.expiryDate,
+              qty: pk.qty,
+              receivedQty: pk.receivedQty,
+              costPrice: canViewCost ? pk.costPrice : null,
+              transportPerUnit: canViewCost ? pk.transportPerUnit : null,
+            })),
+          });
+        }
+        const logRows = await db
+          .select()
+          .from(schema.stockTransferApprovalLog)
+          .where(eq(schema.stockTransferApprovalLog.transferId, t.id))
+          .orderBy(schema.stockTransferApprovalLog.id);
+        out.push({
+          id: t.id,
+          referenceNo: t.referenceNo,
+          status: t.status,
+          fromLocation: t.fromLocation,
+          toLocation: t.toLocation,
+          shippingCharges: t.shippingCharges,
+          shippingPaidBy: t.shippingPaidBy,
+          note: t.note,
+          createdBy: t.createdBy,
+          sentBy: t.sentBy,
+          sentAt: t.sentAt ? t.sentAt.toISOString() : null,
+          receivedBy: t.receivedBy,
+          receivedAt: t.receivedAt ? t.receivedAt.toISOString() : null,
+          approvedBy: t.approvedBy,
+          approvedAt: t.approvedAt ? t.approvedAt.toISOString() : null,
+          rejectedBy: t.rejectedBy,
+          rejectedAt: t.rejectedAt ? t.rejectedAt.toISOString() : null,
+          rejectReason: t.rejectReason,
+          approvalLog: logRows.map((l) => ({
+            action: l.action,
+            actorName: l.actorName,
+            reason: l.reason,
+            createdAt: l.createdAt.toISOString(),
+          })),
+          totalQty,
+          totalReceivedQty,
+          totalValue: canViewCost ? totalValue : null,
+          totalWeightKg,
+          // The by-kg rate exists only on MLM transfers (Pyae,
+          // 2026-12-04): a normal transfer's shipping is a Delivery
+          // expense, never a per-kg allocation, even when its products
+          // carry weights.
+          perKgCost:
+            mlmCode !== undefined &&
+            t.fromLocation === mlmCode &&
+            t.shippingCharges > 0 &&
+            t.shippingPaidBy === "company" &&
+            totalWeightKg > 0
+              ? t.shippingCharges / totalWeightKg
+              : null,
+          createdAt: t.createdAt.toISOString(),
+          items,
+        });
+      }
+      return { canViewCost, transfers: out };
+    },
+  }),
+
+  getAdjustmentBatches: defineAction({
+    description:
+      "Lists ALL batches of one product option at one location for the Add Stock Adjustment form — including batches whose system qty is already 0, because a physical count can find MORE than the system shows and the extra units must land on a real batch. FIFO order (earliest expiry first, no-expiry last). Batch cost price is Admin-view only: null unless viewerAuth verifies as an Admin-role login.",
+    request: z.object({
+      optionId: z.number().int().positive(),
+      location: stockLocation,
+      today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewCost: z.boolean(),
+      batches: z.array(
+        z.object({
+          id: z.number(),
+          qtyRemaining: z.number(),
+          costPrice: z.number().nullable(),
+          expiryDate: z.string().nullable(),
+          daysToExpiry: z.number().nullable(),
+          receivedAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.batches)
+        .where(
+          and(
+            eq(schema.batches.optionId, args.optionId),
+            eq(schema.batches.location, args.location),
+          ),
+        )
+        .orderBy(
+          sql`(${schema.batches.expiryDate} is null)`,
+          asc(schema.batches.expiryDate),
+          asc(schema.batches.receivedAt),
+          asc(schema.batches.id),
+        );
+      const todayMs = new Date(`${args.today}T00:00:00`).getTime();
+      const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
+      return {
+        canViewCost,
+        batches: rows.map((b) => ({
+          id: b.id,
+          qtyRemaining: b.qtyRemaining,
+          costPrice: canViewCost ? b.costPrice : null,
+          expiryDate: b.expiryDate,
+          daysToExpiry: b.expiryDate
+            ? Math.round((new Date(`${b.expiryDate}T00:00:00`).getTime() - todayMs) / 86400000)
+            : null,
+          receivedAt: b.receivedAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  createStockAdjustment: defineAction({
+    description:
+      "Creates a stock adjustment document from a physical stock count (monthly count): auto Reference No (SA-YYYYMMDD-NNNN), ONE location, a REQUIRED reason (count_error / damaged / expired / lost / other — 'other' also requires the note), created-by, and one or more lines. Each line names ONE exact batch and the PHYSICAL counted qty; the server reads the batch's live qty as the system qty and computes the difference (counted − system) itself — the +/− is never typed by hand. The change applies to that batch in the same write (increase also grows the batch's qty_in; a decrease is blocked when the counted qty would take the batch below zero, i.e. counted < 0, and when the batch no longer matches). Lines with zero difference are refused — there is nothing to adjust. Cost impact per line is the batch cost × qty change, snapshotted on the record. Permission-gated like voucher Edit: the login in viewerAuth must hold the stock.adjustment permission (the Admin role always does).",
+    request: z.object({
+      location: stockLocation,
+      reason: z.enum(schema.ADJUSTMENT_REASONS),
+      note: z.string().trim().max(500).default(""),
+      createdBy: z.string().trim().max(100).default(""),
+      items: z
+        .array(
+          z.object({
+            optionId: z.number().int().positive(),
+            batchId: z.number().int().positive(),
+            countedQty: z.number().int().min(0).max(1000000),
+          }),
+        )
+        .min(1)
+        .max(100),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      adjustmentId: z.number(),
+      referenceNo: z.string(),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; adjustmentId: number; referenceNo: string }> {
+      await requirePermission(ctx, args.viewerAuth, "stock.adjustment", "Stock Adjustment လုပ်ခွင့်");
+      await requireStockLocation(ctx, args.location);
+      if (args.reason === "other" && args.note === "")
+        throw new Error("အကြောင်းရင်း «အခြား» ရွေးထားရင် မှတ်ချက် ရေးပေးပါ — ဘာကြောင့် adjust လုပ်တာလဲ ဆိုတာ မှတ်တမ်းမှာ ရှိရပါမယ်");
+      const db = ctx.db<typeof schema>();
+      const catalog = await loadCatalog(ctx);
+      const nameByOption = new Map<number, string>();
+      for (const p of catalog)
+        for (const o of p.options)
+          nameByOption.set(o.id, o.name ? `${p.name} (${o.name})` : p.name);
+
+      // Validate every line against the LIVE batch before writing
+      // anything, so a bad line rejects the whole adjustment.
+      type Line = {
+        optionId: number;
+        batchId: number;
+        systemQty: number;
+        countedQty: number;
+        qtyChange: number;
+        costPrice: number;
+        expiryDate: string | null;
+      };
+      const lines: Line[] = [];
+      const seenBatch = new Set<number>();
+      for (const item of args.items) {
+        if (!nameByOption.has(item.optionId))
+          throw new Error("ပစ္စည်း တစ်ခုခု မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+        if (seenBatch.has(item.batchId))
+          throw new Error("Batch တစ်ခုတည်း နှစ်လိုင်း ရွေးထားပါတယ် — ပြန်စစ်ပေးပါ");
+        seenBatch.add(item.batchId);
+        const [b] = await db
+          .select()
+          .from(schema.batches)
+          .where(eq(schema.batches.id, item.batchId))
+          .limit(1);
+        if (!b || b.optionId !== item.optionId || b.location !== args.location)
+          throw new Error(
+            `${nameByOption.get(item.optionId)} — ရွေးထားတဲ့ batch က ${locLabel(args.location)} မှာ မရှိပါ`,
+          );
+        const qtyChange = item.countedQty - b.qtyRemaining;
+        if (qtyChange === 0)
+          throw new Error(
+            `${nameByOption.get(item.optionId)} — System အရေအတွက်နဲ့ ရေတွက်တာ တူညီနေတယ်၊ adjust လုပ်စရာ မရှိပါ (အဲ့လိုင်းကို ဖယ်ပြီး ပြန်သိမ်းပါ)`,
+          );
+        lines.push({
+          optionId: item.optionId,
+          batchId: b.id,
+          systemQty: b.qtyRemaining,
+          countedQty: item.countedQty,
+          qtyChange,
+          costPrice: b.costPrice,
+          expiryDate: b.expiryDate,
+        });
+      }
+
+      const now = new Date();
+      const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const dayEnd = new Date(dayStart.getTime() + 86400000);
+      const todays = await db
+        .select({ id: schema.stockAdjustments.id })
+        .from(schema.stockAdjustments)
+        .where(
+          and(
+            gte(schema.stockAdjustments.createdAt, dayStart),
+            lt(schema.stockAdjustments.createdAt, dayEnd),
+          ),
+        );
+      const referenceNo = adjustmentRefFor(now, todays.length + 1);
+
+      const [header] = await db
+        .insert(schema.stockAdjustments)
+        .values({
+          referenceNo,
+          location: args.location,
+          reason: args.reason,
+          note: args.note,
+          createdBy: args.createdBy,
+          createdAt: now,
+        })
+        .returning({ id: schema.stockAdjustments.id });
+      if (!header) throw new Error("Adjustment သိမ်းလို့ မရပါ — ပြန်ကြိုးစားပါ");
+      const adjustmentId = header.id;
+
+      const statements: BatchItem<"pg">[] = [];
+      for (const line of lines) {
+        statements.push(
+          db.insert(schema.stockAdjustmentItems).values({
+            adjustmentId,
+            optionId: line.optionId,
+            batchId: line.batchId,
+            systemQty: line.systemQty,
+            countedQty: line.countedQty,
+            qtyChange: line.qtyChange,
+            costPrice: line.costPrice,
+            expiryDate: line.expiryDate,
+          }),
+        );
+        // Apply the difference to the batch itself: an increase grows
+        // both qty_in and qty_remaining (those units really exist now);
+        // a decrease only lowers qty_remaining.
+        if (line.qtyChange > 0) {
+          statements.push(
+            db
+              .update(schema.batches)
+              .set({
+                qtyIn: sql`${schema.batches.qtyIn} + ${line.qtyChange}`,
+                qtyRemaining: sql`${schema.batches.qtyRemaining} + ${line.qtyChange}`,
+              })
+              .where(eq(schema.batches.id, line.batchId)),
+          );
+        } else {
+          statements.push(
+            db
+              .update(schema.batches)
+              .set({
+                qtyRemaining: sql`${schema.batches.qtyRemaining} + ${line.qtyChange}`,
+              })
+              .where(eq(schema.batches.id, line.batchId)),
+          );
+        }
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true as const, adjustmentId, referenceNo };
+    },
+  }),
+
+  listStockAdjustments: defineAction({
+    description:
+      "Lists stock adjustment documents, newest first: reference no, date, location, reason (+ label), note, created-by, and every line with its product, batch/expiry snapshot, system qty, counted qty, signed qty change and cost impact. Optional fromMs/toMs bound the list by creation date (the POS Date Range filter). Batch costs and cost impacts are Admin-view only: null unless viewerAuth verifies as an Admin-role login; quantities and changes stay visible to staff.",
+    request: z.object({
+      limit: z.number().int().positive().max(500).default(50),
+      fromMs: z.number().int().min(0).optional(),
+      toMs: z.number().int().min(0).optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewCost: z.boolean(),
+      adjustments: z.array(
+        z.object({
+          id: z.number(),
+          referenceNo: z.string(),
+          location: z.string(),
+          reason: z.string(),
+          reasonLabel: z.string(),
+          note: z.string(),
+          createdBy: z.string(),
+          createdAt: z.string(),
+          totalChange: z.number(),
+          totalCostImpact: z.number().nullable(),
+          items: z.array(
+            z.object({
+              optionId: z.number(),
+              productName: z.string(),
+              optionName: z.string(),
+              batchId: z.number(),
+              expiryDate: z.string().nullable(),
+              systemQty: z.number(),
+              countedQty: z.number(),
+              qtyChange: z.number(),
+              costPrice: z.number().nullable(),
+              costImpact: z.number().nullable(),
+            }),
+          ),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
+      const dateConds = [
+        ...(args.fromMs !== undefined
+          ? [gte(schema.stockAdjustments.createdAt, new Date(args.fromMs))]
+          : []),
+        ...(args.toMs !== undefined
+          ? [lt(schema.stockAdjustments.createdAt, new Date(args.toMs + 1))]
+          : []),
+      ];
+      const rows = await db
+        .select()
+        .from(schema.stockAdjustments)
+        .where(dateConds.length > 0 ? and(...dateConds) : undefined)
+        .orderBy(desc(schema.stockAdjustments.id))
+        .limit(args.limit);
+      const catalog = await loadCatalog(ctx);
+      const nameByOption = new Map<number, { productName: string; optionName: string }>();
+      for (const p of catalog)
+        for (const o of p.options)
+          nameByOption.set(o.id, { productName: p.name, optionName: o.name });
+      const out = [];
+      for (const a of rows) {
+        const itemRows = await db
+          .select()
+          .from(schema.stockAdjustmentItems)
+          .where(eq(schema.stockAdjustmentItems.adjustmentId, a.id));
+        let totalChange = 0;
+        let totalCostImpact = 0;
+        const items = itemRows.map((it) => {
+          totalChange += it.qtyChange;
+          const impact = it.qtyChange * it.costPrice;
+          totalCostImpact += impact;
+          return {
+            optionId: it.optionId,
+            productName: nameByOption.get(it.optionId)?.productName ?? "(ဖျက်ပြီး)",
+            optionName: nameByOption.get(it.optionId)?.optionName ?? "",
+            batchId: it.batchId,
+            expiryDate: it.expiryDate,
+            systemQty: it.systemQty,
+            countedQty: it.countedQty,
+            qtyChange: it.qtyChange,
+            costPrice: canViewCost ? it.costPrice : null,
+            costImpact: canViewCost ? impact : null,
+          };
+        });
+        out.push({
+          id: a.id,
+          referenceNo: a.referenceNo,
+          location: a.location,
+          reason: a.reason,
+          reasonLabel: ADJUSTMENT_REASON_LABELS[a.reason] ?? a.reason,
+          note: a.note,
+          createdBy: a.createdBy,
+          createdAt: a.createdAt.toISOString(),
+          totalChange,
+          totalCostImpact: canViewCost ? totalCostImpact : null,
+          items,
+        });
+      }
+      return { canViewCost, adjustments: out };
+    },
+  }),
+
+  getStockHistory: defineAction({
+    description:
+      "Returns one product option's full stock movement history (UltimatePOS-style): summary totals (purchased in, sold out, transfer in/out, adjustment net, current stock) and every movement newest-first with its signed quantity change, the running balance at that movement's location after it, the date, a reference number and the location. Transfer rows carry both endpoints (From → To). Sale rows show the customer name; purchase rows deliberately carry NO supplier name (Pyae's rule). Transfer movements follow the transfer's CURRENT status: pending moves nothing, in_transit counts as out at the source only, completed counts as out at the source and in at the destination. Adjustment rows carry the adjustment's Reference No and its reason label in `party`.",
+    request: z.object({ optionId: z.number().int().positive() }),
+    response: z.object({
+      summary: z.object({
+        totalPurchase: z.number(),
+        totalSold: z.number(),
+        transferIn: z.number(),
+        transferOut: z.number(),
+        adjustmentNet: z.number(),
+        currentStock: z.number(),
+      }),
+      movements: z.array(
+        z.object({
+          kind: z.enum(["purchase", "sell", "transfer_out", "transfer_in", "adjustment"]),
+          qtyChange: z.number(),
+          balance: z.number(),
+          at: z.string(),
+          date: z.string(),
+          refNo: z.string(),
+          location: z.string(),
+          fromLocation: z.string().nullable(),
+          toLocation: z.string().nullable(),
+          // Customer name on sale rows; the reason label on adjustment
+          // rows; purchase rows never carry a supplier name (Pyae's
+          // display rule, 2026-12-01).
+          party: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      type Move = {
+        kind: "purchase" | "sell" | "transfer_out" | "transfer_in" | "adjustment";
+        qtyChange: number;
+        atMs: number;
+        at: string;
+        date: string;
+        refNo: string;
+        location: StockLocationT;
+        fromLocation: StockLocationT | null;
+        toLocation: StockLocationT | null;
+        party: string;
+        seq: number;
+      };
+      const moves: Move[] = [];
+      let seq = 0;
+
+      // Purchases in — quantity and destination location only; the
+      // supplier name is intentionally NOT read here.
+      const purItems = await db
+        .select()
+        .from(schema.purchaseItems)
+        .where(eq(schema.purchaseItems.optionId, args.optionId));
+      for (const it of purItems) {
+        const [pur] = await db
+          .select()
+          .from(schema.purchases)
+          .where(eq(schema.purchases.id, it.purchaseId));
+        if (!pur) continue;
+        const at = pur.createdAt;
+        moves.push({
+          kind: "purchase",
+          qtyChange: it.qty,
+          atMs: at.getTime(),
+          at: at.toISOString(),
+          date: at.toISOString().slice(0, 10),
+          refNo: "",
+          location: pur.location,
+          fromLocation: null,
+          toLocation: null,
+          party: "",
+          seq: seq++,
+        });
+      }
+
+      // Sales out — completed vouchers only, with the customer name.
+      const sItems = await db
+        .select()
+        .from(schema.saleItems)
+        .where(eq(schema.saleItems.optionId, args.optionId));
+      for (const it of sItems) {
+        const [sale] = await db
+          .select()
+          .from(schema.sales)
+          .where(eq(schema.sales.id, it.saleId));
+        if (!sale || sale.status !== "completed") continue;
+        const at = sale.createdAt;
+        moves.push({
+          kind: "sell",
+          qtyChange: -it.qty,
+          atMs: at.getTime(),
+          at: at.toISOString(),
+          date: at.toISOString().slice(0, 10),
+          refNo: sale.voucherNo,
+          location: sale.location,
+          fromLocation: null,
+          toLocation: null,
+          party: sale.customerName,
+          seq: seq++,
+        });
+      }
+
+      // Transfers — the movement follows the document's current status.
+      const tItems = await db
+        .select()
+        .from(schema.stockTransferItems)
+        .where(eq(schema.stockTransferItems.optionId, args.optionId));
+      for (const it of tItems) {
+        const [t] = await db
+          .select()
+          .from(schema.stockTransfers)
+          .where(eq(schema.stockTransfers.id, it.transferId));
+        if (!t || t.status === "pending") continue;
+        const at = t.createdAt;
+        const base = {
+          atMs: at.getTime(),
+          at: at.toISOString(),
+          date: at.toISOString().slice(0, 10),
+          refNo: t.referenceNo,
+          fromLocation: t.fromLocation,
+          toLocation: t.toLocation,
+          party: "",
+        };
+        moves.push({
+          ...base,
+          kind: "transfer_out",
+          qtyChange: -it.qty,
+          location: t.fromLocation,
+          seq: seq++,
+        });
+        if (t.status === "completed") {
+          moves.push({
+            ...base,
+            kind: "transfer_in",
+            qtyChange: it.qty,
+            location: t.toLocation,
+            seq: seq++,
+          });
+        }
+      }
+
+      // Adjustments — the signed difference applied to the batch, with
+      // the reason label as the row's party text.
+      const aItems = await db
+        .select()
+        .from(schema.stockAdjustmentItems)
+        .where(eq(schema.stockAdjustmentItems.optionId, args.optionId));
+      for (const it of aItems) {
+        const [a] = await db
+          .select()
+          .from(schema.stockAdjustments)
+          .where(eq(schema.stockAdjustments.id, it.adjustmentId));
+        if (!a) continue;
+        const at = a.createdAt;
+        moves.push({
+          kind: "adjustment",
+          qtyChange: it.qtyChange,
+          atMs: at.getTime(),
+          at: at.toISOString(),
+          date: at.toISOString().slice(0, 10),
+          refNo: a.referenceNo,
+          location: a.location,
+          fromLocation: null,
+          toLocation: null,
+          party: ADJUSTMENT_REASON_LABELS[a.reason] ?? a.reason,
+          seq: seq++,
+        });
+      }
+
+      // Running balance per location, oldest first; a transfer's out
+      // lands before its in at the same instant.
+      const KIND_ORDER = { purchase: 0, transfer_out: 1, transfer_in: 2, sell: 3, adjustment: 4 };
+      const ascMoves = [...moves].sort(
+        (a, b) =>
+          a.atMs - b.atMs || KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || a.seq - b.seq,
+      );
+      const bal = new Map<StockLocationT, number>();
+      const balanceOf = new Map<Move, number>();
+      for (const m of ascMoves) {
+        const next = (bal.get(m.location) ?? 0) + m.qtyChange;
+        bal.set(m.location, next);
+        balanceOf.set(m, next);
+      }
+
+      const summary = {
+        totalPurchase: 0,
+        totalSold: 0,
+        transferIn: 0,
+        transferOut: 0,
+        adjustmentNet: 0,
+        currentStock: 0,
+      };
+      for (const m of moves) {
+        if (m.kind === "purchase") summary.totalPurchase += m.qtyChange;
+        else if (m.kind === "sell") summary.totalSold += -m.qtyChange;
+        else if (m.kind === "transfer_in") summary.transferIn += m.qtyChange;
+        else if (m.kind === "adjustment") summary.adjustmentNet += m.qtyChange;
+        else summary.transferOut += -m.qtyChange;
+      }
+      const stockRows = await db
+        .select({
+          s: sql<number>`coalesce(sum(${schema.batches.qtyRemaining}), 0)`,
+        })
+        .from(schema.batches)
+        .where(eq(schema.batches.optionId, args.optionId));
+      summary.currentStock = stockRows[0]?.s ?? 0;
+
+      const newestFirst = [...ascMoves].reverse();
+      return {
+        summary,
+        movements: newestFirst.map((m) => ({
+          kind: m.kind,
+          qtyChange: m.qtyChange,
+          balance: balanceOf.get(m) ?? 0,
+          at: m.at,
+          date: m.date,
+          refNo: m.refNo,
+          location: m.location,
+          fromLocation: m.fromLocation,
+          toLocation: m.toLocation,
+          party: m.party,
+        })),
+      };
+    },
+  }),
+
+  completeSale: defineAction({
+    description:
+      "Completes a sale from one location (retail or wholesale): deducts stock FIFO from batches in that location only (earliest-expiry batch first — or, when a line names batchId, from that expiry batch staff picked in the cart's Exp dropdown, with any remainder continuing to the next batches in expiry order), snapshots real batch costs, computes change, and returns the finished voucher. Every voucher carries a customer: a picked/typed customer is linked (reused by phone, else created), and when no customer is chosen the sale attaches to the ONE shared Walk-In customer record. The customer's Facebook name is snapshotted onto the voucher at sale time (customerFacebookName overrides the record's name for this voucher and fills the record when it is blank; Walk-In vouchers carry none), so staff can find Messenger customers from the voucher even if the record changes later. Optional sellNote / staffNote are stored on the voucher. Shipping Details (which deli / collection — COLLECTION by default, ROYAL / KKL / SAFE / AWAY / DEF / Other free text) and the delivery fee (ပို့ခ) are stored on the voucher; the fee is NEVER part of the total / due / profit — it is shown separately and paid on delivery, and COLLECTION always carries fee 0. Source records where the order came from: sourceChannel counter (default) / website / messenger, with sourcePage naming the Page for Messenger orders (required then, cleared otherwise; the Page list is Settings-editable) — the same fields the website / Messenger bot will fill automatically when connected. Discounts carry how they were entered — discountType/discountValue for the voucher and lineDiscountType/lineDiscountValue per line ('percent' + entered %, or 'fixed' + Ks) — stored as display metadata only (the Ks amounts stay the money truth) so a % discount prints with its % and a fixed one without. The returned profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login.",
+    request: z.object({
+      location: saleLocation.default("retail"),
+      customerId: z.number().int().positive().optional(),
+      customerName: z.string().trim().max(200).default(""),
+      customerPhone: z.string().trim().max(50).default(""),
+      // Facebook name for THIS voucher's snapshot; empty = take the
+      // customer record's Facebook name as it stands at sale time.
+      customerFacebookName: z.string().trim().max(200).default(""),
+      items: z
+        .array(
+          z.object({
+            optionId: z.number().int().positive(),
+            qty: z.number().int().positive().max(100000),
+            unitPrice: z.number().int().min(0).max(100000000),
+            lineDiscount: z.number().int().min(0).max(100000000).default(0),
+            // How this line's discount was entered: "percent" +
+            // lineDiscountValue = entered %, "fixed" + Ks. Display
+            // metadata only — lineDiscount (Ks) is the money truth.
+            lineDiscountType: discountType,
+            lineDiscountValue: discountValue,
+            // The expiry batch picked in the cart's Exp dropdown
+            // (Pyae, 2026-12-09). Omitted = earliest expiry first
+            // (the old FIFO behaviour). A pick that no longer holds
+            // stock at this location falls back to FIFO instead of
+            // failing the sale.
+            batchId: z.number().int().positive().optional(),
+          }),
+        )
+        .min(1)
+        .max(200),
+      discount: z.number().int().min(0).max(100000000).default(0),
+      // How the voucher discount was entered ("percent" + entered %
+      // in discountValue, or "fixed" + Ks) — display metadata only.
+      discountType,
+      discountValue,
+      paymentMethod: z.enum(["cash", "kbzpay", "cbpay", "ayapay", "bank", "credit"]),
+      amountPaid: z.number().int().min(0).max(1000000000),
+      // Sell note + Staff note (both optional; `note` is the legacy
+      // alias for the sell note, still accepted).
+      sellNote: z.string().trim().max(500).default(""),
+      staffNote: z.string().trim().max(500).default(""),
+      note: z.string().trim().max(500).default(""),
+      // Shipping Details + delivery fee (ပို့ခ — never in the total).
+      shippingDetails: z.string().trim().max(100).default("COLLECTION"),
+      shippingFee: z.number().int().min(0).max(100000000).default(0),
+      // Source: channel + Messenger Page (page required for messenger).
+      sourceChannel: z.enum(["counter", "website", "messenger"]).default("counter"),
+      sourcePage: z.string().trim().max(100).default(""),
+      // Staff name for the voucher's activity log (device-remembered;
+      // Phase 1 has no login session).
+      createdBy: z.string().trim().max(100).default(""),
+      viewerAuth,
+    }),
+    response: z.object({
+      saleId: z.number(),
+      voucherNo: z.string(),
+      total: z.number(),
+      changeGiven: z.number(),
+      profit: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await requireSaleLocation(ctx, args.location);
+      // Validate discount display metadata before anything is written.
+      const voucherDiscMeta = normalizeDiscountMeta(
+        args.discountType,
+        args.discountValue,
+        args.discount,
+      );
+      for (const it of args.items)
+        normalizeDiscountMeta(
+          it.lineDiscountType,
+          it.lineDiscountValue,
+          it.lineDiscount,
+        );
+      const catalog = await loadCatalog(ctx);
+      const optionInfo = new Map<
+        number,
+        { productName: string; optionName: string; stock: number }
+      >();
+      for (const p of catalog)
+        for (const o of p.options)
+          optionInfo.set(o.id, {
+            productName: p.name,
+            optionName: o.name,
+            stock: stockAt(catalog, o.id, args.location),
+          });
+
+      // Merge duplicate lines for the same option (the first line's
+      // expiry pick wins; a later duplicate only fills an absent one).
+      const merged = new Map<number, (typeof args.items)[number]>();
+      for (const it of args.items) {
+        const prev = merged.get(it.optionId);
+        if (prev) {
+          const meta = mergeDiscountMeta(
+            {
+              type: prev.lineDiscountType,
+              value: prev.lineDiscountValue,
+              amountKs: prev.lineDiscount,
+            },
+            {
+              type: it.lineDiscountType,
+              value: it.lineDiscountValue,
+              amountKs: it.lineDiscount,
+            },
+          );
+          prev.qty += it.qty;
+          prev.lineDiscount += it.lineDiscount;
+          prev.lineDiscountType = meta.type;
+          prev.lineDiscountValue = meta.value;
+          if (prev.batchId === undefined) prev.batchId = it.batchId;
+        } else merged.set(it.optionId, { ...it });
+      }
+      const lines = [...merged.values()];
+
+      // FIFO plan per line, inside the sale's location only. When the
+      // line names a picked expiry batch, deduction starts there and
+      // continues through the following batches in expiry order
+      // (wrapping to the earlier ones last), so a short pick never
+      // blocks the sale while stock exists.
+      type Alloc = { batchId: number; qty: number; costPrice: number };
+      const plans: { line: (typeof lines)[number]; allocs: Alloc[]; cogs: number }[] = [];
+      let subtotal = 0;
+      let totalCogs = 0;
+      for (const line of lines) {
+        const info = optionInfo.get(line.optionId);
+        if (!info) throw new Error("ပစ္စည်း မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+        if (info.stock < line.qty)
+          throw new Error(
+            `Stock မလုံလောက်ပါ — ${info.productName}${info.optionName ? ` (${info.optionName})` : ""}: ${locLabel(args.location)} မှာ လက်ကျန် ${info.stock} ပဲ ရှိပါတယ်`,
+          );
+        const batchRows = await db
+          .select()
+          .from(schema.batches)
+          .where(
+            and(
+              eq(schema.batches.optionId, line.optionId),
+              eq(schema.batches.location, args.location),
+              sql`${schema.batches.qtyRemaining} > 0`,
+            ),
+          )
+          .orderBy(
+            sql`(${schema.batches.expiryDate} is null)`,
+            asc(schema.batches.expiryDate),
+            asc(schema.batches.receivedAt),
+            asc(schema.batches.id),
+          );
+        // Rotate the FEFO list to start at the picked batch. A pick
+        // that is gone / empty / at another location is not in the
+        // list, so the plain FEFO order stands.
+        const pickIdx =
+          line.batchId === undefined
+            ? -1
+            : batchRows.findIndex((b) => b.id === line.batchId);
+        const ordered =
+          pickIdx > 0
+            ? [...batchRows.slice(pickIdx), ...batchRows.slice(0, pickIdx)]
+            : batchRows;
+        let need = line.qty;
+        const allocs: Alloc[] = [];
+        let cogs = 0;
+        for (const b of ordered) {
+          if (need <= 0) break;
+          const take = Math.min(need, b.qtyRemaining);
+          allocs.push({ batchId: b.id, qty: take, costPrice: b.costPrice });
+          cogs += take * b.costPrice;
+          need -= take;
+        }
+        if (need > 0) throw new Error("Stock မလုံလောက်ပါ — ပြန်စစ်ပေးပါ");
+        const lineTotal = line.qty * line.unitPrice - line.lineDiscount;
+        subtotal += lineTotal;
+        totalCogs += cogs;
+        plans.push({ line, allocs, cogs });
+      }
+      const total = Math.max(0, subtotal - args.discount);
+      if (args.paymentMethod !== "credit" && args.amountPaid < total)
+        throw new Error("ပေးငွေ မလုံလောက်ပါ");
+      const changeGiven =
+        args.paymentMethod === "credit" ? 0 : args.amountPaid - total;
+      const profit = total - totalCogs;
+
+      // Customer (Pyae, 2026-12-09): every voucher carries one. A picked
+      // customer wins; a typed name reuses by phone else creates; a
+      // phone-only entry reuses/creates by that phone; and when staff
+      // chose nobody (or typed "Walk-In") the sale attaches to the ONE
+      // shared Walk-In record — never a fresh customer per sale.
+      let customerId = args.customerId ?? null;
+      let customerName = args.customerName;
+      // Facebook name snapshot for this voucher (Pyae, 2026-12-09):
+      // the record's name as it stands now, unless the caller passed
+      // one for this voucher. Walk-In never carries one.
+      let customerFacebookName = "";
+      let customerRecordFacebookName = "";
+      if (customerId) {
+        const [c] = await db
+          .select()
+          .from(schema.customers)
+          .where(eq(schema.customers.id, customerId))
+          .limit(1);
+        if (c) {
+          customerName = isWalkInName(c.name) ? WALK_IN_NAME : c.name;
+          if (!isWalkInName(c.name)) {
+            customerFacebookName = c.facebookName;
+            customerRecordFacebookName = c.facebookName;
+          }
+        } else customerId = null; // stale id — falls through to Walk-In below
+      } else if (isWalkInName(args.customerName)) {
+        const walkIn = await ensureWalkInCustomer(ctx);
+        customerId = walkIn.id;
+        customerName = walkIn.name;
+      } else if (args.customerName || args.customerPhone) {
+        const custPhone = normalizePhone(args.customerPhone);
+        if (custPhone) {
+          const found = await db
+            .select()
+            .from(schema.customers)
+            .where(
+              or(
+                eq(schema.customers.phone, custPhone),
+                eq(schema.customers.secondPhone, custPhone),
+              ),
+            )
+            .limit(1);
+          if (found[0]) {
+            customerId = found[0].id;
+            customerName = isWalkInName(found[0].name)
+              ? WALK_IN_NAME
+              : found[0].name;
+            if (!isWalkInName(found[0].name)) {
+              customerFacebookName = found[0].facebookName;
+              customerRecordFacebookName = found[0].facebookName;
+            }
+          }
+        }
+        if (!customerId) {
+          // Phone-only entry: the phone itself is the record's name
+          // until staff rename it in Contacts — the voucher still
+          // carries a real, reusable customer.
+          const ins = await db
+            .insert(schema.customers)
+            .values({
+              name: args.customerName || custPhone,
+              phone: custPhone,
+              facebookName: args.customerFacebookName,
+            })
+            .returning({ id: schema.customers.id });
+          customerId = ins[0]?.id ?? null;
+          if (!customerName) customerName = custPhone;
+        }
+      }
+      if (!customerId) {
+        const walkIn = await ensureWalkInCustomer(ctx);
+        customerId = walkIn.id;
+        customerName = walkIn.name;
+        customerFacebookName = "";
+      }
+      // An explicitly passed Facebook name wins for this voucher, and
+      // fills the customer record when it has none yet (never
+      // overwrites a name staff already recorded there).
+      if (args.customerFacebookName && customerName !== WALK_IN_NAME) {
+        customerFacebookName = args.customerFacebookName;
+        if (!customerRecordFacebookName)
+          await db
+            .update(schema.customers)
+            .set({ facebookName: args.customerFacebookName })
+            .where(eq(schema.customers.id, customerId));
+      }
+
+      const now = new Date();
+      const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const todayCount = await db
+        .select({ c: sql<number>`count(*)` })
+        .from(schema.sales)
+        .where(gte(schema.sales.createdAt, dayStart));
+      const voucherNo = voucherNoFor(now, (todayCount[0]?.c ?? 0) + 1);
+
+      const saleIns = await db
+        .insert(schema.sales)
+        .values({
+          voucherNo,
+          location: args.location,
+          customerId,
+          customerName,
+          customerFacebookName,
+          subtotal,
+          discount: args.discount,
+          discountType: voucherDiscMeta.type,
+          discountValue: voucherDiscMeta.value,
+          total,
+          cogs: totalCogs,
+          profit,
+          paymentMethod: args.paymentMethod,
+          amountPaid: args.amountPaid,
+          changeGiven,
+          shippingStatus: "ordered",
+          createdBy: args.createdBy,
+          sellNote: args.sellNote || args.note,
+          staffNote: args.staffNote,
+          ...normalizeShipping(args.shippingDetails, args.shippingFee),
+          ...normalizeSource(args.sourceChannel, args.sourcePage),
+        })
+        .returning({ id: schema.sales.id });
+      const saleId = saleIns[0]?.id;
+      if (!saleId) throw new Error("ဘောင်ချာ သိမ်းလို့ မရပါ");
+
+      const statements: BatchItem<"pg">[] = [];
+      for (const plan of plans) {
+        const info = optionInfo.get(plan.line.optionId);
+        const lineTotal = plan.line.qty * plan.line.unitPrice - plan.line.lineDiscount;
+        const lineDiscMeta = normalizeDiscountMeta(
+          plan.line.lineDiscountType,
+          plan.line.lineDiscountValue,
+          plan.line.lineDiscount,
+        );
+        const itemIns = await db
+          .insert(schema.saleItems)
+          .values({
+            saleId,
+            optionId: plan.line.optionId,
+            productName: info?.productName ?? "",
+            optionName: info?.optionName ?? "",
+            qty: plan.line.qty,
+            unitPrice: plan.line.unitPrice,
+            lineDiscount: plan.line.lineDiscount,
+            lineDiscountType: lineDiscMeta.type,
+            lineDiscountValue: lineDiscMeta.value,
+            lineTotal,
+            cogs: plan.cogs,
+            profit: lineTotal - plan.cogs,
+          })
+          .returning({ id: schema.saleItems.id });
+        const saleItemId = itemIns[0]?.id;
+        if (!saleItemId) throw new Error("ဘောင်ချာအသေးစိတ် သိမ်းလို့ မရပါ");
+        for (const a of plan.allocs) {
+          statements.push(
+            db.insert(schema.saleItemBatches).values({
+              saleItemId,
+              batchId: a.batchId,
+              qty: a.qty,
+              costPrice: a.costPrice,
+            }),
+            db
+              .update(schema.batches)
+              .set({ qtyRemaining: sql`${schema.batches.qtyRemaining} - ${a.qty}` })
+              .where(eq(schema.batches.id, a.batchId)),
+          );
+        }
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      // Activity log: the voucher's creation, with the payment status it
+      // starts in (credit sales start Due, counter-paid sales start Paid).
+      await logSaleActivity(
+        ctx,
+        saleId,
+        "added",
+        args.createdBy,
+        null,
+        salePayStatus(total, args.amountPaid),
+      );
+      ctx.invalidateQueries();
+      const canViewProfit = await viewerIsAdmin(ctx, args.viewerAuth);
+      return { saleId, voucherNo, total, changeGiven, profit: canViewProfit ? profit : null };
+    },
+  }),
+
+  voidSale: defineAction({
+    description:
+      "Voids a completed sale and returns its quantities to the exact batches (and therefore the exact location) they were deducted from. The void is recorded in the voucher's activity log.",
+    request: z.object({
+      saleId: z.number().int().positive(),
+      byWhom: z.string().trim().max(100).default(""),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<z.infer<typeof voidResponse>> {
+      const db = ctx.db<typeof schema>();
+      const saleRows = await db
+        .select()
+        .from(schema.sales)
+        .where(eq(schema.sales.id, args.saleId))
+        .limit(1);
+      const sale = saleRows[0];
+      if (!sale) throw new Error("ဘောင်ချာ မတွေ့ပါ");
+      if (sale.status === "voided") throw new Error("ဒီဘောင်ချာကို ပယ်ဖျက်ပြီးသားပါ");
+      const items = await db
+        .select()
+        .from(schema.saleItems)
+        .where(eq(schema.saleItems.saleId, args.saleId));
+      const statements: BatchItem<"pg">[] = [
+        db
+          .update(schema.sales)
+          .set({ status: "voided" })
+          .where(eq(schema.sales.id, args.saleId)),
+      ];
+      for (const item of items) {
+        const allocs = await db
+          .select()
+          .from(schema.saleItemBatches)
+          .where(eq(schema.saleItemBatches.saleItemId, item.id));
+        for (const a of allocs) {
+          statements.push(
+            db
+              .update(schema.batches)
+              .set({ qtyRemaining: sql`${schema.batches.qtyRemaining} + ${a.qty}` })
+              .where(eq(schema.batches.id, a.batchId)),
+          );
+        }
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      await logSaleActivity(
+        ctx,
+        args.saleId,
+        "voided",
+        args.byWhom,
+        salePayStatus(sale.total, await salePaidTotal(ctx, sale)),
+        null,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  updateSale: defineAction({
+    description:
+      "Edits a completed voucher (the Edit action in the Sales list / Sell Details): replaces its lines (products, qty, per-voucher unit price, item discount), customer, the voucher's Facebook name snapshot (customerFacebookName — omitted keeps the snapshot, or re-snapshots from the newly picked customer; clearing the customer to Walk-In clears it; a non-empty value also fills the customer record when it has none), voucher discount, sell note, staff note, Shipping Details and delivery fee (ပို့ခ, never part of the total; omitted shipping fields keep the voucher's current values; Source channel + Messenger Page (omitted keeps the voucher's current Source, so a legacy voucher stays unset unless staff picks one); clearing the customer attaches the voucher to the shared Walk-In customer). The original stock deductions are restored to their exact batches first, then the new lines are re-deducted FIFO at the SAME sale location, and totals / COGS / profit are recomputed from the real batch costs. Permission-gated: the login in viewerAuth must hold the sell.edit permission (the Admin role always does). Voided vouchers cannot be edited. Payments are never touched — the counter payment and every recorded sale payment stay exactly as they are, so Paid / Due / payment status simply follow the new total against the same recorded payments. Discount type/value (voucher + per line) are stored as display metadata exactly as entered; sending an empty type keeps a legacy voucher's legacy discount display.",
+    request: z.object({
+      saleId: z.number().int().positive(),
+      customerId: z.number().int().positive().optional(),
+      customerName: z.string().trim().max(200).default(""),
+      customerPhone: z.string().trim().max(50).default(""),
+      // The voucher's Facebook name snapshot — optional: omitted keeps
+      // the current snapshot (re-snapshotted from a newly picked
+      // customer), a string (even "") sets it exactly.
+      customerFacebookName: z.string().trim().max(200).optional(),
+      items: z
+        .array(
+          z.object({
+            optionId: z.number().int().positive(),
+            qty: z.number().int().positive().max(100000),
+            unitPrice: z.number().int().min(0).max(100000000),
+            lineDiscount: z.number().int().min(0).max(100000000).default(0),
+            // How this line's discount was entered ("percent" +
+            // entered %, or "fixed" + Ks); "" keeps a legacy line's
+            // legacy display. Display metadata only.
+            lineDiscountType: discountType,
+            lineDiscountValue: discountValue,
+          }),
+        )
+        .min(1)
+        .max(200),
+      discount: z.number().int().min(0).max(100000000).default(0),
+      // How the voucher discount was entered; "" keeps a legacy
+      // voucher's legacy display. Display metadata only.
+      discountType,
+      discountValue,
+      // Sell note + Staff note (`note` = legacy sell-note alias).
+      sellNote: z.string().trim().max(500).default(""),
+      staffNote: z.string().trim().max(500).default(""),
+      note: z.string().trim().max(500).default(""),
+      // Shipping Details + delivery fee — optional: omitted keeps the
+      // voucher's current values (older clients editing a voucher must
+      // not wipe its deli / fee).
+      shippingDetails: z.string().trim().max(100).optional(),
+      shippingFee: z.number().int().min(0).max(100000000).optional(),
+      // Source — optional: omitted keeps the voucher's current values
+      // ("" channel = legacy unset, kept only when sent as-is).
+      sourceChannel: z.enum(["", "counter", "website", "messenger"]).optional(),
+      sourcePage: z.string().trim().max(100).optional(),
+      // Staff cleared the customer field in voucher edit → the voucher
+      // goes to the shared Walk-In customer (never customerless).
+      clearCustomer: z.boolean().default(false),
+      editedBy: z.string().trim().max(100).default(""),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      saleId: z.number(),
+      total: z.number(),
+      profit: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      if (!(await viewerHasPermission(ctx, args.viewerAuth, "sell.edit")))
+        throw new Error(
+          "ဘောင်ချာ ပြင်ခွင့် မရှိပါ — sell.edit permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ပြင်လို့ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
+        );
+      const db = ctx.db<typeof schema>();
+      const [sale] = await db
+        .select()
+        .from(schema.sales)
+        .where(eq(schema.sales.id, args.saleId))
+        .limit(1);
+      if (!sale) throw new Error("ဘောင်ချာ မတွေ့ပါ");
+      if (sale.status !== "completed")
+        throw new Error("ပယ်ဖျက်ပြီးသား ဘောင်ချာကို ပြင်လို့ မရပါ");
+
+      // The original deductions, per batch — they are restored before the
+      // new lines are planned, so the new plan can use them again.
+      const oldItems = await db
+        .select()
+        .from(schema.saleItems)
+        .where(eq(schema.saleItems.saleId, sale.id));
+      const restoredByBatch = new Map<number, number>();
+      const restoredByOption = new Map<number, number>();
+      for (const it of oldItems) {
+        const allocs = await db
+          .select()
+          .from(schema.saleItemBatches)
+          .where(eq(schema.saleItemBatches.saleItemId, it.id));
+        for (const a of allocs) {
+          restoredByBatch.set(a.batchId, (restoredByBatch.get(a.batchId) ?? 0) + a.qty);
+          restoredByOption.set(it.optionId, (restoredByOption.get(it.optionId) ?? 0) + a.qty);
+        }
+      }
+
+      const catalog = await loadCatalog(ctx);
+      const optionInfo = new Map<
+        number,
+        { productName: string; optionName: string; stock: number }
+      >();
+      for (const p of catalog)
+        for (const o of p.options)
+          optionInfo.set(o.id, {
+            productName: p.name,
+            optionName: o.name,
+            stock: stockAt(catalog, o.id, sale.location),
+          });
+
+      // Validate discount display metadata before anything is written.
+      const voucherDiscMeta = normalizeDiscountMeta(
+        args.discountType,
+        args.discountValue,
+        args.discount,
+      );
+      for (const it of args.items)
+        normalizeDiscountMeta(
+          it.lineDiscountType,
+          it.lineDiscountValue,
+          it.lineDiscount,
+        );
+
+      // Merge duplicate lines for the same option (same as completeSale).
+      const merged = new Map<number, (typeof args.items)[number]>();
+      for (const it of args.items) {
+        const prev = merged.get(it.optionId);
+        if (prev) {
+          const meta = mergeDiscountMeta(
+            {
+              type: prev.lineDiscountType,
+              value: prev.lineDiscountValue,
+              amountKs: prev.lineDiscount,
+            },
+            {
+              type: it.lineDiscountType,
+              value: it.lineDiscountValue,
+              amountKs: it.lineDiscount,
+            },
+          );
+          prev.qty += it.qty;
+          prev.lineDiscount += it.lineDiscount;
+          prev.lineDiscountType = meta.type;
+          prev.lineDiscountValue = meta.value;
+        } else merged.set(it.optionId, { ...it });
+      }
+      const lines = [...merged.values()];
+
+      // FIFO plan per line against (live stock + this voucher's restored
+      // units) at the sale's own location — nothing is written yet, so a
+      // failed check leaves the voucher exactly as it was.
+      type Alloc = { batchId: number; qty: number; costPrice: number };
+      const plans: { line: (typeof lines)[number]; allocs: Alloc[]; cogs: number }[] = [];
+      let subtotal = 0;
+      let totalCogs = 0;
+      for (const line of lines) {
+        const info = optionInfo.get(line.optionId);
+        if (!info) throw new Error("ပစ္စည်း မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+        const available = info.stock + (restoredByOption.get(line.optionId) ?? 0);
+        if (available < line.qty)
+          throw new Error(
+            `Stock မလုံလောက်ပါ — ${info.productName}${info.optionName ? ` (${info.optionName})` : ""}: ${locLabel(sale.location)} မှာ လက်ကျန် ${available} ပဲ ရှိပါတယ် (ဒီ ဘောင်ချာက ပြန်ဝင်မယ့် အရေအတွက် အပါအဝင်)`,
+          );
+        const batchRows = await db
+          .select()
+          .from(schema.batches)
+          .where(
+            and(
+              eq(schema.batches.optionId, line.optionId),
+              eq(schema.batches.location, sale.location),
+            ),
+          )
+          .orderBy(
+            sql`(${schema.batches.expiryDate} is null)`,
+            asc(schema.batches.expiryDate),
+            asc(schema.batches.receivedAt),
+            asc(schema.batches.id),
+          );
+        let need = line.qty;
+        const allocs: Alloc[] = [];
+        let cogs = 0;
+        for (const b of batchRows) {
+          if (need <= 0) break;
+          const effective = b.qtyRemaining + (restoredByBatch.get(b.id) ?? 0);
+          if (effective <= 0) continue;
+          const take = Math.min(need, effective);
+          allocs.push({ batchId: b.id, qty: take, costPrice: b.costPrice });
+          cogs += take * b.costPrice;
+          need -= take;
+        }
+        if (need > 0) throw new Error("Stock မလုံလောက်ပါ — ပြန်စစ်ပေးပါ");
+        const lineTotal = line.qty * line.unitPrice - line.lineDiscount;
+        subtotal += lineTotal;
+        totalCogs += cogs;
+        plans.push({ line, allocs, cogs });
+      }
+      const total = Math.max(0, subtotal - args.discount);
+      const profit = total - totalCogs;
+
+      // Customer: a picked customer wins; a typed name resolves exactly
+      // like completeSale (reuse by phone, else create; "Walk-In" maps
+      // to the shared record); clearCustomer (staff emptied the field)
+      // attaches the shared Walk-In; nothing sent keeps the voucher's
+      // current customer.
+      let customerId = sale.customerId;
+      let customerName = sale.customerName;
+      // Facebook name snapshot: starts as the voucher's own; picking a
+      // different customer re-snapshots from that record, Walk-In
+      // clears it, and an explicitly passed value (the voucher-edit
+      // field) wins over both — see below.
+      let customerFacebookName = sale.customerFacebookName;
+      let customerRecordFacebookName = "";
+      if (args.clearCustomer) {
+        const walkIn = await ensureWalkInCustomer(ctx);
+        customerId = walkIn.id;
+        customerName = walkIn.name;
+        customerFacebookName = "";
+      } else if (args.customerId) {
+        const [c] = await db
+          .select()
+          .from(schema.customers)
+          .where(eq(schema.customers.id, args.customerId))
+          .limit(1);
+        if (c) {
+          customerId = c.id;
+          customerName = c.name;
+          customerRecordFacebookName = isWalkInName(c.name)
+            ? ""
+            : c.facebookName;
+          if (c.id !== sale.customerId)
+            customerFacebookName = customerRecordFacebookName;
+        }
+      } else if (isWalkInName(args.customerName)) {
+        const walkIn = await ensureWalkInCustomer(ctx);
+        customerId = walkIn.id;
+        customerName = walkIn.name;
+        customerFacebookName = "";
+      } else if (args.customerName) {
+        customerName = args.customerName;
+        customerId = null;
+        const custPhone = normalizePhone(args.customerPhone);
+        if (custPhone) {
+          const found = await db
+            .select()
+            .from(schema.customers)
+            .where(
+              or(
+                eq(schema.customers.phone, custPhone),
+                eq(schema.customers.secondPhone, custPhone),
+              ),
+            )
+            .limit(1);
+          if (found[0]) {
+            customerId = found[0].id;
+            customerName = found[0].name;
+            customerRecordFacebookName = isWalkInName(found[0].name)
+              ? ""
+              : found[0].facebookName;
+            customerFacebookName = customerRecordFacebookName;
+          }
+        }
+        if (!customerId) {
+          const ins = await db
+            .insert(schema.customers)
+            .values({
+              name: args.customerName,
+              phone: custPhone,
+              facebookName: args.customerFacebookName ?? "",
+            })
+            .returning({ id: schema.customers.id });
+          customerId = ins[0]?.id ?? null;
+          customerFacebookName = args.customerFacebookName ?? "";
+          customerRecordFacebookName = customerFacebookName;
+        }
+      }
+
+      if (!customerId) {
+        // Legacy customerless voucher: editing it attaches Walk-In, so
+        // every voucher carries a customer from here on.
+        const walkIn = await ensureWalkInCustomer(ctx);
+        customerId = walkIn.id;
+        customerName = walkIn.name;
+        customerFacebookName = "";
+      }
+      // The voucher-edit Facebook name field, when sent, is the exact
+      // snapshot to store (Walk-In always clears it). A non-empty
+      // value also fills the customer record when it has none yet —
+      // correcting the voucher never overwrites a recorded name.
+      if (args.customerFacebookName !== undefined) {
+        customerFacebookName =
+          customerName === WALK_IN_NAME ? "" : args.customerFacebookName;
+        if (customerFacebookName && !customerRecordFacebookName) {
+          const [rec] = await db
+            .select()
+            .from(schema.customers)
+            .where(eq(schema.customers.id, customerId))
+            .limit(1);
+          if (rec && !rec.facebookName && !isWalkInName(rec.name))
+            await db
+              .update(schema.customers)
+              .set({ facebookName: customerFacebookName })
+              .where(eq(schema.customers.id, customerId));
+        }
+      }
+
+      const paidBefore = await salePaidTotal(ctx, sale);
+      const statusFrom = salePayStatus(sale.total, paidBefore);
+
+      // Replace the lines: old item/batch rows go, new ones are inserted
+      // (ids needed, so inserts run inline like completeSale); the stock
+      // restore + re-deduct run as one ordered batch afterwards.
+      for (const it of oldItems) {
+        await db
+          .delete(schema.saleItemBatches)
+          .where(eq(schema.saleItemBatches.saleItemId, it.id));
+      }
+      await db.delete(schema.saleItems).where(eq(schema.saleItems.saleId, sale.id));
+      const statements: BatchItem<"pg">[] = [];
+      for (const [batchId, qty] of restoredByBatch) {
+        statements.push(
+          db
+            .update(schema.batches)
+            .set({ qtyRemaining: sql`${schema.batches.qtyRemaining} + ${qty}` })
+            .where(eq(schema.batches.id, batchId)),
+        );
+      }
+      for (const plan of plans) {
+        const info = optionInfo.get(plan.line.optionId);
+        const lineTotal = plan.line.qty * plan.line.unitPrice - plan.line.lineDiscount;
+        const lineDiscMeta = normalizeDiscountMeta(
+          plan.line.lineDiscountType,
+          plan.line.lineDiscountValue,
+          plan.line.lineDiscount,
+        );
+        const itemIns = await db
+          .insert(schema.saleItems)
+          .values({
+            saleId: sale.id,
+            optionId: plan.line.optionId,
+            productName: info?.productName ?? "",
+            optionName: info?.optionName ?? "",
+            qty: plan.line.qty,
+            unitPrice: plan.line.unitPrice,
+            lineDiscount: plan.line.lineDiscount,
+            lineDiscountType: lineDiscMeta.type,
+            lineDiscountValue: lineDiscMeta.value,
+            lineTotal,
+            cogs: plan.cogs,
+            profit: lineTotal - plan.cogs,
+          })
+          .returning({ id: schema.saleItems.id });
+        const saleItemId = itemIns[0]?.id;
+        if (!saleItemId) throw new Error("ဘောင်ချာအသေးစိတ် သိမ်းလို့ မရပါ");
+        for (const a of plan.allocs) {
+          statements.push(
+            db.insert(schema.saleItemBatches).values({
+              saleItemId,
+              batchId: a.batchId,
+              qty: a.qty,
+              costPrice: a.costPrice,
+            }),
+            db
+              .update(schema.batches)
+              .set({ qtyRemaining: sql`${schema.batches.qtyRemaining} - ${a.qty}` })
+              .where(eq(schema.batches.id, a.batchId)),
+          );
+        }
+      }
+      statements.push(
+        db
+          .update(schema.sales)
+          .set({
+            customerId,
+            customerName,
+            customerFacebookName,
+            subtotal,
+            discount: args.discount,
+            discountType: voucherDiscMeta.type,
+            discountValue: voucherDiscMeta.value,
+            total,
+            cogs: totalCogs,
+            profit,
+            sellNote: args.sellNote || args.note,
+            staffNote: args.staffNote,
+            ...normalizeShipping(
+              args.shippingDetails ?? sale.shippingDetails,
+              args.shippingFee ?? sale.shippingFee,
+            ),
+            ...normalizeSource(
+              args.sourceChannel ?? sale.sourceChannel,
+              args.sourcePage ?? sale.sourcePage,
+            ),
+          })
+          .where(eq(schema.sales.id, sale.id)),
+      );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      await logSaleActivity(
+        ctx,
+        sale.id,
+        "edited",
+        args.editedBy,
+        statusFrom,
+        salePayStatus(total, paidBefore),
+        `Total ${sale.total.toLocaleString("en-US")} Ks → ${total.toLocaleString("en-US")} Ks`,
+      );
+      ctx.invalidateQueries();
+      const canViewProfit = await viewerIsAdmin(ctx, args.viewerAuth);
+      return {
+        ok: true as const,
+        saleId: sale.id,
+        total,
+        profit: canViewProfit ? profit : null,
+      };
+    },
+  }),
+
+  getSale: defineAction({
+    description:
+      "Returns one voucher in full — header (including its sale location), lines and the batches each line was costed from — for the receipt view, including every sale-time info field the printed voucher shows when filled: customer phone(s) / address / business name / ACN (blank on Walk-In), Source channel + Page, sell note, staff note, shipping details + fee, shipping status, added-by, and the remaining due. COGS, profit and batch cost prices are Admin-view only: null (with canViewProfit false) unless viewerAuth verifies as an Admin-role login; the receipt itself never prints them.",
+    request: z.object({
+      saleId: z.number().int().positive(),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewProfit: z.boolean(),
+      sale: z.object({
+        id: z.number(),
+        voucherNo: z.string(),
+        location: z.string(),
+        customerName: z.string(),
+        customerPhone: z.string(),
+        customerSecondPhone: z.string(),
+        customerAddress: z.string(),
+        customerBusinessName: z.string(),
+        customerFacebookName: z.string(),
+        subtotal: z.number(),
+        discount: z.number(),
+        discountType: z.string(),
+        discountValue: z.number(),
+        total: z.number(),
+        cogs: z.number().nullable(),
+        profit: z.number().nullable(),
+        paymentMethod: z.string(),
+        amountPaid: z.number(),
+        changeGiven: z.number(),
+        dueAmount: z.number(),
+        status: z.string(),
+        shippingStatus: z.string(),
+        addedBy: z.string(),
+        sellNote: z.string(),
+        staffNote: z.string(),
+        shippingDetails: z.string(),
+        shippingFee: z.number(),
+        sourceChannel: z.string(),
+        sourcePage: z.string(),
+        createdAt: z.string(),
+        items: z.array(
+          z.object({
+            productName: z.string(),
+            optionName: z.string(),
+            qty: z.number(),
+            unitPrice: z.number(),
+            lineDiscount: z.number(),
+            lineDiscountType: z.string(),
+            lineDiscountValue: z.number(),
+            lineTotal: z.number(),
+            cogs: z.number().nullable(),
+            profit: z.number().nullable(),
+            batches: z.array(
+              z.object({ qty: z.number(), costPrice: z.number().nullable(), expiryDate: z.string().nullable() }),
+            ),
+          }),
+        ),
+      }),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const canViewProfit = await viewerIsAdmin(ctx, args.viewerAuth);
+      const rows = await db
+        .select()
+        .from(schema.sales)
+        .where(eq(schema.sales.id, args.saleId))
+        .limit(1);
+      const s = rows[0];
+      if (!s) throw new Error("ဘောင်ချာ မတွေ့ပါ");
+      const items = await db
+        .select()
+        .from(schema.saleItems)
+        .where(eq(schema.saleItems.saleId, s.id));
+      const outItems = [];
+      for (const it of items) {
+        const allocs = await db
+          .select({
+            qty: schema.saleItemBatches.qty,
+            costPrice: schema.saleItemBatches.costPrice,
+            expiryDate: schema.batches.expiryDate,
+          })
+          .from(schema.saleItemBatches)
+          .innerJoin(schema.batches, eq(schema.saleItemBatches.batchId, schema.batches.id))
+          .where(eq(schema.saleItemBatches.saleItemId, it.id));
+        outItems.push({
+          productName: it.productName,
+          optionName: it.optionName,
+          qty: it.qty,
+          unitPrice: it.unitPrice,
+          lineDiscount: it.lineDiscount,
+          lineDiscountType: it.lineDiscountType,
+          lineDiscountValue: it.lineDiscountValue,
+          lineTotal: it.lineTotal,
+          cogs: canViewProfit ? it.cogs : null,
+          profit: canViewProfit ? it.profit : null,
+          batches: allocs.map((a) => ({
+            qty: a.qty,
+            costPrice: canViewProfit ? a.costPrice : null,
+            expiryDate: a.expiryDate,
+          })),
+        });
+      }
+      // Sale-time info for the printed voucher's info block: the linked
+      // customer's phone(s) / address / business name (Walk-In prints
+      // none of them — its shared 09000001111 is not a real contact),
+      // who rang the sale up, and what is still due after every
+      // recorded payment.
+      let customerPhone = "";
+      let customerSecondPhone = "";
+      let customerAddress = "";
+      let customerBusinessName = "";
+      if (s.customerId && !isWalkInName(s.customerName)) {
+        const [c] = await db
+          .select()
+          .from(schema.customers)
+          .where(eq(schema.customers.id, s.customerId))
+          .limit(1);
+        customerPhone = c?.phone ?? "";
+        customerSecondPhone = c?.secondPhone ?? "";
+        customerAddress = c?.address ?? "";
+        customerBusinessName = c?.businessName ?? "";
+      }
+      const paidTotal = Math.min(await salePaidTotal(ctx, s), s.total);
+      const dueAmount =
+        s.status === "completed" ? Math.max(0, s.total - paidTotal) : 0;
+      return {
+        canViewProfit,
+        sale: {
+          id: s.id,
+          voucherNo: s.voucherNo,
+          location: s.location,
+          customerName: s.customerName,
+          customerPhone,
+          customerSecondPhone,
+          customerAddress,
+          customerBusinessName,
+          customerFacebookName: s.customerFacebookName,
+          subtotal: s.subtotal,
+          discount: s.discount,
+          discountType: s.discountType,
+          discountValue: s.discountValue,
+          total: s.total,
+          cogs: canViewProfit ? s.cogs : null,
+          profit: canViewProfit ? s.profit : null,
+          paymentMethod: s.paymentMethod,
+          amountPaid: s.amountPaid,
+          changeGiven: s.changeGiven,
+          dueAmount,
+          status: s.status,
+          shippingStatus: s.shippingStatus,
+          addedBy: await saleAddedBy(ctx, s),
+          sellNote: s.sellNote,
+          staffNote: s.staffNote,
+          shippingDetails: s.shippingDetails,
+          shippingFee: s.shippingFee,
+          sourceChannel: s.sourceChannel,
+          sourcePage: s.sourcePage,
+          createdAt: s.createdAt.toISOString(),
+          items: outItems,
+        },
+      };
+    },
+  }),
+
+  listSales: defineAction({
+    description:
+      "Lists vouchers in a time range (newest first) for the Sell list: date, invoice no, customer name + phone + the Facebook name snapshotted on the voucher at sale time, sale location, total, total paid, sell due, payment status in both forms (paid/due for badges and the 3-state due/partial/paid), shipping status (ordered/delivered), total items, added-by, sell note, staff note, Shipping Details (which deli / collection), delivery fee (ပို့ခ, separate from the total), and Source (channel counter/website/messenger + Messenger Page; empty channel on legacy vouchers). Optionally filtered to one sale location. Total paid counts the counter payment plus linked sale payments, capped at the payable; credit sales are the ones that carry a due. Per-voucher profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login.",
+    request: z.object({
+      fromMs: z.number().int().min(0),
+      toMs: z.number().int().min(0),
+      location: saleLocation.optional(),
+      limit: z.number().int().positive().max(500).default(100),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewProfit: z.boolean(),
+      sales: z.array(
+        z.object({
+          id: z.number(),
+          voucherNo: z.string(),
+          location: z.string(),
+          customerName: z.string(),
+          customerPhone: z.string(),
+          customerFacebookName: z.string(),
+          total: z.number(),
+          profit: z.number().nullable(),
+          paymentMethod: z.string(),
+          status: z.string(),
+          paidAmount: z.number(),
+          dueAmount: z.number(),
+          paymentStatus: z.enum(["paid", "due"]),
+          paymentStatusDetail: z.enum(["due", "partial", "paid"]),
+          shippingStatus: z.string(),
+          addedBy: z.string(),
+          sellNote: z.string(),
+          staffNote: z.string(),
+          shippingDetails: z.string(),
+          shippingFee: z.number(),
+          sourceChannel: z.string(),
+          sourcePage: z.string(),
+          itemCount: z.number(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const conds = [
+        gte(schema.sales.createdAt, new Date(args.fromMs)),
+        lt(schema.sales.createdAt, new Date(args.toMs)),
+      ];
+      if (args.location) conds.push(eq(schema.sales.location, args.location));
+      const rows = await db
+        .select()
+        .from(schema.sales)
+        .where(and(...conds))
+        .orderBy(desc(schema.sales.id))
+        .limit(args.limit);
+      const payMap = await salePaidMap(
+        ctx,
+        rows.map((r) => r.id),
+      );
+      // Customer phones for the Sell list rows (one query, mapped).
+      const custIds = [
+        ...new Set(rows.map((r) => r.customerId).filter((x): x is number => x !== null)),
+      ];
+      const phoneByCustomer = new Map<number, string>();
+      if (custIds.length > 0) {
+        const custs = await db
+          .select()
+          .from(schema.customers)
+          .where(inArray(schema.customers.id, custIds));
+        for (const c of custs) phoneByCustomer.set(c.id, c.phone);
+      }
+      const canViewProfit = await viewerIsAdmin(ctx, args.viewerAuth);
+      const out = [];
+      for (const s of rows) {
+        const cnt = await db
+          .select({ c: sql<number>`coalesce(sum(${schema.saleItems.qty}), 0)` })
+          .from(schema.saleItems)
+          .where(eq(schema.saleItems.saleId, s.id));
+        const paidAmount = Math.min(
+          s.amountPaid + (payMap.get(s.id) ?? 0),
+          s.total,
+        );
+        const dueAmount =
+          s.status === "completed" ? Math.max(0, s.total - paidAmount) : 0;
+        out.push({
+          id: s.id,
+          voucherNo: s.voucherNo,
+          location: s.location,
+          customerName: s.customerName,
+          customerPhone: s.customerId
+            ? (phoneByCustomer.get(s.customerId) ?? "")
+            : "",
+          customerFacebookName: s.customerFacebookName,
+          total: s.total,
+          profit: canViewProfit ? s.profit : null,
+          paymentMethod: s.paymentMethod,
+          status: s.status,
+          paidAmount,
+          dueAmount,
+          paymentStatus: (dueAmount <= 0 ? "paid" : "due") as "paid" | "due",
+          paymentStatusDetail: salePayStatus(s.total, paidAmount),
+          shippingStatus: s.shippingStatus,
+          addedBy: await saleAddedBy(ctx, s),
+          sellNote: s.sellNote,
+          staffNote: s.staffNote,
+          shippingDetails: s.shippingDetails,
+          shippingFee: s.shippingFee,
+          sourceChannel: s.sourceChannel,
+          sourcePage: s.sourcePage,
+          itemCount: cnt[0]?.c ?? 0,
+          createdAt: s.createdAt.toISOString(),
+        });
+      }
+      return { canViewProfit, sales: out };
+    },
+  }),
+
+  getSaleDetail: defineAction({
+    description:
+      "Returns everything the Sell Details popup shows for one sold voucher (UltimatePOS-style, trimmed to this POS): header (invoice no, Final/voided status, payment status, customer name + mobile + delivery address from the linked customer record + the Facebook name snapshotted on the voucher at sale time, date, location, shipping status, added-by), the product lines (qty, unit price, line discount, subtotal — no tax anywhere), every payment (the counter payment is reported separately as amountPaidAtSale; linked sale payments carry their SP reference nos), totals (total, discount, total payable, total paid, total remaining — no order tax, no round off; the delivery fee ပို့ခ is reported separately and never enters the payable — it is paid on delivery), the sell note, staff note, Shipping Details (which deli / collection), delivery fee, Source (channel + Messenger Page; empty on legacy vouchers), and the activity log (creation + every payment add/edit/delete with its Due → Partial → Paid transition + shipping changes). Vouchers sold before the activity log existed get their creation entry synthesized from the sale itself.",
+    request: z.object({ saleId: z.number().int().positive() }),
+    response: z.object({
+      sale: z.object({
+        id: z.number(),
+        voucherNo: z.string(),
+        location: z.string(),
+        status: z.string(),
+        customerId: z.number().nullable(),
+        customerName: z.string(),
+        customerPhone: z.string(),
+        customerSecondPhone: z.string(),
+        customerFacebookName: z.string(),
+        customerAddress: z.string(),
+        customerBusinessName: z.string(),
+        subtotal: z.number(),
+        discount: z.number(),
+        discountType: z.string(),
+        discountValue: z.number(),
+        total: z.number(),
+        amountPaidAtSale: z.number(),
+        paymentMethod: z.string(),
+        changeGiven: z.number(),
+        paidTotal: z.number(),
+        dueAmount: z.number(),
+        paymentStatus: z.enum(["paid", "due"]),
+        paymentStatusDetail: z.enum(["due", "partial", "paid"]),
+        shippingStatus: z.string(),
+        addedBy: z.string(),
+        sellNote: z.string(),
+        staffNote: z.string(),
+        shippingDetails: z.string(),
+        shippingFee: z.number(),
+        sourceChannel: z.string(),
+        sourcePage: z.string(),
+        createdAt: z.string(),
+        items: z.array(
+          z.object({
+            optionId: z.number(),
+            productName: z.string(),
+            optionName: z.string(),
+            qty: z.number(),
+            unitPrice: z.number(),
+            lineDiscount: z.number(),
+            lineDiscountType: z.string(),
+            lineDiscountValue: z.number(),
+            lineTotal: z.number(),
+          }),
+        ),
+      }),
+      payments: z.array(paymentOut),
+      activities: z.array(
+        z.object({
+          id: z.number(),
+          action: z.string(),
+          byWhom: z.string(),
+          note: z.string(),
+          statusFrom: z.string().nullable(),
+          statusTo: z.string().nullable(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [s] = await db
+        .select()
+        .from(schema.sales)
+        .where(eq(schema.sales.id, args.saleId))
+        .limit(1);
+      if (!s) throw new Error("ဘောင်ချာ မတွေ့ပါ");
+      const items = await db
+        .select()
+        .from(schema.saleItems)
+        .where(eq(schema.saleItems.saleId, s.id));
+      let customerPhone = "";
+      let customerSecondPhone = "";
+      let customerAddress = "";
+      let customerBusinessName = "";
+      if (s.customerId) {
+        const [c] = await db
+          .select()
+          .from(schema.customers)
+          .where(eq(schema.customers.id, s.customerId))
+          .limit(1);
+        customerPhone = c?.phone ?? "";
+        customerSecondPhone = c?.secondPhone ?? "";
+        customerAddress = c?.address ?? "";
+        customerBusinessName = c?.businessName ?? "";
+      }
+      const payRows = await db
+        .select()
+        .from(schema.salePayments)
+        .where(eq(schema.salePayments.saleId, s.id))
+        .orderBy(desc(schema.salePayments.paidAt), desc(schema.salePayments.id));
+      // Displayed paid total is capped at the payable: a counter payment
+      // can exceed the total (the excess came back as change), and the
+      // Sell Details totals must read paid + remaining = payable.
+      const rawPaid = s.amountPaid + payRows.reduce((sum, p) => sum + p.amount, 0);
+      const paidTotal =
+        s.status === "completed" ? Math.min(rawPaid, s.total) : rawPaid;
+      const dueAmount =
+        s.status === "completed" ? Math.max(0, s.total - paidTotal) : 0;
+      const detail = salePayStatus(s.total, paidTotal);
+      const actRows = await db
+        .select()
+        .from(schema.saleActivities)
+        .where(eq(schema.saleActivities.saleId, s.id))
+        .orderBy(desc(schema.saleActivities.id));
+      const activities = actRows.map((a) => ({
+        id: a.id,
+        action: a.action,
+        byWhom: a.byWhom,
+        note: a.note,
+        statusFrom: a.statusFrom,
+        statusTo: a.statusTo,
+        createdAt: a.createdAt.toISOString(),
+      }));
+      if (activities.length === 0) {
+        // Sold before the activity log existed: synthesize the creation
+        // entry from the sale itself (credit sales started Due, all
+        // others started Paid).
+        activities.push({
+          id: 0,
+          action: "added",
+          byWhom: "",
+          note: "",
+          statusFrom: null,
+          statusTo: s.paymentMethod === "credit" ? "due" : "paid",
+          createdAt: s.createdAt.toISOString(),
+        });
+      }
+      return {
+        sale: {
+          id: s.id,
+          voucherNo: s.voucherNo,
+          location: s.location,
+          status: s.status,
+          customerId: s.customerId,
+          customerName: s.customerName,
+          customerPhone,
+          customerSecondPhone,
+          customerFacebookName: s.customerFacebookName,
+          customerAddress,
+          customerBusinessName,
+          subtotal: s.subtotal,
+          discount: s.discount,
+          discountType: s.discountType,
+          discountValue: s.discountValue,
+          total: s.total,
+          amountPaidAtSale: s.amountPaid,
+          paymentMethod: s.paymentMethod,
+          changeGiven: s.changeGiven,
+          paidTotal,
+          dueAmount,
+          paymentStatus: (dueAmount <= 0 ? "paid" : "due") as "paid" | "due",
+          paymentStatusDetail: detail,
+          shippingStatus: s.shippingStatus,
+          addedBy: await saleAddedBy(ctx, s),
+          sellNote: s.sellNote,
+          staffNote: s.staffNote,
+          shippingDetails: s.shippingDetails,
+          shippingFee: s.shippingFee,
+          sourceChannel: s.sourceChannel,
+          sourcePage: s.sourcePage,
+          createdAt: s.createdAt.toISOString(),
+          items: items.map((it) => ({
+            optionId: it.optionId,
+            productName: it.productName,
+            optionName: it.optionName,
+            qty: it.qty,
+            unitPrice: it.unitPrice,
+            lineDiscount: it.lineDiscount,
+            lineDiscountType: it.lineDiscountType,
+            lineDiscountValue: it.lineDiscountValue,
+            lineTotal: it.lineTotal,
+          })),
+        },
+        payments: payRows.map((p) => ({
+          id: p.id,
+          referenceNo: p.referenceNo,
+          amount: p.amount,
+          method: p.method,
+          note: p.note,
+          paidAt: p.paidAt.toISOString(),
+        })),
+        activities,
+      };
+    },
+  }),
+
+  addSalePayment: defineAction({
+    description:
+      "Records a payment against ONE voucher (the Add payment form in Sell Details / View Payments — how a credit sale's due gets paid down): amount (prefilled client-side with the remaining due), method, paid-on date, note and the staff name for the activity log. Payments are partial-friendly: any amount up to the remaining due is accepted, so a due can be paid down in 2, 3 or more separate payments; each is logged with its Due → Partial → Paid transition. Gets an auto reference no (SP-YYYYMMDD-NNNN). Permission-gated like voucher Edit: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
+    request: z.object({
+      saleId: z.number().int().positive(),
+      amount: z.number().int().positive().max(1000000000),
+      method: paymentMethod.default("cash"),
+      note: z.string().trim().max(500).default(""),
+      paidAt: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional(),
+      byWhom: z.string().trim().max(100).default(""),
+      viewerAuth,
+    }),
+    response: z.object({
+      id: z.number(),
+      referenceNo: z.string(),
+      paidTotal: z.number(),
+      dueAmount: z.number(),
+      paymentStatus: z.enum(["paid", "due"]),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "sell.payment", "Payment ထည့်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [s] = await db
+        .select()
+        .from(schema.sales)
+        .where(eq(schema.sales.id, args.saleId))
+        .limit(1);
+      if (!s) throw new Error("ဘောင်ချာ မတွေ့ပါ");
+      if (s.status !== "completed")
+        throw new Error("ပယ်ဖျက်ပြီးသား ဘောင်ချာမှာ payment ထည့်လို့ မရပါ");
+      const paidBefore = await salePaidTotal(ctx, s);
+      const dueBefore = Math.max(0, s.total - paidBefore);
+      if (dueBefore <= 0)
+        throw new Error("ဒီ ဘောင်ချာက ငွေ အကုန် ရပြီးသားပါ — ကျန်ငွေ မရှိပါ");
+      if (args.amount > dueBefore)
+        throw new Error(
+          `ရငွေ က ကျန်ငွေ ${dueBefore.toLocaleString("en-US")} Ks ထက် များနေပါတယ် — ကျန်ငွေ အတိအကျ ပဲ ထည့်ပါ`,
+        );
+      const referenceNo = await nextPaymentRef(ctx, "sale");
+      const paidAt = args.paidAt ? new Date(`${args.paidAt}T12:00:00`) : new Date();
+      const ins = await db
+        .insert(schema.salePayments)
+        .values({
+          saleId: s.id,
+          amount: args.amount,
+          method: args.method,
+          note: args.note,
+          referenceNo,
+          paidAt,
+        })
+        .returning({ id: schema.salePayments.id });
+      const id = ins[0]?.id;
+      if (!id) throw new Error("ငွေပေးချေမှု သိမ်းလို့ မရပါ");
+      const paidTotal = paidBefore + args.amount;
+      const dueAmount = Math.max(0, s.total - paidTotal);
+      await logSaleActivity(
+        ctx,
+        s.id,
+        "payment_added",
+        args.byWhom,
+        salePayStatus(s.total, paidBefore),
+        salePayStatus(s.total, paidTotal),
+      );
+      ctx.invalidateQueries();
+      return {
+        id,
+        referenceNo,
+        paidTotal,
+        dueAmount,
+        paymentStatus: (dueAmount <= 0 ? "paid" : "due") as "paid" | "due",
+      };
+    },
+  }),
+
+  updateSalePayment: defineAction({
+    description:
+      "Edits one sale payment (amount, method, paid-on date, note) from Sell Details. The new amount may not push the voucher's total paid above its total payable. The edit is recorded in the activity log with the payment-status transition it caused. Permission-gated: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
+    request: z.object({
+      paymentId: z.number().int().positive(),
+      amount: z.number().int().positive().max(1000000000),
+      method: paymentMethod.default("cash"),
+      note: z.string().trim().max(500).default(""),
+      paidAt: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional(),
+      byWhom: z.string().trim().max(100).default(""),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "sell.payment", "Payment ပြင်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [pay] = await db
+        .select()
+        .from(schema.salePayments)
+        .where(eq(schema.salePayments.id, args.paymentId))
+        .limit(1);
+      if (!pay) throw new Error("Payment မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+      const [s] = await db
+        .select()
+        .from(schema.sales)
+        .where(eq(schema.sales.id, pay.saleId))
+        .limit(1);
+      if (!s) throw new Error("ဘောင်ချာ မတွေ့ပါ");
+      const paidBefore = await salePaidTotal(ctx, s);
+      const paidAfter = paidBefore - pay.amount + args.amount;
+      if (paidAfter > s.total)
+        throw new Error(
+          `ရငွေ ပြင်လိုက်ရင် စုစုပေါင်း ရပြီးငွေ က ဘောင်ချာ စုစုပေါင်း ${s.total.toLocaleString("en-US")} Ks ထက် ကျော်သွားပါမယ်`,
+        );
+      await db
+        .update(schema.salePayments)
+        .set({
+          amount: args.amount,
+          method: args.method,
+          note: args.note,
+          ...(args.paidAt ? { paidAt: new Date(`${args.paidAt}T12:00:00`) } : {}),
+        })
+        .where(eq(schema.salePayments.id, args.paymentId));
+      await logSaleActivity(
+        ctx,
+        s.id,
+        "payment_edited",
+        args.byWhom,
+        salePayStatus(s.total, paidBefore),
+        salePayStatus(s.total, paidAfter),
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deleteSalePayment: defineAction({
+    description:
+      "Deletes one sale payment from Sell Details; the voucher's remaining due grows back by that amount and the deletion is recorded in the activity log with its payment-status transition. Permission-gated: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
+    request: z.object({
+      paymentId: z.number().int().positive(),
+      byWhom: z.string().trim().max(100).default(""),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "sell.payment", "Payment ဖျက်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [pay] = await db
+        .select()
+        .from(schema.salePayments)
+        .where(eq(schema.salePayments.id, args.paymentId))
+        .limit(1);
+      if (!pay) throw new Error("Payment မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+      const [s] = await db
+        .select()
+        .from(schema.sales)
+        .where(eq(schema.sales.id, pay.saleId))
+        .limit(1);
+      if (!s) throw new Error("ဘောင်ချာ မတွေ့ပါ");
+      const paidBefore = await salePaidTotal(ctx, s);
+      await db
+        .delete(schema.salePayments)
+        .where(eq(schema.salePayments.id, args.paymentId));
+      await logSaleActivity(
+        ctx,
+        s.id,
+        "payment_deleted",
+        args.byWhom,
+        salePayStatus(s.total, paidBefore),
+        salePayStatus(s.total, paidBefore - pay.amount),
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  updateSaleShippingStatus: defineAction({
+    description:
+      "Changes a voucher's shipping status (ordered ↔ delivered) — tapped from the Sell list badge or inside Sell Details. Completed vouchers only; the change is recorded in the voucher's activity log with the staff name.",
+    request: z.object({
+      saleId: z.number().int().positive(),
+      shippingStatus: z.enum(["ordered", "delivered"]),
+      byWhom: z.string().trim().max(100).default(""),
+    }),
+    response: z.object({ ok: z.literal(true), shippingStatus: z.string() }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; shippingStatus: string }> {
+      const db = ctx.db<typeof schema>();
+      const [s] = await db
+        .select()
+        .from(schema.sales)
+        .where(eq(schema.sales.id, args.saleId))
+        .limit(1);
+      if (!s) throw new Error("ဘောင်ချာ မတွေ့ပါ");
+      if (s.status !== "completed")
+        throw new Error("ပယ်ဖျက်ပြီးသား ဘောင်ချာရဲ့ shipping status ပြောင်းလို့ မရပါ");
+      if (s.shippingStatus === args.shippingStatus)
+        throw new Error("Shipping status က အတူတူပဲ ဖြစ်နေပါတယ်");
+      await db
+        .update(schema.sales)
+        .set({ shippingStatus: args.shippingStatus })
+        .where(eq(schema.sales.id, s.id));
+      const label = (v: string) => (v === "delivered" ? "Delivered" : "Ordered");
+      await logSaleActivity(
+        ctx,
+        s.id,
+        "shipping_changed",
+        args.byWhom,
+        null,
+        null,
+        `Shipping: ${label(s.shippingStatus)} → ${label(args.shippingStatus)}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const, shippingStatus: args.shippingStatus };
+    },
+  }),
+
+  getStockReport: defineAction({
+    description:
+      "Returns every live batch grouped by product/option and location (FIFO order within each location), plus expired, expiring-within-90-days and low-stock alerts and the stock value per location. Batch cost prices and the stock values (which are cost-based) are Admin-view only: null (with canViewCost false) unless viewerAuth verifies as an Admin-role login; quantities and expiry stay visible to staff.",
+    request: z.object({
+      today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewCost: z.boolean(),
+      groups: z.array(
+        z.object({
+          productId: z.number(),
+          productName: z.string(),
+          brand: z.string(),
+          optionId: z.number(),
+          optionName: z.string(),
+          location: z.string(),
+          totalStock: z.number(),
+          lowStock: z.boolean(),
+          batches: z.array(
+            z.object({
+              id: z.number(),
+              qtyIn: z.number(),
+              qtyRemaining: z.number(),
+              costPrice: z.number().nullable(),
+              expiryDate: z.string().nullable(),
+              receivedAt: z.string(),
+              daysToExpiry: z.number().nullable(),
+            }),
+          ),
+        }),
+      ),
+      expiredCount: z.number(),
+      expiringSoonCount: z.number(),
+      lowStockCount: z.number(),
+      stockValue: z.number().nullable(),
+      stockValueRetail: z.number().nullable(),
+      stockValueWholesale: z.number().nullable(),
+      stockValueWarehouse: z.number().nullable(),
+      // Cost value per location code for every registered location
+      // (empty object when the login may not view costs).
+      stockValueByLocation: z.record(z.string(), z.number()),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
+      const catalog = await loadCatalog(ctx);
+      const registry = await ensureLocations(ctx);
+      const saleLocCodes = registry.filter((l) => l.kind === "sale").map((l) => l.code);
+      const batchRows = await db
+        .select()
+        .from(schema.batches)
+        .where(sql`${schema.batches.qtyRemaining} > 0`)
+        .orderBy(
+          sql`(${schema.batches.expiryDate} is null)`,
+          asc(schema.batches.expiryDate),
+          asc(schema.batches.receivedAt),
+        );
+      const todayMs = new Date(`${args.today}T00:00:00`).getTime();
+      const dayMs = 86400000;
+      const keyOf = (optionId: number, loc: string) => `${optionId}:${loc}`;
+      const byKey = new Map<string, typeof batchRows>();
+      for (const b of batchRows) {
+        const k = keyOf(b.optionId, b.location);
+        const list = byKey.get(k) ?? [];
+        list.push(b);
+        byKey.set(k, list);
+      }
+      let expiredCount = 0;
+      let expiringSoonCount = 0;
+      let lowStockCount = 0;
+      let stockValue = 0;
+      const valueByLoc = new Map<string, number>();
+      const presence = await batchPresence(ctx);
+      // Locations to report: every registered location, plus any code
+      // that still holds batches (defensive — a code removed from the
+      // registry must not hide live stock).
+      const locCodes: string[] = registry.map((l) => l.code);
+      for (const b of batchRows)
+        if (!locCodes.includes(b.location)) locCodes.push(b.location);
+      const groups = [];
+      for (const p of catalog) {
+        for (const o of p.options) {
+          // Low stock is judged per selling location (a stock-only
+          // location's buffer does not hide an empty shop shelf).
+          const lowAtSale = saleLocCodes.some((loc) =>
+            isLowAt(presence, o.id, loc, o.stockByLocation[loc] ?? 0, p.lowStockThreshold),
+          );
+          if (p.active && lowAtSale) lowStockCount += 1;
+          for (const loc of locCodes) {
+            const locStock = o.stockByLocation[loc] ?? 0;
+            const list = byKey.get(keyOf(o.id, loc)) ?? [];
+            const batches = list.map((b) => {
+              const daysToExpiry = b.expiryDate
+                ? Math.round((new Date(`${b.expiryDate}T00:00:00`).getTime() - todayMs) / dayMs)
+                : null;
+              if (daysToExpiry !== null && daysToExpiry < 0) expiredCount += b.qtyRemaining;
+              if (daysToExpiry !== null && daysToExpiry >= 0 && daysToExpiry <= 90)
+                expiringSoonCount += b.qtyRemaining;
+              const v = b.qtyRemaining * b.costPrice;
+              stockValue += v;
+              valueByLoc.set(loc, (valueByLoc.get(loc) ?? 0) + v);
+              return {
+                id: b.id,
+                qtyIn: b.qtyIn,
+                qtyRemaining: b.qtyRemaining,
+                costPrice: canViewCost ? b.costPrice : null,
+                expiryDate: b.expiryDate,
+                receivedAt: b.receivedAt.toISOString(),
+                daysToExpiry,
+              };
+            });
+            if (batches.length > 0 || locStock === 0) {
+              groups.push({
+                productId: p.id,
+                productName: p.name,
+                brand: p.brand,
+                optionId: o.id,
+                optionName: o.name,
+                location: loc,
+                totalStock: locStock,
+                lowStock: saleLocCodes.includes(loc)
+                  ? isLowAt(presence, o.id, loc, locStock, p.lowStockThreshold)
+                  : false,
+                batches,
+              });
+            }
+          }
+        }
+      }
+      return {
+        canViewCost,
+        groups,
+        expiredCount,
+        expiringSoonCount,
+        lowStockCount,
+        stockValue: canViewCost ? stockValue : null,
+        stockValueRetail: canViewCost ? (valueByLoc.get("retail") ?? 0) : null,
+        stockValueWholesale: canViewCost ? (valueByLoc.get("wholesale") ?? 0) : null,
+        stockValueWarehouse: canViewCost ? (valueByLoc.get("warehouse") ?? 0) : null,
+        stockValueByLocation: canViewCost
+          ? Object.fromEntries(locCodes.map((c) => [c, valueByLoc.get(c) ?? 0]))
+          : {},
+      };
+    },
+  }),
+
+  listExpenses: defineAction({
+    description:
+      "Expense list for the Expense section (Pyae, 2026-12-02): every expense whose EFFECTIVE date (entered expense_date; creation day for auto Delivery rows) falls in [fromMs, toMs), newest first — manual entries plus the auto Delivery rows written by company-paid NORMAL (Yangon internal) transfers (isAuto: managed by their transfer, not editable here; MLM transfers allocate shipping by kg into item cost and write no expense row). Opening the list first materializes any due monthly repeats for the client's local `today`, so a recurring rent set once simply appears each month. Also returns the category dropdown list (seeded once with the usual categories, staff-extensible) and canManage — whether this login may add / edit / delete (expense.manage permission; the server enforces it again on every write).",
+    request: z.object({
+      fromMs: z.number().int().min(0),
+      toMs: z.number().int().min(0),
+      today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      viewerAuth,
+    }),
+    response: z.object({
+      expenses: z.array(
+        z.object({
+          id: z.number(),
+          date: z.string(),
+          category: z.string(),
+          amount: z.number(),
+          method: z.string(),
+          note: z.string(),
+          isAuto: z.boolean(),
+          recurring: z.boolean(),
+          isRepeatInstance: z.boolean(),
+          imageUrl: z.string().nullable(),
+          createdAt: z.string(),
+        }),
+      ),
+      categories: z.array(z.string()),
+      canManage: z.boolean(),
+      total: z.number(),
+    }),
+    async handler(ctx, args) {
+      await ensureExpenseCategories(ctx);
+      await materializeRecurringExpenses(ctx, args.today);
+      const db = ctx.db<typeof schema>();
+      const rows = (await db.select().from(schema.expenses))
+        .filter((e) => expenseInRange(e, args.fromMs, args.toMs))
+        .sort((a, b) =>
+          expenseDay(a) === expenseDay(b)
+            ? b.id - a.id
+            : expenseDay(b).localeCompare(expenseDay(a)),
+        );
+      const cats = await db
+        .select()
+        .from(schema.expenseCategories)
+        .orderBy(asc(schema.expenseCategories.name));
+      const page = rows.slice(0, 500);
+      // Resolve each attached voucher/receipt photo's blob URL once.
+      const imageUrls = new Map<number, string | null>();
+      for (const e of page) {
+        imageUrls.set(
+          e.id,
+          e.imageBlobKey ? await ctx.blobs.getUrl(e.imageBlobKey) : null,
+        );
+      }
+      return {
+        expenses: page.map((e) => ({
+          id: e.id,
+          date: expenseDay(e),
+          category: e.category,
+          amount: e.amount,
+          method: e.method,
+          note: e.note,
+          isAuto: e.transferId !== null,
+          recurring: e.recurring,
+          isRepeatInstance: e.recurringSourceId !== null,
+          imageUrl: imageUrls.get(e.id) ?? null,
+          createdAt: e.createdAt.toISOString(),
+        })),
+        categories: cats.map((c) => c.name),
+        canManage: await viewerHasPermission(ctx, args.viewerAuth, "expense.manage"),
+        total: rows.reduce((s, e) => s + e.amount, 0),
+      };
+    },
+  }),
+
+  createExpense: defineAction({
+    description:
+      "Records one expense (Expense section, Pyae 2026-12-02): date (the day it belongs to), category (a name from the editable category list — a NEW name is added to that list in the same write, which is how staff add a category), amount, payment method, note, and an optional monthly repeat: with repeatMonthly the row becomes a template and an identical expense is materialized on the same day each following month (rent-style). Permission-gated: expense.manage (Admin always; Manager seeded; other roles only when enabled in the Roles editor).",
+    request: z.object({
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      category: z.string().trim().min(1).max(60),
+      amount: z.number().int().min(1).max(1000000000),
+      method: z.enum(["cash", "kbzpay", "cbpay", "ayapay", "bank"]),
+      note: z.string().trim().max(300).default(""),
+      repeatMonthly: z.boolean().default(false),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), expenseId: z.number() }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; expenseId: number }> {
+      await requirePermission(ctx, args.viewerAuth, "expense.manage", "အသုံးစရိတ် ထည့်ခွင့်");
+      await ensureExpenseCategories(ctx);
+      const db = ctx.db<typeof schema>();
+      // A category name not in the list yet joins the list (staff can
+      // add a category) — matched case-insensitively so "rent" reuses
+      // the seeded "Rent" instead of creating a near-duplicate.
+      const cats = await db.select().from(schema.expenseCategories);
+      const existing = cats.find(
+        (c) => c.name.toLowerCase() === args.category.toLowerCase(),
+      );
+      const categoryName = existing ? existing.name : args.category;
+      const statements: BatchItem<"pg">[] = [];
+      if (!existing) {
+        statements.push(
+          db.insert(schema.expenseCategories).values({ name: args.category }),
+        );
+      }
+      statements.push(
+        db.insert(schema.expenses).values({
+          category: categoryName,
+          amount: args.amount,
+          method: args.method,
+          note: args.note,
+          expenseDate: args.date,
+          recurring: args.repeatMonthly,
+          nextRepeatDate: args.repeatMonthly ? addMonthsStr(args.date, 1) : null,
+        }),
+      );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      const [row] = await db
+        .select({ id: schema.expenses.id })
+        .from(schema.expenses)
+        .orderBy(desc(schema.expenses.id))
+        .limit(1);
+      return { ok: true, expenseId: row?.id ?? 0 };
+    },
+  }),
+
+  updateExpense: defineAction({
+    description:
+      "Edits one manually-entered expense (date / category / amount / method / note / monthly-repeat on-off). Auto Delivery rows from transfers are refused — they follow their transfer. Turning the repeat off stops future monthly instances (past instances stay); turning it on (re)starts the repeat from the edited date. Permission-gated: expense.manage.",
+    request: z.object({
+      expenseId: z.number().int().positive(),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      category: z.string().trim().min(1).max(60),
+      amount: z.number().int().min(1).max(1000000000),
+      method: z.enum(["cash", "kbzpay", "cbpay", "ayapay", "bank"]),
+      note: z.string().trim().max(300).default(""),
+      repeatMonthly: z.boolean().default(false),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "expense.manage", "အသုံးစရိတ် ပြင်ခွင့်");
+      await ensureExpenseCategories(ctx);
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.expenses)
+        .where(eq(schema.expenses.id, args.expenseId))
+        .limit(1);
+      if (!row) throw new Error("အသုံးစရိတ် မတွေ့ပါ");
+      if (row.transferId !== null)
+        throw new Error("ဒါက Transfer က အလိုအလျောက် ဝင်တဲ့ Delivery expense ပါ — Transfer မှာပဲ ပြင်လို့ရပါတယ်");
+      const cats = await db.select().from(schema.expenseCategories);
+      const existing = cats.find(
+        (c) => c.name.toLowerCase() === args.category.toLowerCase(),
+      );
+      const categoryName = existing ? existing.name : args.category;
+      const statements: BatchItem<"pg">[] = [];
+      if (!existing) {
+        statements.push(
+          db.insert(schema.expenseCategories).values({ name: args.category }),
+        );
+      }
+      statements.push(
+        db
+          .update(schema.expenses)
+          .set({
+            category: categoryName,
+            amount: args.amount,
+            method: args.method,
+            note: args.note,
+            expenseDate: args.date,
+            recurring: args.repeatMonthly,
+            nextRepeatDate: args.repeatMonthly
+              ? row.recurring && row.nextRepeatDate && expenseDay(row) === args.date
+                ? row.nextRepeatDate
+                : addMonthsStr(args.date, 1)
+              : null,
+          })
+          .where(eq(schema.expenses.id, args.expenseId)),
+      );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      return { ok: true };
+    },
+  }),
+
+  setExpenseImage: defineAction({
+    description:
+      "Sets or clears the voucher / receipt photo attached to one expense (Pyae, 2026-12-02). The client sends the picked photo as base64 (JPEG/PNG only, camera or gallery); the bytes are stored as an owned blob and only its key is kept on the expense row. Passing no image clears the photo. Auto Delivery rows from transfers are refused — they follow their transfer. Permission-gated: expense.manage.",
+    request: z.object({
+      expenseId: z.number().int().positive(),
+      image: z
+        .object({ dataBase64: z.string().min(1).max(14000000), mimeType: z.string() })
+        .optional(),
+      viewerAuth,
+    }),
+    response: z.object({ imageUrl: z.string().nullable() }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "expense.manage", "အသုံးစရိတ် ပုံ ထည့်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.expenses)
+        .where(eq(schema.expenses.id, args.expenseId))
+        .limit(1);
+      if (!row) throw new Error("အသုံးစရိတ် မတွေ့ပါ");
+      if (row.transferId !== null)
+        throw new Error("ဒါက Transfer က အလိုအလျောက် ဝင်တဲ့ Delivery expense ပါ — Transfer မှာပဲ ပြင်လို့ရပါတယ်");
+      if (!args.image) {
+        await db
+          .update(schema.expenses)
+          .set({ imageBlobKey: null })
+          .where(eq(schema.expenses.id, args.expenseId));
+        ctx.invalidateQueries();
+        return { imageUrl: null };
+      }
+      if (args.image.mimeType !== "image/jpeg" && args.image.mimeType !== "image/png")
+        throw new Error("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+      const binary = atob(args.image.dataBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const ext = args.image.mimeType === "image/png" ? "png" : "jpg";
+      const key = `expense-images/${args.expenseId}-${Date.now()}.${ext}`;
+      await ctx.blobs.put(key, bytes, { contentType: args.image.mimeType });
+      await db
+        .update(schema.expenses)
+        .set({ imageBlobKey: key })
+        .where(eq(schema.expenses.id, args.expenseId));
+      ctx.invalidateQueries();
+      return { imageUrl: await ctx.blobs.getUrl(key) };
+    },
+  }),
+
+  deleteExpense: defineAction({
+    description:
+      "Deletes one manually-entered expense. Deleting a monthly-repeat template stops its future instances (instances already created stay — delete those individually if needed). Auto Delivery rows from transfers are refused. Permission-gated: expense.manage.",
+    request: z.object({
+      expenseId: z.number().int().positive(),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "expense.manage", "အသုံးစရိတ် ဖျက်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.expenses)
+        .where(eq(schema.expenses.id, args.expenseId))
+        .limit(1);
+      if (!row) throw new Error("အသုံးစရိတ် မတွေ့ပါ");
+      if (row.transferId !== null)
+        throw new Error("ဒါက Transfer က အလိုအလျောက် ဝင်တဲ့ Delivery expense ပါ — Transfer ကို ဖျက်မှ ပျက်ပါမယ်");
+      await db.delete(schema.expenses).where(eq(schema.expenses.id, args.expenseId));
+      return { ok: true };
+    },
+  }),
+
+  listExpenseCategories: defineAction({
+    description:
+      "The expense category dropdown list (seeded once with the usual categories — Rent, Salary, Electricity, Internet, Phone Bill, Water, Transport, Food, Stationery, Advertisement, Delivery, Decoration, Car/Motorbike, Donation, Other — then staff-extensible), sorted by name.",
+    request: z.object({}),
+    response: z.object({ categories: z.array(z.string()) }),
+    async handler(ctx) {
+      await ensureExpenseCategories(ctx);
+      const db = ctx.db<typeof schema>();
+      const cats = await db
+        .select()
+        .from(schema.expenseCategories)
+        .orderBy(asc(schema.expenseCategories.name));
+      return { categories: cats.map((c) => c.name) };
+    },
+  }),
+
+  addExpenseCategory: defineAction({
+    description:
+      "Adds a new category to the expense dropdown list (categories are editable — Pyae, 2026-12-02). Duplicate names (any case) are refused. Permission-gated: expense.manage.",
+    request: z.object({
+      name: z.string().trim().min(1).max(60),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "expense.manage", "Category ထည့်ခွင့်");
+      await ensureExpenseCategories(ctx);
+      const db = ctx.db<typeof schema>();
+      const cats = await db.select().from(schema.expenseCategories);
+      if (cats.some((c) => c.name.toLowerCase() === args.name.toLowerCase()))
+        throw new Error("ဒီ Category နာမည် ရှိပြီးသားပါ");
+      await db.insert(schema.expenseCategories).values({ name: args.name });
+      return { ok: true };
+    },
+  }),
+
+  getSettings: defineAction({
+    description:
+      "Everything the Settings tab and the printouts need (Pyae, 2026-12-02): the business profile (name / address / phone / hours / logo URL — defaults are the values the receipt used to hard-code), the receipt footer text, the receipt paper size, the voucher number format (read-only info), the Shipping Details dropdown list (delivery methods for the Sell screen), the Messenger Page list (voucher Source picker), and the Business Locations registry — exactly three locations today (retail / wholesale / warehouse; Retail is the Thuwana shop — Tamwe is closed and is not a location), each with its kind (sale / stock), its invoice layout, live stock qty and lifetime sale count. canEdit says whether this login may change settings (settings.access permission; Admin always). Open to every login because receipts print the business profile for all staff.",
+    request: z.object({ viewerAuth }),
+    response: z.object({
+      businessName: z.string(),
+      businessAddress: z.string(),
+      businessPhone: z.string(),
+      businessHours: z.string(),
+      logoUrl: z.string().nullable(),
+      receiptFooter: z.string(),
+      receiptPaper: z.string(),
+      voucherFormat: z.string(),
+      shippingMethods: z.array(z.string()),
+      messengerPages: z.array(z.string()),
+      canEdit: z.boolean(),
+      locations: z.array(
+        z.object({
+          id: z.number(),
+          code: z.string(),
+          name: z.string(),
+          kind: z.string(),
+          invoiceLayout: z.string(),
+          isActive: z.boolean(),
+          isBuiltin: z.boolean(),
+          stockQty: z.number(),
+          saleCount: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const map = await loadSettingsMap(ctx);
+      const registry = await ensureLocations(ctx);
+      const logoKey = map.get("business_logo_key");
+      let logoUrl: string | null = null;
+      if (logoKey) {
+        try {
+          logoUrl = await ctx.blobs.getUrl(logoKey);
+        } catch {
+          logoUrl = null;
+        }
+      }
+      const stockRows = await db
+        .select({
+          location: schema.batches.location,
+          qty: sql<number>`coalesce(sum(${schema.batches.qtyRemaining}), 0)`,
+        })
+        .from(schema.batches)
+        .groupBy(schema.batches.location);
+      const stockByLoc = new Map(stockRows.map((r) => [r.location, r.qty]));
+      const saleRows = await db
+        .select({
+          location: schema.sales.location,
+          c: sql<number>`count(*)`,
+        })
+        .from(schema.sales)
+        .groupBy(schema.sales.location);
+      const salesByLoc = new Map(saleRows.map((r) => [r.location, r.c]));
+      return {
+        businessName: settingValue(map, "business_name"),
+        businessAddress: settingValue(map, "business_address"),
+        businessPhone: settingValue(map, "business_phone"),
+        businessHours: settingValue(map, "business_hours"),
+        logoUrl,
+        receiptFooter: settingValue(map, "receipt_footer"),
+        receiptPaper: settingValue(map, "receipt_paper"),
+        voucherFormat: "BM-YYYYMMDD-NNN",
+        shippingMethods: shippingMethodsFrom(map),
+        messengerPages: messengerPagesFrom(map),
+        canEdit: await viewerHasPermission(ctx, args.viewerAuth, "settings.access"),
+        locations: registry.map((l) => ({
+          id: l.id,
+          code: l.code,
+          name: l.name,
+          kind: l.kind,
+          invoiceLayout: l.invoiceLayout,
+          isActive: l.isActive,
+          isBuiltin: (schema.STOCK_LOCATIONS as readonly string[]).includes(l.code),
+          stockQty: stockByLoc.get(l.code) ?? 0,
+          saleCount: salesByLoc.get(l.code) ?? 0,
+        })),
+      };
+    },
+  }),
+
+  updateBusinessSettings: defineAction({
+    description:
+      "Saves the Business Settings (shop name, address, phone, opening hours) shown on the receipt / invoice / transfer printouts and the Home header. Permission-gated: settings.access.",
+    request: z.object({
+      businessName: z.string().trim().min(1).max(200),
+      businessAddress: z.string().trim().max(500),
+      businessPhone: z.string().trim().max(60),
+      businessHours: z.string().trim().max(100),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
+      await writeSettings(ctx, [
+        { key: "business_name", value: args.businessName },
+        { key: "business_address", value: args.businessAddress },
+        { key: "business_phone", value: args.businessPhone },
+        { key: "business_hours", value: args.businessHours },
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  setBusinessLogo: defineAction({
+    description:
+      "Sets or clears the shop logo printed/shown from Business Settings. The client sends the picked image as base64 (JPEG/PNG only); bytes are stored as an owned blob and only the key is kept in app_settings. Passing no image clears the logo. Permission-gated: settings.access.",
+    request: z.object({
+      image: z
+        .object({ dataBase64: z.string().min(1).max(14000000), mimeType: z.string() })
+        .optional(),
+      viewerAuth,
+    }),
+    response: z.object({ logoUrl: z.string().nullable() }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
+      if (!args.image) {
+        await writeSettings(ctx, [{ key: "business_logo_key", value: "" }]);
+        ctx.invalidateQueries();
+        return { logoUrl: null };
+      }
+      if (args.image.mimeType !== "image/jpeg" && args.image.mimeType !== "image/png")
+        throw new Error("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+      const binary = atob(args.image.dataBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const ext = args.image.mimeType === "image/png" ? "png" : "jpg";
+      const key = `business-logo/logo-${Date.now()}.${ext}`;
+      await ctx.blobs.put(key, bytes, { contentType: args.image.mimeType });
+      await writeSettings(ctx, [{ key: "business_logo_key", value: key }]);
+      ctx.invalidateQueries();
+      return { logoUrl: await ctx.blobs.getUrl(key) };
+    },
+  }),
+
+  updateInvoiceSettings: defineAction({
+    description:
+      "Saves the Invoice Settings (Pyae, 2026-12-02): the receipt footer text, and EACH location's invoice layout (retail | wholesale). A sale's printed voucher follows the layout of the sale's own location: Wholesale layout prints A5, Retail layout prints thermal. Discount % display follows the discount type stored on the voucher (percent shows its %, fixed shows none), not the layout. Permission-gated: settings.access.",
+    request: z.object({
+      receiptFooter: z.string().trim().max(300),
+      layouts: z
+        .array(
+          z.object({
+            locationId: z.number().int().positive(),
+            invoiceLayout: z.enum(["retail", "wholesale"]),
+          }),
+        )
+        .max(50),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      await writeSettings(ctx, [
+        { key: "receipt_footer", value: args.receiptFooter },
+      ]);
+      const statements: BatchItem<"pg">[] = args.layouts.map((l) =>
+        db
+          .update(schema.businessLocations)
+          .set({ invoiceLayout: l.invoiceLayout })
+          .where(eq(schema.businessLocations.id, l.locationId)),
+      );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  updateReceiptSettings: defineAction({
+    description:
+      "Saves the Receipt Printers choice: the thermal paper size the voucher prints on (80mm or 58mm). The Test Print in Settings uses the same sheet. Permission-gated: settings.access.",
+    request: z.object({
+      receiptPaper: z.enum(["80mm", "58mm"]),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
+      await writeSettings(ctx, [{ key: "receipt_paper", value: args.receiptPaper }]);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  updateShippingMethods: defineAction({
+    description:
+      "Saves the Shipping Details dropdown list (Settings → Shipping Methods — Pyae, 2026-12-09): the delivery methods staff pick from on the Sell screen (defaults COLLECTION / ROYAL / KKL / SAFE / AWAY / DEF). Renaming or removing a method never rewrites old vouchers — each voucher snapshots the text it was sold with. 'Other' is reserved for the free-text choice and cannot be a list entry. Permission-gated: settings.access.",
+    request: z.object({
+      methods: z.array(z.string().trim().min(1).max(60)).min(1).max(50),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), shippingMethods: z.array(z.string()) }),
+    async handler(ctx, args): Promise<{ ok: true; shippingMethods: string[] }> {
+      await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
+      const seen = new Set<string>();
+      for (const m of args.methods) {
+        const key = m.toLowerCase();
+        if (key === "other")
+          throw new Error("“Other” က ကိုယ်တိုင်ရိုက်ရန် အတွက် သီးသန့်ပါ — list ထဲ ထည့်လို့ မရပါ");
+        if (seen.has(key))
+          throw new Error(`“${m}” က list ထဲမှာ ထပ်နေပါတယ်`);
+        seen.add(key);
+      }
+      await writeSettings(ctx, [
+        { key: "shipping_methods", value: JSON.stringify(args.methods) },
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true as const, shippingMethods: args.methods };
+    },
+  }),
+
+  updateMessengerPages: defineAction({
+    description:
+      "Saves the Messenger Page list (Settings → Messenger Pages — Pyae, 2026-12-09): the Pages staff pick from when a voucher's Source channel is Messenger (defaults BeBreeze / P.Calm / ANUA / Kundal / Beauty & Me). Renaming or removing a Page never rewrites old vouchers — each voucher snapshots the text it was sold with. Permission-gated: settings.access.",
+    request: z.object({
+      pages: z.array(z.string().trim().min(1).max(60)).min(1).max(50),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), messengerPages: z.array(z.string()) }),
+    async handler(ctx, args): Promise<{ ok: true; messengerPages: string[] }> {
+      await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
+      const seen = new Set<string>();
+      for (const pg of args.pages) {
+        const key = pg.toLowerCase();
+        if (seen.has(key))
+          throw new Error(`“${pg}” က list ထဲမှာ ထပ်နေပါတယ်`);
+        seen.add(key);
+      }
+      await writeSettings(ctx, [
+        { key: "messenger_pages", value: JSON.stringify(args.pages) },
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true as const, messengerPages: args.pages };
+    },
+  }),
+
+  addLocation: defineAction({
+    description:
+      "Adds a NEW business location to the registry (Settings → Business Locations — Pyae, 2026-12-02: three locations for now, more addable when needed). kind 'sale' = a selling counter (appears in the Sell location dropdown, priced like Retail unless it is Wholesale); kind 'stock' = stock-only (purchase in / transfer / adjustment, no selling). The code is generated from the name and stays fixed afterwards; the name can be renamed later. Permission-gated: settings.access.",
+    request: z.object({
+      name: z.string().trim().min(1).max(100),
+      kind: z.enum(["sale", "stock"]),
+      invoiceLayout: z.enum(["retail", "wholesale"]).default("retail"),
+      viewerAuth,
+    }),
+    response: z.object({ id: z.number(), code: z.string() }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const registry = await ensureLocations(ctx);
+      if (registry.some((l) => l.name.toLowerCase() === args.name.toLowerCase()))
+        throw new Error("ဒီ နာမည်နဲ့ location ရှိပြီးသားပါ");
+      const base = locationCodeFromName(args.name);
+      let code = base;
+      let n = 2;
+      while (registry.some((l) => l.code === code)) {
+        code = `${base}_${n}`;
+        n += 1;
+      }
+      const maxSort = registry.reduce((m, l) => Math.max(m, l.sortOrder), 0);
+      const [row] = await db
+        .insert(schema.businessLocations)
+        .values({
+          code,
+          name: args.name,
+          kind: args.kind,
+          invoiceLayout: args.invoiceLayout,
+          isActive: true,
+          sortOrder: maxSort + 1,
+        })
+        .returning({ id: schema.businessLocations.id });
+      if (!row) throw new Error("Location ထည့်လို့ မရပါ — ပြန်စမ်းပါ");
+      ctx.invalidateQueries();
+      return { id: row.id, code };
+    },
+  }),
+
+  updateLocation: defineAction({
+    description:
+      "Edits a business location: rename it, change its kind (sale / stock), switch its invoice layout, or activate / deactivate it. The three built-in locations (retail / wholesale / warehouse) can be renamed and re-kinded but NEVER deactivated — the engine's defaults point at them. Deactivation is also refused while the location still holds stock. Permission-gated: settings.access.",
+    request: z.object({
+      locationId: z.number().int().positive(),
+      name: z.string().trim().min(1).max(100),
+      kind: z.enum(["sale", "stock"]),
+      invoiceLayout: z.enum(["retail", "wholesale"]),
+      isActive: z.boolean(),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const registry = await ensureLocations(ctx);
+      const loc = registry.find((l) => l.id === args.locationId);
+      if (!loc) throw new Error("Location မတွေ့ပါ");
+      if (
+        registry.some(
+          (l) => l.id !== loc.id && l.name.toLowerCase() === args.name.toLowerCase(),
+        )
+      )
+        throw new Error("ဒီ နာမည်နဲ့ location ရှိပြီးသားပါ");
+      const isBuiltin = (schema.STOCK_LOCATIONS as readonly string[]).includes(loc.code);
+      if (isBuiltin && !args.isActive)
+        throw new Error(
+          `${loc.name} က အခြေခံ location ပါ — ပိတ်လို့ မရပါ (နာမည်တော့ ပြောင်းလို့ ရပါတယ်)`,
+        );
+      if (!args.isActive && loc.isActive) {
+        const [held] = await db
+          .select({
+            qty: sql<number>`coalesce(sum(${schema.batches.qtyRemaining}), 0)`,
+          })
+          .from(schema.batches)
+          .where(eq(schema.batches.location, loc.code));
+        if ((held?.qty ?? 0) > 0)
+          throw new Error(
+            `${loc.name} မှာ stock ${held?.qty} ခု ကျန်နေသေးတယ် — အရင် ရွှေ့/ရောင်းပြီးမှ ပိတ်လို့ ရပါမယ်`,
+          );
+      }
+      await db
+        .update(schema.businessLocations)
+        .set({
+          name: args.name,
+          kind: args.kind,
+          invoiceLayout: args.invoiceLayout,
+          isActive: args.isActive,
+        })
+        .where(eq(schema.businessLocations.id, loc.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  runRecurringExpenses: defineAction({
+    description:
+      "Materializes due monthly-repeat expenses (rent-style): for each recurring template whose next repeat date has arrived, inserts that month's instance and advances the template. Runs daily on a silent schedule; listExpenses also runs the same materialization for the client's local today, so opening the Expense list is always up to date. `today` (YYYY-MM-DD) is optional — omitted, the server's local date is used.",
+    request: z.object({
+      today: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional(),
+    }),
+    response: z.object({ ok: z.literal(true), created: z.number() }),
+    async handler(ctx, args): Promise<{ ok: true; created: number }> {
+      const now = new Date();
+      const today =
+        args.today ??
+        `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+      const created = await materializeRecurringExpenses(ctx, today);
+      return { ok: true, created };
+    },
+  }),
+
+  getReport: defineAction({
+    description:
+      "Profit & Loss for a period (Pyae, 2026-12-02 — the UltimatePOS P&L sample, steered): Total Sales, Closing stock at purchase price (current live batches valued at batch cost; the sale-price value rides along), COGS from the FIFO batch costs actually deducted (never opening + purchases − closing), Gross Profit, then Net Profit = Gross − Total Expense (ALL expense rows in the period, any category) − Total Payroll (null while no HRM/payroll source exists — the line is hidden, never shown as 0) + Stock Adjustment net (negative changes are the adjustment loss). Deliberately NO Tax / Sell Return / Purchase Return / round-off / customer-reward / Stock Recovered lines — those flows do not exist in this POS. Profit-by breakdowns: products, categories, brands, locations, invoice (voucher), date, weekday, customer and Source (channel + Messenger Page; legacy vouchers group under empty channel) (NO service-staff breakdown — no commission tracking). Optionally filtered to one sale location (closing stock and adjustments follow the same location). Every COGS / profit / cost-valued figure is Admin-view only: null (with canViewProfit false) unless viewerAuth verifies as an Admin-role login; revenue and expense totals stay visible to staff.",
+    request: z.object({
+      fromMs: z.number().int().min(0),
+      toMs: z.number().int().min(0),
+      location: saleLocation.optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      revenue: z.number(),
+      cogs: z.number().nullable(),
+      grossProfit: z.number().nullable(),
+      deliveryExpense: z.number(),
+      totalExpense: z.number(),
+      totalPayroll: z.number().nullable(),
+      adjustmentNet: z.number().nullable(),
+      adjustmentLoss: z.number().nullable(),
+      closingStockCost: z.number().nullable(),
+      closingStockSale: z.number().nullable(),
+      netProfit: z.number().nullable(),
+      canViewProfit: z.boolean(),
+      voucherCount: z.number(),
+      itemsSold: z.number(),
+      byDay: z.array(
+        z.object({ day: z.string(), revenue: z.number(), profit: z.number().nullable(), vouchers: z.number() }),
+      ),
+      byWeekday: z.array(
+        z.object({ weekday: z.number(), revenue: z.number(), profit: z.number().nullable(), vouchers: z.number() }),
+      ),
+      byProduct: z.array(
+        z.object({
+          name: z.string(),
+          qty: z.number(),
+          revenue: z.number(),
+          cogs: z.number().nullable(),
+          profit: z.number().nullable(),
+        }),
+      ),
+      byCategory: z.array(
+        z.object({
+          name: z.string(),
+          qty: z.number(),
+          revenue: z.number(),
+          cogs: z.number().nullable(),
+          profit: z.number().nullable(),
+        }),
+      ),
+      byBrand: z.array(
+        z.object({
+          name: z.string(),
+          qty: z.number(),
+          revenue: z.number(),
+          cogs: z.number().nullable(),
+          profit: z.number().nullable(),
+        }),
+      ),
+      byInvoice: z.array(
+        z.object({
+          voucherNo: z.string(),
+          date: z.string(),
+          customerName: z.string(),
+          location: z.string(),
+          revenue: z.number(),
+          cogs: z.number().nullable(),
+          profit: z.number().nullable(),
+        }),
+      ),
+      byCustomer: z.array(
+        z.object({
+          name: z.string(),
+          phone: z.string(),
+          revenue: z.number(),
+          profit: z.number().nullable(),
+          vouchers: z.number(),
+        }),
+      ),
+      byPayment: z.array(
+        z.object({ method: z.string(), revenue: z.number(), vouchers: z.number() }),
+      ),
+      byLocation: z.array(
+        z.object({
+          location: z.string(),
+          revenue: z.number(),
+          profit: z.number().nullable(),
+          vouchers: z.number(),
+        }),
+      ),
+      bySource: z.array(
+        z.object({
+          channel: z.string(),
+          page: z.string(),
+          revenue: z.number(),
+          profit: z.number().nullable(),
+          vouchers: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const conds = [
+        gte(schema.sales.createdAt, new Date(args.fromMs)),
+        lt(schema.sales.createdAt, new Date(args.toMs)),
+        eq(schema.sales.status, "completed"),
+      ];
+      if (args.location) conds.push(eq(schema.sales.location, args.location));
+      const rows = await db
+        .select()
+        .from(schema.sales)
+        .where(and(...conds))
+        .orderBy(asc(schema.sales.createdAt));
+      let revenue = 0;
+      let cogs = 0;
+      let itemsSold = 0;
+      const dayMap = new Map<string, { revenue: number; profit: number; vouchers: number }>();
+      const payMap = new Map<string, { revenue: number; vouchers: number }>();
+      const custMap = new Map<string, { revenue: number; profit: number; vouchers: number }>();
+      const locMap = new Map<string, { revenue: number; profit: number; vouchers: number }>();
+      const srcMap = new Map<string, { channel: string; page: string; revenue: number; profit: number; vouchers: number }>();
+      for (const s of rows) {
+        revenue += s.total;
+        cogs += s.cogs;
+        const day = s.createdAt.toISOString().slice(0, 10);
+        const d = dayMap.get(day) ?? { revenue: 0, profit: 0, vouchers: 0 };
+        d.revenue += s.total;
+        d.profit += s.profit;
+        d.vouchers += 1;
+        dayMap.set(day, d);
+        const pm = payMap.get(s.paymentMethod) ?? { revenue: 0, vouchers: 0 };
+        pm.revenue += s.total;
+        pm.vouchers += 1;
+        payMap.set(s.paymentMethod, pm);
+        const cu = custMap.get(s.customerName) ?? { revenue: 0, profit: 0, vouchers: 0 };
+        cu.revenue += s.total;
+        cu.profit += s.profit;
+        cu.vouchers += 1;
+        custMap.set(s.customerName, cu);
+        const lo = locMap.get(s.location) ?? { revenue: 0, profit: 0, vouchers: 0 };
+        lo.revenue += s.total;
+        lo.profit += s.profit;
+        lo.vouchers += 1;
+        locMap.set(s.location, lo);
+        const srcKey = `${s.sourceChannel}|${s.sourcePage}`;
+        const so = srcMap.get(srcKey) ?? {
+          channel: s.sourceChannel,
+          page: s.sourcePage,
+          revenue: 0,
+          profit: 0,
+          vouchers: 0,
+        };
+        so.revenue += s.total;
+        so.profit += s.profit;
+        so.vouchers += 1;
+        srcMap.set(srcKey, so);
+      }
+      const saleIds = rows.map((r) => r.id);
+      const prodMap = new Map<
+        string,
+        { qty: number; revenue: number; cogs: number; profit: number }
+      >();
+      // Category / brand of each sold line come from the product master
+      // (sale_items snapshot only the names): option → product lookup.
+      const catMap = new Map<string, { qty: number; revenue: number; cogs: number; profit: number }>();
+      const brandMap = new Map<string, { qty: number; revenue: number; cogs: number; profit: number }>();
+      if (saleIds.length > 0) {
+        const optRows = await db.select().from(schema.productOptions);
+        const prodRows = await db.select().from(schema.products);
+        const prodById = new Map(prodRows.map((p) => [p.id, p]));
+        const metaByOption = new Map<number, { category: string; brand: string }>();
+        for (const o of optRows) {
+          const p = prodById.get(o.productId);
+          metaByOption.set(o.id, {
+            category: p?.category || "(Category မရှိ)",
+            brand: p?.brand || "(Brand မရှိ)",
+          });
+        }
+        const items = await db
+          .select()
+          .from(schema.saleItems)
+          .where(inArray(schema.saleItems.saleId, saleIds));
+        for (const it of items) {
+          itemsSold += it.qty;
+          const key = it.optionName ? `${it.productName} (${it.optionName})` : it.productName;
+          const e = prodMap.get(key) ?? { qty: 0, revenue: 0, cogs: 0, profit: 0 };
+          e.qty += it.qty;
+          e.revenue += it.lineTotal;
+          e.cogs += it.cogs;
+          e.profit += it.profit;
+          prodMap.set(key, e);
+          const meta = metaByOption.get(it.optionId) ?? { category: "(Category မရှိ)", brand: "(Brand မရှိ)" };
+          const ce = catMap.get(meta.category) ?? { qty: 0, revenue: 0, cogs: 0, profit: 0 };
+          ce.qty += it.qty;
+          ce.revenue += it.lineTotal;
+          ce.cogs += it.cogs;
+          ce.profit += it.profit;
+          catMap.set(meta.category, ce);
+          const be = brandMap.get(meta.brand) ?? { qty: 0, revenue: 0, cogs: 0, profit: 0 };
+          be.qty += it.qty;
+          be.revenue += it.lineTotal;
+          be.cogs += it.cogs;
+          be.profit += it.profit;
+          brandMap.set(meta.brand, be);
+        }
+      }
+      // Profit by weekday (0 = Sunday … 6 = Saturday, UTC to match the
+      // byDay buckets above) — all seven days, zeros included.
+      const wdMap = new Map<number, { revenue: number; profit: number; vouchers: number }>();
+      for (let i = 0; i < 7; i++) wdMap.set(i, { revenue: 0, profit: 0, vouchers: 0 });
+      for (const s of rows) {
+        const w = wdMap.get(s.createdAt.getUTCDay()) ?? { revenue: 0, profit: 0, vouchers: 0 };
+        w.revenue += s.total;
+        w.profit += s.profit;
+        w.vouchers += 1;
+        wdMap.set(s.createdAt.getUTCDay(), w);
+      }
+      // ALL expenses in the period, any category — the auto Delivery
+      // rows (company-paid shipping of NORMAL transfers; MLM transfer
+      // shipping never reaches this table — it sits in batch costs and
+      // reaches Net Profit through COGS instead) plus every manually
+      // entered expense.
+      // Period membership uses each row's EFFECTIVE
+      // date (its entered expense_date; creation day for legacy rows).
+      const expRows = (await db.select().from(schema.expenses)).filter((e) =>
+        expenseInRange(e, args.fromMs, args.toMs),
+      );
+      const totalExpense = expRows.reduce((s, e) => s + e.amount, 0);
+      const deliveryExpense = expRows
+        .filter((e) => e.category.toLowerCase() === "delivery")
+        .reduce((s, e) => s + e.amount, 0);
+      // Stock Adjustment net for the period (cost impact of the counted
+      // differences): negative = stock lost (the adjustment loss the Net
+      // Profit subtracts), positive = stock found. Follows the location
+      // filter like the rest of the P&L.
+      const adjConds = [
+        gte(schema.stockAdjustments.createdAt, new Date(args.fromMs)),
+        lt(schema.stockAdjustments.createdAt, new Date(args.toMs)),
+      ];
+      if (args.location) adjConds.push(eq(schema.stockAdjustments.location, args.location));
+      const adjDocs = await db
+        .select()
+        .from(schema.stockAdjustments)
+        .where(and(...adjConds));
+      let adjustmentNet = 0;
+      let adjustmentLoss = 0;
+      if (adjDocs.length > 0) {
+        const adjItems = await db
+          .select()
+          .from(schema.stockAdjustmentItems)
+          .where(
+            inArray(
+              schema.stockAdjustmentItems.adjustmentId,
+              adjDocs.map((a) => a.id),
+            ),
+          );
+        for (const it of adjItems) {
+          const impact = it.qtyChange * it.costPrice;
+          adjustmentNet += impact;
+          if (impact < 0) adjustmentLoss += -impact;
+        }
+      }
+      // Closing stock — CURRENT live batches valued at batch cost (and,
+      // alongside, at the location selling price). A state, not a period
+      // sum; the location filter narrows it to that location's batches.
+      const liveBatches = await db
+        .select()
+        .from(schema.batches)
+        .where(sql`${schema.batches.qtyRemaining} > 0`);
+      const optPrice = new Map<number, { price: number; wholesalePrice: number }>();
+      {
+        const opts = await db.select().from(schema.productOptions);
+        for (const o of opts) optPrice.set(o.id, { price: o.price, wholesalePrice: o.wholesalePrice });
+      }
+      let closingStockCost = 0;
+      let closingStockSale = 0;
+      for (const b of liveBatches) {
+        if (args.location && b.location !== args.location) continue;
+        closingStockCost += b.qtyRemaining * b.costPrice;
+        const pr = optPrice.get(b.optionId);
+        const sellPrice = pr
+          ? b.location === "wholesale" && pr.wholesalePrice > 0
+            ? pr.wholesalePrice
+            : pr.price
+          : 0;
+        closingStockSale += b.qtyRemaining * sellPrice;
+      }
+      // Total Payroll: no HRM / payroll source exists in this POS yet —
+      // null means "no such line", and the client hides it entirely
+      // (never a 0 MMK row). When payroll lands it feeds this figure and
+      // Net Profit subtracts it.
+      const totalPayroll: number | null = null;
+      const grossProfit = revenue - cogs;
+      const canViewProfit = await viewerIsAdmin(ctx, args.viewerAuth);
+      const mask = (n: number): number | null => (canViewProfit ? n : null);
+      const byGroup = (m: Map<string, { qty: number; revenue: number; cogs: number; profit: number }>) =>
+        [...m.entries()]
+          .sort((a, b) => b[1].profit - a[1].profit)
+          .slice(0, 50)
+          .map(([name, v]) => ({
+            name,
+            qty: v.qty,
+            revenue: v.revenue,
+            cogs: mask(v.cogs),
+            profit: mask(v.profit),
+          }));
+      // Customer phone for the profit-by-customer rows (Pyae, 2026-12-02 —
+      // the P&L search box matches a customer by name OR phone). Sales
+      // snapshot only the name, so the phone comes from the customers
+      // table via the sale's customerId; walk-in sales have none.
+      const custPhone = new Map<string, string>();
+      if (custMap.size > 0) {
+        const custRows = await db.select().from(schema.customers);
+        const phoneById = new Map(custRows.map((c) => [c.id, c.phone]));
+        for (const s of rows) {
+          if (s.customerId && !custPhone.has(s.customerName)) {
+            custPhone.set(s.customerName, phoneById.get(s.customerId) ?? "");
+          }
+        }
+      }
+      return {
+        revenue,
+        cogs: mask(cogs),
+        grossProfit: mask(grossProfit),
+        deliveryExpense,
+        totalExpense,
+        totalPayroll,
+        adjustmentNet: mask(adjustmentNet),
+        adjustmentLoss: mask(adjustmentLoss),
+        closingStockCost: mask(closingStockCost),
+        closingStockSale: mask(closingStockSale),
+        netProfit: mask(grossProfit - totalExpense - (totalPayroll ?? 0) + adjustmentNet),
+        canViewProfit,
+        voucherCount: rows.length,
+        itemsSold,
+        byDay: [...dayMap.entries()]
+          .map(([day, v]) => ({ day, revenue: v.revenue, profit: mask(v.profit), vouchers: v.vouchers }))
+          .sort((a, b) => a.day.localeCompare(b.day)),
+        byWeekday: [...wdMap.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([weekday, v]) => ({
+            weekday,
+            revenue: v.revenue,
+            profit: mask(v.profit),
+            vouchers: v.vouchers,
+          })),
+        byProduct: byGroup(prodMap),
+        byCategory: byGroup(catMap),
+        byBrand: byGroup(brandMap),
+        byInvoice: [...rows]
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+          .slice(0, 200)
+          .map((s) => ({
+            voucherNo: s.voucherNo,
+            date: s.createdAt.toISOString(),
+            customerName: s.customerName,
+            location: s.location,
+            revenue: s.total,
+            cogs: mask(s.cogs),
+            profit: mask(s.profit),
+          })),
+        byCustomer: [...custMap.entries()]
+          .sort((a, b) => b[1].profit - a[1].profit)
+          .slice(0, 20)
+          .map(([name, v]) => ({
+            name,
+            phone: custPhone.get(name) ?? "",
+            revenue: v.revenue,
+            profit: mask(v.profit),
+            vouchers: v.vouchers,
+          })),
+        byPayment: [...payMap.entries()].map(([method, v]) => ({ method, ...v })),
+        byLocation: [...locMap.entries()].map(([location, v]) => ({
+          location,
+          revenue: v.revenue,
+          profit: mask(v.profit),
+          vouchers: v.vouchers,
+        })),
+        bySource: [...srcMap.values()]
+          .sort((a, b) => b.revenue - a.revenue)
+          .map((v) => ({
+            channel: v.channel,
+            page: v.page,
+            revenue: v.revenue,
+            profit: mask(v.profit),
+            vouchers: v.vouchers,
+          })),
+      };
+    },
+  }),
+
+  getReportsHub: defineAction({
+    description:
+      "Data for the Reports hub beyond the P&L (Pyae, 2026-12-02 — the approved 13-report restructure): Purchase & Sale period totals, Product Purchase aggregation, Purchase Payment Report (per-purchase payments + supplier-level payments — together they are all the money paid out to suppliers in the period, each counted once), Sell Payment Report (counter receipts at sale time + recorded due payments — all money received from customers in the period), Supplier & Customer Report (every supplier's computed due/advance and every customer's lifetime spend + current outstanding due; totals match the Home screen's due figures), Expense Report (ALL expense rows in the period grouped by category — future expense categories flow in automatically), and the Activity Log (voucher activities in the period, newest first). Cost-valued fields are Admin-view only (null for staff logins); money due / paid totals are operational and stay visible.",
+    request: z.object({
+      fromMs: z.number().int().min(0),
+      toMs: z.number().int().min(0),
+      location: saleLocation.optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewProfit: z.boolean(),
+      purchaseSale: z.object({
+        purchaseTotal: z.number(),
+        purchaseCount: z.number(),
+        purchaseQty: z.number(),
+        saleTotal: z.number(),
+        saleVouchers: z.number(),
+        saleQty: z.number(),
+        saleDiscount: z.number(),
+      }),
+      productPurchase: z.array(
+        z.object({ name: z.string(), qty: z.number(), cost: z.number().nullable() }),
+      ),
+      purchasePayments: z.object({
+        total: z.number(),
+        count: z.number(),
+        byMethod: z.array(z.object({ method: z.string(), amount: z.number(), count: z.number() })),
+        rows: z.array(
+          z.object({
+            id: z.number(),
+            kind: z.string(),
+            referenceNo: z.string(),
+            purchaseRef: z.string(),
+            party: z.string(),
+            amount: z.number(),
+            method: z.string(),
+            note: z.string(),
+            paidAt: z.string(),
+          }),
+        ),
+      }),
+      sellPayments: z.object({
+        total: z.number(),
+        count: z.number(),
+        byMethod: z.array(z.object({ method: z.string(), amount: z.number(), count: z.number() })),
+        rows: z.array(
+          z.object({
+            id: z.number(),
+            kind: z.string(),
+            referenceNo: z.string(),
+            voucherNo: z.string(),
+            customerName: z.string(),
+            amount: z.number(),
+            method: z.string(),
+            note: z.string(),
+            paidAt: z.string(),
+          }),
+        ),
+      }),
+      supplierCustomer: z.object({
+        totalSupplierDue: z.number(),
+        totalCustomerDue: z.number(),
+        suppliers: z.array(
+          z.object({
+            id: z.number(),
+            businessName: z.string(),
+            mobile: z.string(),
+            totalPurchased: z.number(),
+            totalPaid: z.number(),
+            due: z.number(),
+            advance: z.number(),
+            purchaseCount: z.number(),
+          }),
+        ),
+        customers: z.array(
+          z.object({
+            id: z.number(),
+            name: z.string(),
+            phone: z.string(),
+            totalSpent: z.number(),
+            vouchers: z.number(),
+            due: z.number(),
+          }),
+        ),
+      }),
+      expenses: z.object({
+        total: z.number(),
+        count: z.number(),
+        byCategory: z.array(z.object({ category: z.string(), amount: z.number(), count: z.number() })),
+        rows: z.array(
+          z.object({
+            id: z.number(),
+            category: z.string(),
+            amount: z.number(),
+            method: z.string(),
+            date: z.string(),
+            note: z.string(),
+            transferRef: z.string(),
+            createdAt: z.string(),
+          }),
+        ),
+      }),
+      activities: z.array(
+        z.object({
+          id: z.number(),
+          saleId: z.number(),
+          voucherNo: z.string(),
+          customerName: z.string(),
+          action: z.string(),
+          byWhom: z.string(),
+          note: z.string(),
+          statusFrom: z.string().nullable(),
+          statusTo: z.string().nullable(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const canViewProfit = await viewerIsAdmin(ctx, args.viewerAuth);
+      const from = new Date(args.fromMs);
+      const to = new Date(args.toMs);
+      const mask = (n: number): number | null => (canViewProfit ? n : null);
+
+      // ---- Purchase & Sale + Product Purchase ----
+      const purConds = [gte(schema.purchases.createdAt, from), lt(schema.purchases.createdAt, to)];
+      if (args.location) purConds.push(eq(schema.purchases.location, args.location));
+      const purRows = await db
+        .select()
+        .from(schema.purchases)
+        .where(and(...purConds));
+      const saleConds = [
+        gte(schema.sales.createdAt, from),
+        lt(schema.sales.createdAt, to),
+        eq(schema.sales.status, "completed"),
+      ];
+      if (args.location) saleConds.push(eq(schema.sales.location, args.location));
+      const saleRows = await db
+        .select()
+        .from(schema.sales)
+        .where(and(...saleConds));
+      let purchaseQty = 0;
+      const prodPurMap = new Map<string, { qty: number; cost: number }>();
+      if (purRows.length > 0) {
+        const catalog = await loadCatalog(ctx);
+        const nameByOption = new Map<number, string>();
+        for (const p of catalog)
+          for (const o of p.options)
+            nameByOption.set(o.id, o.name ? `${p.name} (${o.name})` : p.name);
+        const items = await db
+          .select()
+          .from(schema.purchaseItems)
+          .where(
+            inArray(
+              schema.purchaseItems.purchaseId,
+              purRows.map((p) => p.id),
+            ),
+          );
+        for (const it of items) {
+          purchaseQty += it.qty;
+          const name = nameByOption.get(it.optionId) ?? "(ဖျက်ပြီး)";
+          const e = prodPurMap.get(name) ?? { qty: 0, cost: 0 };
+          e.qty += it.qty;
+          e.cost += it.qty * it.costPrice;
+          prodPurMap.set(name, e);
+        }
+      }
+      let saleQty = 0;
+      if (saleRows.length > 0) {
+        const sItems = await db
+          .select()
+          .from(schema.saleItems)
+          .where(
+            inArray(
+              schema.saleItems.saleId,
+              saleRows.map((s) => s.id),
+            ),
+          );
+        for (const it of sItems) saleQty += it.qty;
+      }
+
+      // ---- Purchase Payment Report ----
+      const ppRows = await db
+        .select()
+        .from(schema.purchasePayments)
+        .where(and(gte(schema.purchasePayments.paidAt, from), lt(schema.purchasePayments.paidAt, to)))
+        .orderBy(desc(schema.purchasePayments.paidAt), desc(schema.purchasePayments.id));
+      const spRows = await db
+        .select()
+        .from(schema.supplierPayments)
+        .where(and(gte(schema.supplierPayments.paidAt, from), lt(schema.supplierPayments.paidAt, to)))
+        .orderBy(desc(schema.supplierPayments.paidAt), desc(schema.supplierPayments.id));
+      const purById = new Map<number, typeof schema.purchases.$inferSelect>();
+      if (ppRows.length > 0) {
+        const ps = await db
+          .select()
+          .from(schema.purchases)
+          .where(
+            inArray(
+              schema.purchases.id,
+              [...new Set(ppRows.map((p) => p.purchaseId))],
+            ),
+          );
+        for (const p of ps) purById.set(p.id, p);
+      }
+      const supById = new Map<number, typeof schema.suppliers.$inferSelect>();
+      if (spRows.length > 0) {
+        const ss = await db
+          .select()
+          .from(schema.suppliers)
+          .where(
+            inArray(
+              schema.suppliers.id,
+              [...new Set(spRows.map((p) => p.supplierId))],
+            ),
+          );
+        for (const s of ss) supById.set(s.id, s);
+      }
+      const ppMethod = new Map<string, { amount: number; count: number }>();
+      const addMethod = (
+        m: Map<string, { amount: number; count: number }>,
+        method: string,
+        amount: number,
+      ) => {
+        const e = m.get(method) ?? { amount: 0, count: 0 };
+        e.amount += amount;
+        e.count += 1;
+        m.set(method, e);
+      };
+      let ppTotal = 0;
+      for (const p of ppRows) {
+        ppTotal += p.amount;
+        addMethod(ppMethod, p.method, p.amount);
+      }
+      for (const p of spRows) {
+        ppTotal += p.amount;
+        addMethod(ppMethod, p.method, p.amount);
+      }
+      const ppOut = [
+        ...ppRows.map((p) => {
+          const pur = purById.get(p.purchaseId);
+          return {
+            id: p.id,
+            kind: "purchase",
+            referenceNo: p.referenceNo,
+            purchaseRef: pur ? purchaseRefNo(p.purchaseId, pur.createdAt) : "",
+            party: pur?.supplier ?? "",
+            amount: p.amount,
+            method: p.method,
+            note: p.note,
+            paidAt: p.paidAt.toISOString(),
+          };
+        }),
+        ...spRows.map((p) => ({
+          id: p.id,
+          kind: "supplier",
+          referenceNo: "",
+          purchaseRef: "",
+          party: supById.get(p.supplierId)?.businessName ?? "",
+          amount: p.amount,
+          method: p.method,
+          note: p.note,
+          paidAt: p.paidAt.toISOString(),
+        })),
+      ]
+        .sort((a, b) => b.paidAt.localeCompare(a.paidAt))
+        .slice(0, 200);
+
+      // ---- Sell Payment Report ----
+      // Counter receipts: the net amount paid at sale time on each
+      // completed voucher in the period (credit sales paid 0 at the
+      // counter, so they only appear via their recorded due payments).
+      const sellMethod = new Map<string, { amount: number; count: number }>();
+      let sellTotal = 0;
+      let sellCount = 0;
+      const counterRows: {
+        id: number;
+        kind: string;
+        referenceNo: string;
+        voucherNo: string;
+        customerName: string;
+        amount: number;
+        method: string;
+        note: string;
+        paidAt: string;
+      }[] = [];
+      for (const s of saleRows) {
+        const net = Math.min(s.total, Math.max(0, s.amountPaid - s.changeGiven));
+        if (net <= 0 || s.paymentMethod === "credit") continue;
+        sellTotal += net;
+        sellCount += 1;
+        addMethod(sellMethod, s.paymentMethod, net);
+        counterRows.push({
+          id: s.id,
+          kind: "counter",
+          referenceNo: s.voucherNo,
+          voucherNo: s.voucherNo,
+          customerName: s.customerName,
+          amount: net,
+          method: s.paymentMethod,
+          note: "ရောင်းချိန်မှာ ပေးပြီး",
+          paidAt: s.createdAt.toISOString(),
+        });
+      }
+      const duePayRows = await db
+        .select()
+        .from(schema.salePayments)
+        .where(and(gte(schema.salePayments.paidAt, from), lt(schema.salePayments.paidAt, to)))
+        .orderBy(desc(schema.salePayments.paidAt), desc(schema.salePayments.id));
+      const saleById = new Map<number, typeof schema.sales.$inferSelect>();
+      if (duePayRows.length > 0) {
+        const ss = await db
+          .select()
+          .from(schema.sales)
+          .where(
+            inArray(
+              schema.sales.id,
+              [...new Set(duePayRows.map((p) => p.saleId))],
+            ),
+          );
+        for (const s of ss) saleById.set(s.id, s);
+      }
+      const dueOut: typeof counterRows = [];
+      for (const p of duePayRows) {
+        const s = saleById.get(p.saleId);
+        if (args.location && s && s.location !== args.location) continue;
+        sellTotal += p.amount;
+        sellCount += 1;
+        addMethod(sellMethod, p.method, p.amount);
+        dueOut.push({
+          id: p.id,
+          kind: "due",
+          referenceNo: p.referenceNo,
+          voucherNo: s?.voucherNo ?? "",
+          customerName: s?.customerName ?? "",
+          amount: p.amount,
+          method: p.method,
+          note: p.note,
+          paidAt: p.paidAt.toISOString(),
+        });
+      }
+      const sellOut = [...counterRows, ...dueOut]
+        .sort((a, b) => b.paidAt.localeCompare(a.paidAt))
+        .slice(0, 200);
+
+      // ---- Supplier & Customer Report ----
+      const supRows = await db
+        .select()
+        .from(schema.suppliers)
+        .orderBy(asc(schema.suppliers.businessName));
+      const suppliersOut = [];
+      let totalSupplierDue = 0;
+      for (const s of supRows) {
+        const money = await supplierMoney(ctx, s.id, s.openingBalance);
+        totalSupplierDue += money.due;
+        suppliersOut.push({
+          id: s.id,
+          businessName: s.businessName,
+          mobile: s.mobile,
+          totalPurchased: money.totalPurchased,
+          totalPaid: money.totalPaid,
+          due: money.due,
+          advance: money.advance,
+          purchaseCount: money.purchaseCount,
+        });
+      }
+      // Customer due is a CURRENT state over every completed voucher
+      // (location-filtered like the Home screen), not a period sum.
+      const dueConds = [eq(schema.sales.status, "completed")];
+      if (args.location) dueConds.push(eq(schema.sales.location, args.location));
+      const allSales = await db
+        .select()
+        .from(schema.sales)
+        .where(and(...dueConds));
+      const paidBySale = await salePaidMap(
+        ctx,
+        allSales.map((s) => s.id),
+      );
+      let totalCustomerDue = 0;
+      const dueByCustomer = new Map<number, number>();
+      for (const s of allSales) {
+        const paid =
+          Math.min(s.total, Math.max(0, s.amountPaid - s.changeGiven)) +
+          (paidBySale.get(s.id) ?? 0);
+        const due = Math.max(0, s.total - paid);
+        totalCustomerDue += due;
+        if (s.customerId && due > 0)
+          dueByCustomer.set(s.customerId, (dueByCustomer.get(s.customerId) ?? 0) + due);
+      }
+      const custRows = await db
+        .select()
+        .from(schema.customers)
+        .orderBy(desc(schema.customers.id))
+        .limit(200);
+      const customersOut = [];
+      for (const c of custRows) {
+        const agg = await db
+          .select({
+            spent: sql<number>`coalesce(sum(${schema.sales.total}), 0)`,
+            vouchers: sql<number>`count(*)`,
+          })
+          .from(schema.sales)
+          .where(
+            and(eq(schema.sales.customerId, c.id), eq(schema.sales.status, "completed")),
+          );
+        customersOut.push({
+          id: c.id,
+          name: c.name,
+          phone: c.phone,
+          totalSpent: agg[0]?.spent ?? 0,
+          vouchers: agg[0]?.vouchers ?? 0,
+          due: dueByCustomer.get(c.id) ?? 0,
+        });
+      }
+
+      // ---- Expense Report (all categories — future ones flow in;
+      // period membership by each row's effective expense date) ----
+      const expRows = (await db.select().from(schema.expenses))
+        .filter((e) => expenseInRange(e, from.getTime(), to.getTime()))
+        .sort((a, b) =>
+          expenseDay(a) === expenseDay(b)
+            ? b.id - a.id
+            : expenseDay(b).localeCompare(expenseDay(a)),
+        );
+      const expCat = new Map<string, { amount: number; count: number }>();
+      for (const e of expRows) addMethod(expCat, e.category, e.amount);
+      const transferRefById = new Map<number, string>();
+      const expTransferIds = [
+        ...new Set(expRows.map((e) => e.transferId).filter((x): x is number => x !== null)),
+      ];
+      if (expTransferIds.length > 0) {
+        const ts = await db
+          .select()
+          .from(schema.stockTransfers)
+          .where(inArray(schema.stockTransfers.id, expTransferIds));
+        for (const t of ts) transferRefById.set(t.id, t.referenceNo);
+      }
+
+      // ---- Activity Log (voucher activities in the period) ----
+      const actRows = await db
+        .select()
+        .from(schema.saleActivities)
+        .where(
+          and(
+            gte(schema.saleActivities.createdAt, from),
+            lt(schema.saleActivities.createdAt, to),
+          ),
+        )
+        .orderBy(desc(schema.saleActivities.id))
+        .limit(300);
+      const actSaleIds = [...new Set(actRows.map((a) => a.saleId))];
+      const actSaleById = new Map<number, typeof schema.sales.$inferSelect>();
+      if (actSaleIds.length > 0) {
+        const ss = await db
+          .select()
+          .from(schema.sales)
+          .where(inArray(schema.sales.id, actSaleIds));
+        for (const s of ss) actSaleById.set(s.id, s);
+      }
+      const activities = actRows
+        .filter((a) => {
+          if (!args.location) return true;
+          const s = actSaleById.get(a.saleId);
+          return s ? s.location === args.location : false;
+        })
+        .slice(0, 200)
+        .map((a) => ({
+          id: a.id,
+          saleId: a.saleId,
+          voucherNo: actSaleById.get(a.saleId)?.voucherNo ?? "",
+          customerName: actSaleById.get(a.saleId)?.customerName ?? "",
+          action: a.action,
+          byWhom: a.byWhom,
+          note: a.note,
+          statusFrom: a.statusFrom,
+          statusTo: a.statusTo,
+          createdAt: a.createdAt.toISOString(),
+        }));
+
+      return {
+        canViewProfit,
+        purchaseSale: {
+          purchaseTotal: purRows.reduce((s, p) => s + p.totalCost, 0),
+          purchaseCount: purRows.length,
+          purchaseQty,
+          saleTotal: saleRows.reduce((s, x) => s + x.total, 0),
+          saleVouchers: saleRows.length,
+          saleQty,
+          saleDiscount: saleRows.reduce((s, x) => s + x.discount, 0),
+        },
+        productPurchase: [...prodPurMap.entries()]
+          .sort((a, b) => b[1].qty - a[1].qty)
+          .slice(0, 100)
+          .map(([name, v]) => ({ name, qty: v.qty, cost: mask(v.cost) })),
+        purchasePayments: {
+          total: ppTotal,
+          count: ppRows.length + spRows.length,
+          byMethod: [...ppMethod.entries()].map(([method, v]) => ({ method, ...v })),
+          rows: ppOut,
+        },
+        sellPayments: {
+          total: sellTotal,
+          count: sellCount,
+          byMethod: [...sellMethod.entries()].map(([method, v]) => ({ method, ...v })),
+          rows: sellOut,
+        },
+        supplierCustomer: {
+          totalSupplierDue,
+          totalCustomerDue,
+          suppliers: suppliersOut,
+          customers: customersOut,
+        },
+        expenses: {
+          total: expRows.reduce((s, e) => s + e.amount, 0),
+          count: expRows.length,
+          byCategory: [...expCat.entries()].map(([category, v]) => ({ category, ...v })),
+          rows: expRows.slice(0, 200).map((e) => ({
+            id: e.id,
+            category: e.category,
+            amount: e.amount,
+            method: e.method,
+            date: expenseDay(e),
+            note: e.note,
+            transferRef: e.transferId ? (transferRefById.get(e.transferId) ?? "") : "",
+            createdAt: e.createdAt.toISOString(),
+          })),
+        },
+        activities,
+      };
+    },
+  }),
+
+  getDashboard: defineAction({
+    description:
+      "Today's counter summary: revenue split by sale location (retail / wholesale), gross profit, voucher count, plus low-stock / expiring / expired alert counts and the awaiting-approval transfer counts for the header (pendingTransferCount = Yangon transfers sitting Pending, pendingMlmTransferCount = MLM ones — the owner-approval queue, 2026-12-09). Profit is Admin-view only: it comes back null (with canViewProfit false) unless viewerAuth verifies as a staff user holding the Admin role.",
+    request: z.object({
+      fromMs: z.number().int().min(0),
+      toMs: z.number().int().min(0),
+      today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      viewerAuth,
+    }),
+    response: z.object({
+      revenue: z.number(),
+      retailRevenue: z.number(),
+      wholesaleRevenue: z.number(),
+      profit: z.number().nullable(),
+      canViewProfit: z.boolean(),
+      vouchers: z.number(),
+      lowStockCount: z.number(),
+      expiringSoonCount: z.number(),
+      expiredCount: z.number(),
+      pendingTransferCount: z.number(),
+      pendingMlmTransferCount: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select({
+          revenue: sql<number>`coalesce(sum(${schema.sales.total}), 0)`,
+          retailRevenue: sql<number>`coalesce(sum(case when ${schema.sales.location} = 'retail' then ${schema.sales.total} else 0 end), 0)`,
+          wholesaleRevenue: sql<number>`coalesce(sum(case when ${schema.sales.location} = 'wholesale' then ${schema.sales.total} else 0 end), 0)`,
+          profit: sql<number>`coalesce(sum(${schema.sales.profit}), 0)`,
+          vouchers: sql<number>`count(*)`,
+        })
+        .from(schema.sales)
+        .where(
+          and(
+            gte(schema.sales.createdAt, new Date(args.fromMs)),
+            lt(schema.sales.createdAt, new Date(args.toMs)),
+            eq(schema.sales.status, "completed"),
+          ),
+        );
+      const catalog = await loadCatalog(ctx);
+      const presence = await batchPresence(ctx);
+      let lowStockCount = 0;
+      for (const p of catalog) {
+        if (!p.active) continue;
+        for (const o of p.options)
+          if (
+            isLowAt(presence, o.id, "retail", o.stockRetail, p.lowStockThreshold) ||
+            isLowAt(presence, o.id, "wholesale", o.stockWholesale, p.lowStockThreshold)
+          )
+            lowStockCount += 1;
+      }
+      const live = await db
+        .select({
+          optionId: schema.batches.optionId,
+          expiryDate: schema.batches.expiryDate,
+          qty: schema.batches.qtyRemaining,
+        })
+        .from(schema.batches)
+        .where(sql`${schema.batches.qtyRemaining} > 0`);
+      const todayMs = new Date(`${args.today}T00:00:00`).getTime();
+      // Count OPTIONS needing attention (not units) so the header badge
+      // matches the low-stock option count it is summed with.
+      const expiringOptions = new Set<number>();
+      const expiredOptions = new Set<number>();
+      for (const b of live) {
+        if (!b.expiryDate) continue;
+        const days = Math.round(
+          (new Date(`${b.expiryDate}T00:00:00`).getTime() - todayMs) / 86400000,
+        );
+        if (days < 0) expiredOptions.add(b.optionId);
+        else if (days <= 90) expiringOptions.add(b.optionId);
+      }
+      const expiringSoonCount = expiringOptions.size;
+      const expiredCount = expiredOptions.size;
+      const canViewProfit = await viewerIsAdmin(ctx, args.viewerAuth);
+      // Awaiting-approval queue (owner-approval gate, 2026-12-09):
+      // Pending transfers, split the same way the lists are scoped —
+      // MLM-involving ones live in the MLM tab, the rest in Stock.
+      const mlmCode = await mlmLocationCode(ctx);
+      const pendingRows = await db
+        .select({
+          fromLocation: schema.stockTransfers.fromLocation,
+          toLocation: schema.stockTransfers.toLocation,
+        })
+        .from(schema.stockTransfers)
+        .where(eq(schema.stockTransfers.status, "pending"));
+      const pendingMlmTransferCount = pendingRows.filter(
+        (r) =>
+          mlmCode !== undefined &&
+          (r.fromLocation === mlmCode || r.toLocation === mlmCode),
+      ).length;
+      return {
+        revenue: rows[0]?.revenue ?? 0,
+        retailRevenue: rows[0]?.retailRevenue ?? 0,
+        wholesaleRevenue: rows[0]?.wholesaleRevenue ?? 0,
+        profit: canViewProfit ? (rows[0]?.profit ?? 0) : null,
+        canViewProfit,
+        vouchers: rows[0]?.vouchers ?? 0,
+        lowStockCount,
+        expiringSoonCount,
+        expiredCount,
+        pendingTransferCount: pendingRows.length - pendingMlmTransferCount,
+        pendingMlmTransferCount,
+      };
+    },
+  }),
+
+  getHomeSummary: defineAction({
+    description:
+      "Home screen summary (Pyae, 2026-12-01 — the UltimatePOS dashboard sample, trimmed): for the picked date range and optional sale location — total sales + voucher count, the period's expenses, and Net profit (gross profit at real batch cost minus the period's expenses). Plus the two CURRENT outstanding figures, which are states, not period sums: Customer Due (every completed voucher's unpaid remainder, location-filtered like the rest) and Purchase Due (every supplier's computed due plus the dues of purchases not linked to a supplier). Plus the chart series: the last 30 days starting at chartFromMs (the client's local start-of-day 29 days ago), one bucket per day with retail and wholesale revenue — always both locations, it is a comparison chart. Plus the Sales Current Financial Year series (Pyae, 2026-12-01 — added later so months can be compared): 12 month buckets for one calendar year, bounded by fyStartsMs (13 client-local month-start instants: Jan 1 of the picked year through Jan 1 of the next), retail and wholesale revenue per month — again always both locations and independent of the picked date range / location filter, so any past year can be viewed for comparison. Net profit is Admin-view only: null (with canViewProfit false) unless viewerAuth verifies as an Admin-role login; every other figure is operational and visible to staff.",
+    request: z.object({
+      fromMs: z.number().int().min(0),
+      toMs: z.number().int().min(0),
+      location: saleLocation.optional(),
+      chartFromMs: z.number().int().min(0),
+      fyStartsMs: z.array(z.number().int().min(0)).length(13),
+      viewerAuth,
+    }),
+    response: z.object({
+      totalSales: z.number(),
+      vouchers: z.number(),
+      netProfit: z.number().nullable(),
+      canViewProfit: z.boolean(),
+      customerDue: z.number(),
+      purchaseDue: z.number(),
+      expense: z.number(),
+      chart: z.array(
+        z.object({
+          offset: z.number(),
+          retail: z.number(),
+          wholesale: z.number(),
+        }),
+      ),
+      fyMonths: z.array(
+        z.object({
+          month: z.number(),
+          retail: z.number(),
+          wholesale: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const canViewProfit = await viewerIsAdmin(ctx, args.viewerAuth);
+
+      // Period figures: completed sales inside the range (+ location).
+      const conds = [
+        gte(schema.sales.createdAt, new Date(args.fromMs)),
+        lt(schema.sales.createdAt, new Date(args.toMs)),
+        eq(schema.sales.status, "completed"),
+      ];
+      if (args.location) conds.push(eq(schema.sales.location, args.location));
+      const rows = await db
+        .select()
+        .from(schema.sales)
+        .where(and(...conds));
+      let totalSales = 0;
+      let grossProfit = 0;
+      for (const s of rows) {
+        totalSales += s.total;
+        grossProfit += s.profit;
+      }
+      // Period expenses by EFFECTIVE date (entered expense_date;
+      // creation day for legacy auto rows) — same rule as the P&L.
+      const expRows = (await db.select().from(schema.expenses)).filter((e) =>
+        expenseInRange(e, args.fromMs, args.toMs),
+      );
+      const expense = expRows.reduce((sum, e) => sum + e.amount, 0);
+
+      // Customer Due: outstanding NOW on every completed voucher (the
+      // counter payment net of change, plus every recorded sale payment).
+      const dueConds = [eq(schema.sales.status, "completed")];
+      if (args.location)
+        dueConds.push(eq(schema.sales.location, args.location));
+      const allSales = await db
+        .select()
+        .from(schema.sales)
+        .where(and(...dueConds));
+      const paidMap = await salePaidMap(
+        ctx,
+        allSales.map((s) => s.id),
+      );
+      let customerDue = 0;
+      for (const s of allSales) {
+        const paid =
+          Math.max(0, s.amountPaid - s.changeGiven) + (paidMap.get(s.id) ?? 0);
+        customerDue += Math.max(0, s.total - paid);
+      }
+
+      // Purchase Due: every supplier's computed due (opening balance +
+      // linked purchases − all payments) plus the dues of purchases not
+      // linked to any supplier.
+      let purchaseDue = 0;
+      const sups = await db.select().from(schema.suppliers);
+      for (const sup of sups) {
+        const money = await supplierMoney(ctx, sup.id, sup.openingBalance);
+        purchaseDue += money.due;
+      }
+      const unlinked = await db
+        .select()
+        .from(schema.purchases)
+        .where(isNull(schema.purchases.supplierId));
+      const purPaid = await purchasePaidMap(
+        ctx,
+        unlinked.map((p) => p.id),
+      );
+      for (const p of unlinked)
+        purchaseDue += Math.max(0, p.totalCost - (purPaid.get(p.id) ?? 0));
+
+      // Chart: 30 day-buckets from chartFromMs, both sale locations.
+      const chartEndMs = args.chartFromMs + 30 * 86400000;
+      const chartRows = await db
+        .select()
+        .from(schema.sales)
+        .where(
+          and(
+            gte(schema.sales.createdAt, new Date(args.chartFromMs)),
+            lt(schema.sales.createdAt, new Date(chartEndMs)),
+            eq(schema.sales.status, "completed"),
+          ),
+        );
+      const chart = Array.from({ length: 30 }, (_, i) => ({
+        offset: i,
+        retail: 0,
+        wholesale: 0,
+      }));
+      for (const s of chartRows) {
+        const off = Math.floor(
+          (s.createdAt.getTime() - args.chartFromMs) / 86400000,
+        );
+        const bucket = chart[off];
+        if (!bucket) continue;
+        if (s.location === "retail") bucket.retail += s.total;
+        else if (s.location === "wholesale") bucket.wholesale += s.total;
+      }
+
+      // Financial Year chart: 12 month-buckets for the picked calendar
+      // year, bounded by the client's local month-start instants so
+      // the buckets match the viewer's calendar exactly. Both sale
+      // locations, like the 30-day chart — it is a comparison chart.
+      const fyFromMs = args.fyStartsMs[0] ?? 0;
+      const fyToMs = args.fyStartsMs[12] ?? fyFromMs;
+      const fyRows = await db
+        .select()
+        .from(schema.sales)
+        .where(
+          and(
+            gte(schema.sales.createdAt, new Date(fyFromMs)),
+            lt(schema.sales.createdAt, new Date(fyToMs)),
+            eq(schema.sales.status, "completed"),
+          ),
+        );
+      const fyMonths = Array.from({ length: 12 }, (_, i) => ({
+        month: i + 1,
+        retail: 0,
+        wholesale: 0,
+      }));
+      for (const s of fyRows) {
+        const t = s.createdAt.getTime();
+        let idx = -1;
+        for (let i = 0; i < 12; i++) {
+          const start = args.fyStartsMs[i] ?? 0;
+          const end = args.fyStartsMs[i + 1] ?? 0;
+          if (t >= start && t < end) {
+            idx = i;
+            break;
+          }
+        }
+        const bucket = idx >= 0 ? fyMonths[idx] : undefined;
+        if (!bucket) continue;
+        if (s.location === "retail") bucket.retail += s.total;
+        else if (s.location === "wholesale") bucket.wholesale += s.total;
+      }
+
+      return {
+        totalSales,
+        vouchers: rows.length,
+        netProfit: canViewProfit ? grossProfit - expense : null,
+        canViewProfit,
+        customerDue,
+        purchaseDue,
+        expense,
+        chart,
+        fyMonths,
+      };
+    },
+  }),
+
+  listCustomers: defineAction({
+    description: "Lists customers (name, phone + second phone, Facebook name, business name, email, delivery note, address) with their lifetime spend and profit, most recent first. Lifetime profit is Admin-view only: null (with canViewProfit false) unless viewerAuth verifies as an Admin-role login.",
+    request: z.object({
+      limit: z.number().int().positive().max(2000).default(100),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewProfit: z.boolean(),
+      customers: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          phone: z.string(),
+          secondPhone: z.string(),
+          facebookName: z.string(),
+          businessName: z.string(),
+          email: z.string(),
+          note: z.string(),
+          address: z.string(),
+          totalSpent: z.number(),
+          totalProfit: z.number().nullable(),
+          vouchers: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const canViewProfit = await viewerIsAdmin(ctx, args.viewerAuth);
+      const rows = await db
+        .select()
+        .from(schema.customers)
+        .orderBy(desc(schema.customers.id))
+        .limit(args.limit);
+      // One grouped aggregate for every customer (the import brings
+      // ~950 customers — a query per customer would crawl).
+      const aggRows = await db
+        .select({
+          customerId: schema.sales.customerId,
+          spent: sql<number>`coalesce(sum(${schema.sales.total}), 0)`,
+          profit: sql<number>`coalesce(sum(${schema.sales.profit}), 0)`,
+          vouchers: sql<number>`count(*)`,
+        })
+        .from(schema.sales)
+        .where(eq(schema.sales.status, "completed"))
+        .groupBy(schema.sales.customerId);
+      const aggByCustomer = new Map(
+        aggRows
+          .filter((r) => r.customerId !== null)
+          .map((r) => [r.customerId as number, r]),
+      );
+      const out = rows.map((c) => {
+        const agg = aggByCustomer.get(c.id);
+        return {
+          id: c.id,
+          name: c.name,
+          phone: c.phone,
+          secondPhone: c.secondPhone,
+          facebookName: c.facebookName,
+          businessName: c.businessName,
+          email: c.email,
+          note: c.note,
+          address: c.address,
+          totalSpent: agg?.spent ?? 0,
+          totalProfit: canViewProfit ? (agg?.profit ?? 0) : null,
+          vouchers: agg?.vouchers ?? 0,
+        };
+      });
+      return { canViewProfit, customers: out };
+    },
+  }),
+
+  addCustomer: defineAction({
+    description:
+      "Adds one customer (name + phone + delivery address — the quick-add from the Sell screen's + button and the Contacts → Customers add form; secondPhone / facebookName / businessName / email / note optional). The Facebook name is how Messenger customers are found in the inbox; it is NOT an identity key — the phone is, normalized to the website's 09... format, and if a customer with the same normalized phone (or second phone) already exists, that existing customer is returned instead of creating a duplicate (existing: true; a Facebook name passed here fills the record only when it has none). Permission-gated: the login in viewerAuth must hold customers.add (the Admin role always does).",
+    request: z.object({
+      name: z.string().trim().min(1).max(200),
+      phone: z.string().trim().max(50).default(""),
+      secondPhone: z.string().trim().max(50).default(""),
+      facebookName: z.string().trim().max(200).default(""),
+      businessName: z.string().trim().max(300).default(""),
+      email: z.string().trim().max(300).default(""),
+      note: z.string().trim().max(1000).default(""),
+      address: z.string().trim().max(1000).default(""),
+      viewerAuth,
+    }),
+    response: z.object({
+      existing: z.boolean(),
+      customer: z.object({
+        id: z.number(),
+        name: z.string(),
+        phone: z.string(),
+        secondPhone: z.string(),
+        facebookName: z.string(),
+        address: z.string(),
+      }),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "customers.add",
+        "Customer ထည့်ခွင့်",
+      );
+      const db = ctx.db<typeof schema>();
+      const phone = normalizePhone(args.phone);
+      const secondPhone = normalizePhone(args.secondPhone);
+      if (phone) {
+        const existing = await db
+          .select()
+          .from(schema.customers)
+          .where(
+            or(
+              eq(schema.customers.phone, phone),
+              eq(schema.customers.secondPhone, phone),
+            ),
+          )
+          .limit(1);
+        const found = existing[0];
+        if (found) {
+          // Same phone = same person: return the record, filling its
+          // Facebook name only when it has none yet.
+          let facebookName = found.facebookName;
+          if (!facebookName && args.facebookName && !isWalkInName(found.name)) {
+            facebookName = args.facebookName;
+            await db
+              .update(schema.customers)
+              .set({ facebookName })
+              .where(eq(schema.customers.id, found.id));
+            ctx.invalidateQueries();
+          }
+          return {
+            existing: true,
+            customer: {
+              id: found.id,
+              name: found.name,
+              phone: found.phone,
+              secondPhone: found.secondPhone,
+              facebookName,
+              address: found.address,
+            },
+          };
+        }
+      }
+      const ins = await db
+        .insert(schema.customers)
+        .values({
+          name: args.name,
+          phone,
+          secondPhone: secondPhone === phone ? "" : secondPhone,
+          facebookName: args.facebookName,
+          businessName: args.businessName,
+          email: args.email,
+          note: args.note,
+          address: args.address,
+        })
+        .returning({ id: schema.customers.id });
+      const id = ins[0]?.id;
+      if (!id) throw new Error("Customer ထည့်လို့ မရပါ — ပြန်စမ်းပါ");
+      ctx.invalidateQueries();
+      return {
+        existing: false,
+        customer: {
+          id,
+          name: args.name,
+          phone,
+          secondPhone: secondPhone === phone ? "" : secondPhone,
+          facebookName: args.facebookName,
+          address: args.address,
+        },
+      };
+    },
+  }),
+
+  updateCustomer: defineAction({
+    description:
+      "Edits one customer record (Contacts → Customers → Edit): name, phone, second phone, Facebook name (how Messenger customers are found in the inbox — not an identity key), business name, email, delivery note and address. Phones are normalized to the website's 09... format; a phone that already belongs to another customer is refused (phone is the identity key — merge by editing that record instead). The shared Walk-In record cannot be edited. Vouchers keep the Facebook name snapshotted at sale time — editing the record never rewrites old vouchers. Permission-gated: the login in viewerAuth must hold customers.edit (the Admin role always does).",
+    request: z.object({
+      id: z.number().int().positive(),
+      name: z.string().trim().min(1).max(200),
+      phone: z.string().trim().max(50).default(""),
+      secondPhone: z.string().trim().max(50).default(""),
+      facebookName: z.string().trim().max(200).default(""),
+      businessName: z.string().trim().max(300).default(""),
+      email: z.string().trim().max(300).default(""),
+      note: z.string().trim().max(1000).default(""),
+      address: z.string().trim().max(1000).default(""),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "customers.edit",
+        "Customer ပြင်ခွင့်",
+      );
+      const db = ctx.db<typeof schema>();
+      const [rec] = await db
+        .select()
+        .from(schema.customers)
+        .where(eq(schema.customers.id, args.id))
+        .limit(1);
+      if (!rec) throw new Error("Customer မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+      if (isWalkInName(rec.name) || rec.phone === WALK_IN_PHONE)
+        throw new Error(
+          "Walk-In customer ကို ပြင်လို့ မရပါ — ဆိုင်လာဝယ်သူအားလုံး သုံးတဲ့ မှတ်တမ်းပါ",
+        );
+      const phone = normalizePhone(args.phone);
+      const secondPhoneRaw = normalizePhone(args.secondPhone);
+      const secondPhone = secondPhoneRaw === phone ? "" : secondPhoneRaw;
+      // Phone is the identity key: neither number may belong to a
+      // different customer record.
+      for (const p of [phone, secondPhone]) {
+        if (!p) continue;
+        const clash = await db
+          .select()
+          .from(schema.customers)
+          .where(
+            or(
+              eq(schema.customers.phone, p),
+              eq(schema.customers.secondPhone, p),
+            ),
+          )
+          .limit(1);
+        const other = clash[0];
+        if (other && other.id !== args.id)
+          throw new Error(
+            `ဖုန်းနံပါတ် ${p} က ${other.name} ရဲ့ မှတ်တမ်းမှာ ရှိနေပြီးသားပါ — အဲ့ဒီ မှတ်တမ်းကိုပဲ ပြင်ပေးပါ`,
+          );
+      }
+      await db
+        .update(schema.customers)
+        .set({
+          name: args.name,
+          phone,
+          secondPhone,
+          facebookName: args.facebookName,
+          businessName: args.businessName,
+          email: args.email,
+          note: args.note,
+          address: args.address,
+        })
+        .where(eq(schema.customers.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  importCustomers: defineAction({
+    description:
+      "Imports customers from parsed spreadsheet rows (Contacts → Customers → Import; the old-POS Customers export). Each row carries name, phone (the raw Mobile cell — may hold two numbers separated by a comma), optional secondPhone, facebookName, businessName, email, address, addressDetail (old POS Custom Field 1) and note (Custom Field 2, the delivery note). Phones are normalized to the website's 09... format (959... → 09...) and rows are MERGED by normalized primary phone, keeping the most complete name/address, the first second phone and every distinct note. SKIP-WITH-REPORT, never all-or-nothing: footer/blank rows are skipped and listed, odd phones (not 09 + 7–9 digits, e.g. foreign numbers) import as-is and are listed under flagged. Total Sale Due is NOT imported — dues arrive with the voucher import. mode preview is a dry run returning the counts and lists; mode apply writes (new customers inserted, a phone already in the POS merges into that record filling blank fields). Permission-gated: the login in viewerAuth must hold customers.import (the Admin role always does).",
+    request: z.object({
+      mode: z.enum(["preview", "apply"]),
+      rows: z
+        .array(
+          z.object({
+            name: z.string().trim().max(300).default(""),
+            phone: z.string().trim().max(100).default(""),
+            secondPhone: z.string().trim().max(100).default(""),
+            facebookName: z.string().trim().max(200).default(""),
+            businessName: z.string().trim().max(300).default(""),
+            email: z.string().trim().max(300).default(""),
+            address: z.string().trim().max(1000).default(""),
+            addressDetail: z.string().trim().max(1000).default(""),
+            note: z.string().trim().max(1000).default(""),
+          }),
+        )
+        .max(5000),
+      viewerAuth,
+    }),
+    response: z.object({
+      mode: z.enum(["preview", "apply"]),
+      totalRows: z.number(),
+      validRows: z.number(),
+      uniqueCustomers: z.number(),
+      newCustomers: z.number(),
+      existingCustomers: z.number(),
+      mergedDuplicateRows: z.number(),
+      skippedRows: z.number(),
+      flaggedCount: z.number(),
+      flaggedSecondCount: z.number(),
+      withSecondPhone: z.number(),
+      withBusinessName: z.number(),
+      withNote: z.number(),
+      withEmail: z.number(),
+      importedCustomers: z.number(),
+      updatedCustomers: z.number(),
+      skipped: z.array(
+        z.object({
+          rowNo: z.number(),
+          name: z.string(),
+          phone: z.string(),
+          reason: z.string(),
+        }),
+      ),
+      flagged: z.array(
+        z.object({
+          name: z.string(),
+          phone: z.string(),
+          field: z.string(),
+          reason: z.string(),
+        }),
+      ),
+      duplicateGroups: z.array(
+        z.object({ name: z.string(), phone: z.string(), rows: z.number() }),
+      ),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "customers.import",
+        "Customer Import လုပ်ခွင့်",
+      );
+      const db = ctx.db<typeof schema>();
+      const plan = planCustomerImport(args.rows);
+      // Who is already in the POS? Match the merged primary phone
+      // against stored phones AND second phones, normalized both ways
+      // (a record typed in as 959... still matches its 09... import).
+      const existingRows = await db.select().from(schema.customers);
+      const existingByPhone = new Map<string, (typeof existingRows)[number]>();
+      for (const c of existingRows) {
+        for (const p of [normalizePhone(c.phone), normalizePhone(c.secondPhone)]) {
+          if (p && !existingByPhone.has(p)) existingByPhone.set(p, c);
+        }
+      }
+      let newCustomers = 0;
+      let existingCustomers = 0;
+      for (const m of plan.merged) {
+        if (existingByPhone.has(m.phone)) existingCustomers++;
+        else newCustomers++;
+      }
+
+      let importedCustomers = 0;
+      let updatedCustomers = 0;
+      if (args.mode === "apply") {
+        const statements: BatchItem<"pg">[] = [];
+        for (const m of plan.merged) {
+          const existing = existingByPhone.get(m.phone);
+          if (!existing) {
+            importedCustomers++;
+            statements.push(
+              db.insert(schema.customers).values({
+                name: m.name,
+                phone: m.phone,
+                secondPhone: m.secondPhone,
+                facebookName: m.facebookName,
+                businessName: m.businessName,
+                email: m.email,
+                note: m.note,
+                address: m.address,
+              }),
+            );
+          } else {
+            // Merge into the record already here: fill blanks from the
+            // import, keep what staff already typed, append a delivery
+            // note only when it is not already there, and store the
+            // phone normalized.
+            updatedCustomers++;
+            const note =
+              m.note && !existing.note.includes(m.note)
+                ? existing.note
+                  ? `${existing.note} · ${m.note}`
+                  : m.note
+                : existing.note;
+            statements.push(
+              db
+                .update(schema.customers)
+                .set({
+                  phone:
+                    normalizePhone(existing.phone) === m.phone
+                      ? m.phone
+                      : existing.phone,
+                  secondPhone:
+                    existing.secondPhone ||
+                    (m.secondPhone && m.secondPhone !== existing.phone
+                      ? m.secondPhone
+                      : existing.secondPhone),
+                  facebookName: existing.facebookName || m.facebookName,
+                  businessName: existing.businessName || m.businessName,
+                  email: existing.email || m.email,
+                  note,
+                  address: existing.address || m.address,
+                })
+                .where(eq(schema.customers.id, existing.id)),
+            );
+          }
+        }
+        // Chunked batch writes (947 inserts in one batch is a lot for
+        // one statement list).
+        for (let i = 0; i < statements.length; i += 200) {
+          const chunk = statements.slice(i, i + 200);
+          const [first, ...rest] = chunk;
+          if (first) await db.batch([first, ...rest]);
+        }
+      }
+
+      return {
+        mode: args.mode,
+        totalRows: args.rows.length,
+        validRows: plan.validRows,
+        uniqueCustomers: plan.merged.length,
+        newCustomers,
+        existingCustomers,
+        mergedDuplicateRows: plan.validRows - plan.merged.length,
+        skippedRows: plan.skipped.length,
+        flaggedCount: plan.flagged.filter((f) => f.field === "phone").length,
+        flaggedSecondCount: plan.flagged.filter((f) => f.field === "secondPhone")
+          .length,
+        withSecondPhone: plan.merged.filter((m) => m.secondPhone).length,
+        withBusinessName: plan.merged.filter((m) => m.businessName).length,
+        withNote: plan.merged.filter((m) => m.note).length,
+        withEmail: plan.merged.filter((m) => m.email).length,
+        importedCustomers,
+        updatedCustomers,
+        skipped: plan.skipped,
+        flagged: plan.flagged,
+        duplicateGroups: plan.duplicateGroups,
+      };
+    },
+  }),
+
+  listSuppliers: defineAction({
+    description:
+      "Lists all suppliers (Contacts) with contact info, payment accounts, brands supplied, and computed money: lifetime purchased, total paid, purchase due and advance balance (due = opening balance + linked purchases − payments, never a stored total).",
+    request: z.object({}),
+    response: z.object({ suppliers: z.array(supplierOut) }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.suppliers)
+        .orderBy(asc(schema.suppliers.businessName));
+      const out = [];
+      for (const s of rows) out.push(await toSupplierOut(ctx, s));
+      return { suppliers: out };
+    },
+  }),
+
+  saveSupplier: defineAction({
+    description:
+      "Creates a supplier or updates an existing one: business name (required, must be unique), contact person, mobile (required), optional email, address / city / country, pay term, opening balance, brands supplied, payment accounts to pay the supplier (bank + KBZPay / CB Pay / AYA Pay) and a note.",
+    request: z.object({
+      id: z.number().int().positive().optional(),
+      businessName: z.string().trim().min(1).max(200),
+      contactName: z.string().trim().max(200).default(""),
+      mobile: z.string().trim().min(3).max(30),
+      email: z.string().trim().max(200).optional(),
+      address: z.string().trim().max(500).default(""),
+      city: z.string().trim().max(100).default(""),
+      country: z.string().trim().max(100).default(""),
+      payTerm: z.string().trim().max(50).default("Cash"),
+      openingBalance: z.number().int().min(0).max(1000000000).default(0),
+      brands: z.string().trim().max(300).default(""),
+      bankName: z.string().trim().max(100).default(""),
+      bankAccountName: z.string().trim().max(200).default(""),
+      bankAccountNumber: z.string().trim().max(60).default(""),
+      kbzpayPhone: z.string().trim().max(30).default(""),
+      cbpayPhone: z.string().trim().max(30).default(""),
+      ayapayPhone: z.string().trim().max(30).default(""),
+      note: z.string().trim().max(1000).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const dup = await db
+        .select()
+        .from(schema.suppliers)
+        .where(eq(schema.suppliers.businessName, args.businessName))
+        .limit(1);
+      if (dup[0] && dup[0].id !== args.id)
+        throw new Error("ဒီ business name နဲ့ supplier ရှိပြီးသားပါ — တခြားနာမည် သုံးပါ");
+      const email = args.email && args.email.trim() !== "" ? args.email.trim() : null;
+      const base = {
+        businessName: args.businessName,
+        contactName: args.contactName,
+        mobile: args.mobile,
+        email,
+        address: args.address,
+        city: args.city,
+        country: args.country,
+        payTerm: args.payTerm,
+        openingBalance: args.openingBalance,
+        brands: args.brands,
+        bankName: args.bankName,
+        bankAccountName: args.bankAccountName,
+        bankAccountNumber: args.bankAccountNumber,
+        kbzpayPhone: args.kbzpayPhone,
+        cbpayPhone: args.cbpayPhone,
+        ayapayPhone: args.ayapayPhone,
+        note: args.note,
+        updatedAt: new Date(),
+      };
+      if (args.id) {
+        const existing = await db
+          .select()
+          .from(schema.suppliers)
+          .where(eq(schema.suppliers.id, args.id))
+          .limit(1);
+        if (!existing[0]) throw new Error("Supplier မတွေ့ပါ");
+        await db
+          .update(schema.suppliers)
+          .set(base)
+          .where(eq(schema.suppliers.id, args.id));
+        ctx.invalidateQueries();
+        return { id: args.id };
+      }
+      const ins = await db
+        .insert(schema.suppliers)
+        .values(base)
+        .returning({ id: schema.suppliers.id });
+      const id = ins[0]?.id;
+      if (!id) throw new Error("Supplier သိမ်းလို့ မရပါ");
+      ctx.invalidateQueries();
+      return { id };
+    },
+  }),
+
+  deleteSupplier: defineAction({
+    description:
+      "Deletes a supplier. Refused while any purchase is linked to the supplier (their purchase history and due must stay intact) — the error says how many purchases are linked.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<z.infer<typeof voidResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.suppliers)
+        .where(eq(schema.suppliers.id, args.id))
+        .limit(1);
+      if (!rows[0]) throw new Error("Supplier မတွေ့ပါ");
+      const linked = await db
+        .select({ c: sql<number>`count(*)` })
+        .from(schema.purchases)
+        .where(eq(schema.purchases.supplierId, args.id));
+      const count = linked[0]?.c ?? 0;
+      if (count > 0)
+        throw new Error(
+          `ဒီ supplier နဲ့ ချိတ်ထားတဲ့ ဝယ်ယူမှု ${count} ခု ရှိပါတယ် — ဝယ်ယူမှု မှတ်တမ်း ပျက်မှာမို့ ဖျက်လို့ မရပါ`,
+        );
+      await db
+        .delete(schema.supplierPayments)
+        .where(eq(schema.supplierPayments.supplierId, args.id));
+      await db.delete(schema.suppliers).where(eq(schema.suppliers.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  getSupplierDetail: defineAction({
+    description:
+      "Returns one supplier in full: contact info and payment accounts, the computed money summary (due, advance, opening balance, lifetime purchased, total paid), purchase history from this supplier, the products they have supplied (with quantities), and the payment history. The payment history merges supplier-level payments (purchaseReference null) with payments recorded against this supplier's individual purchases (purchaseReference set), newest first.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({
+      supplier: supplierOut,
+      purchases: z.array(
+        z.object({
+          id: z.number(),
+          location: z.string(),
+          totalCost: z.number(),
+          note: z.string(),
+          itemCount: z.number(),
+          createdAt: z.string(),
+        }),
+      ),
+      productsSupplied: z.array(
+        z.object({
+          productName: z.string(),
+          optionName: z.string(),
+          totalQty: z.number(),
+          totalCost: z.number(),
+        }),
+      ),
+      payments: z.array(
+        z.object({
+          id: z.number(),
+          amount: z.number(),
+          method: z.string(),
+          note: z.string(),
+          paidAt: z.string(),
+          purchaseReference: z.string().nullable(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.suppliers)
+        .where(eq(schema.suppliers.id, args.id))
+        .limit(1);
+      const s = rows[0];
+      if (!s) throw new Error("Supplier မတွေ့ပါ");
+      const supplier = await toSupplierOut(ctx, s);
+      const purRows = await db
+        .select()
+        .from(schema.purchases)
+        .where(eq(schema.purchases.supplierId, args.id))
+        .orderBy(desc(schema.purchases.id));
+      const purchases = [];
+      for (const p of purRows) {
+        const cnt = await db
+          .select({ c: sql<number>`coalesce(sum(${schema.purchaseItems.qty}), 0)` })
+          .from(schema.purchaseItems)
+          .where(eq(schema.purchaseItems.purchaseId, p.id));
+        purchases.push({
+          id: p.id,
+          location: p.location,
+          totalCost: p.totalCost,
+          note: p.note,
+          itemCount: cnt[0]?.c ?? 0,
+          createdAt: p.createdAt.toISOString(),
+        });
+      }
+      const catalog = await loadCatalog(ctx);
+      const nameByOption = new Map<number, { productName: string; optionName: string }>();
+      for (const p of catalog)
+        for (const o of p.options)
+          nameByOption.set(o.id, { productName: p.name, optionName: o.name });
+      const itemRows = await db
+        .select({
+          optionId: schema.purchaseItems.optionId,
+          qty: schema.purchaseItems.qty,
+          costPrice: schema.purchaseItems.costPrice,
+        })
+        .from(schema.purchaseItems)
+        .innerJoin(
+          schema.purchases,
+          eq(schema.purchaseItems.purchaseId, schema.purchases.id),
+        )
+        .where(eq(schema.purchases.supplierId, args.id));
+      const prodMap = new Map<
+        number,
+        { productName: string; optionName: string; totalQty: number; totalCost: number }
+      >();
+      for (const it of itemRows) {
+        const e = prodMap.get(it.optionId) ?? {
+          productName: nameByOption.get(it.optionId)?.productName ?? "(ဖျက်ပြီး)",
+          optionName: nameByOption.get(it.optionId)?.optionName ?? "",
+          totalQty: 0,
+          totalCost: 0,
+        };
+        e.totalQty += it.qty;
+        e.totalCost += it.qty * it.costPrice;
+        prodMap.set(it.optionId, e);
+      }
+      const payRows = await db
+        .select()
+        .from(schema.supplierPayments)
+        .where(eq(schema.supplierPayments.supplierId, args.id))
+        .orderBy(desc(schema.supplierPayments.paidAt), desc(schema.supplierPayments.id));
+      // Payments recorded against this supplier's individual purchases
+      // belong in the same history, tagged with their purchase ref.
+      const purPayRows = await db
+        .select({
+          p: schema.purchasePayments,
+          pur: schema.purchases,
+        })
+        .from(schema.purchasePayments)
+        .innerJoin(
+          schema.purchases,
+          eq(schema.purchasePayments.purchaseId, schema.purchases.id),
+        )
+        .where(eq(schema.purchases.supplierId, args.id));
+      const mergedPayments = [
+        ...payRows.map((p) => ({
+          id: p.id,
+          amount: p.amount,
+          method: p.method as string,
+          note: p.note,
+          paidAt: p.paidAt.toISOString(),
+          paidMs: p.paidAt.getTime(),
+          purchaseReference: null as string | null,
+        })),
+        ...purPayRows.map(({ p, pur }) => ({
+          id: p.id,
+          amount: p.amount,
+          method: p.method as string,
+          note: p.note,
+          paidAt: p.paidAt.toISOString(),
+          paidMs: p.paidAt.getTime(),
+          purchaseReference: purchaseRefNo(pur.id, pur.createdAt),
+        })),
+      ].sort((a, b) => b.paidMs - a.paidMs || b.id - a.id);
+      return {
+        supplier,
+        purchases,
+        productsSupplied: [...prodMap.values()].sort((a, b) => b.totalCost - a.totalCost),
+        payments: mergedPayments.map(({ paidMs: _paidMs, ...p }) => p),
+      };
+    },
+  }),
+
+  recordSupplierPayment: defineAction({
+    description:
+      "Records a payment made to a supplier (Pay Due): amount, method (cash / KBZPay / CB Pay / AYA Pay / bank) and the date paid. The payment ALLOCATES oldest-due first: the opening balance's unpaid remainder is covered first (that portion stays a supplier-level payment), then each portion becomes a per-purchase payment on the oldest purchase still due (so that purchase's own Paid/Due status moves too), and any remainder stays supplier-level as advance. Returns the first recorded payment's id plus the supplier's new due / advance. Permission-gated like the other payment actions: the login in viewerAuth must hold the suppliers.pay permission (the Admin role always does).",
+    request: z.object({
+      supplierId: z.number().int().positive(),
+      amount: z.number().int().positive().max(1000000000),
+      method: z.enum(["cash", "kbzpay", "cbpay", "ayapay", "bank"]).default("cash"),
+      note: z.string().trim().max(500).default(""),
+      paidAt: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional(),
+      viewerAuth,
+    }),
+    response: z.object({ id: z.number(), due: z.number(), advance: z.number() }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "suppliers.pay", "Supplier ငွေပေးခွင့်");
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.suppliers)
+        .where(eq(schema.suppliers.id, args.supplierId))
+        .limit(1);
+      const s = rows[0];
+      if (!s) throw new Error("Supplier မတွေ့ပါ");
+      const paidAt = args.paidAt ? new Date(`${args.paidAt}T12:00:00`) : new Date();
+      let remaining = args.amount;
+
+      // 1) Opening balance first — its unpaid part is whatever the
+      // supplier-level payments so far have not covered.
+      const supPaidRows = await db
+        .select({
+          total: sql<number>`coalesce(sum(${schema.supplierPayments.amount}), 0)`,
+        })
+        .from(schema.supplierPayments)
+        .where(eq(schema.supplierPayments.supplierId, args.supplierId));
+      const openingDue = Math.max(
+        0,
+        s.openingBalance - (supPaidRows[0]?.total ?? 0),
+      );
+      const openingPortion = Math.min(remaining, openingDue);
+      remaining -= openingPortion;
+
+      // 2) Then the oldest purchases still due, oldest first.
+      const purs = await db
+        .select()
+        .from(schema.purchases)
+        .where(eq(schema.purchases.supplierId, args.supplierId))
+        .orderBy(asc(schema.purchases.id));
+      const paidMap = await purchasePaidMap(
+        ctx,
+        purs.map((p) => p.id),
+      );
+      const allocations: { purchaseId: number; amount: number }[] = [];
+      for (const p of purs) {
+        if (remaining <= 0) break;
+        const due = p.totalCost - (paidMap.get(p.id) ?? 0);
+        if (due <= 0) continue;
+        const a = Math.min(remaining, due);
+        allocations.push({ purchaseId: p.id, amount: a });
+        remaining -= a;
+      }
+
+      // 3) Opening portion + any leftover (advance) stay supplier-level,
+      // as one supplier payment row.
+      const supplierPortion = openingPortion + remaining;
+      let firstId: number | null = null;
+      if (supplierPortion > 0) {
+        const ins = await db
+          .insert(schema.supplierPayments)
+          .values({
+            supplierId: args.supplierId,
+            amount: supplierPortion,
+            method: args.method,
+            note: args.note,
+            paidAt,
+          })
+          .returning({ id: schema.supplierPayments.id });
+        firstId = ins[0]?.id ?? null;
+      }
+      for (const a of allocations) {
+        const referenceNo = await nextPaymentRef(ctx, "purchase");
+        const ins = await db
+          .insert(schema.purchasePayments)
+          .values({
+            purchaseId: a.purchaseId,
+            amount: a.amount,
+            method: args.method,
+            note: args.note,
+            referenceNo,
+            paidAt,
+          })
+          .returning({ id: schema.purchasePayments.id });
+        if (firstId === null) firstId = ins[0]?.id ?? null;
+      }
+      if (firstId === null) throw new Error("ငွေပေးချေမှု သိမ်းလို့ မရပါ");
+      const money = await supplierMoney(ctx, args.supplierId, s.openingBalance);
+      ctx.invalidateQueries();
+      return { id: firstId, due: money.due, advance: money.advance };
+    },
+  }),
+
+  listPermissionSections: defineAction({
+    description:
+      "Returns the permission checklist definition (sections and keys with Burmese labels) that the role editor renders — the single source of truth for permission keys.",
+    request: z.object({}),
+    response: z.object({
+      sections: z.array(
+        z.object({
+          section: z.string(),
+          label: z.string(),
+          keys: z.array(z.object({ key: z.string(), label: z.string() })),
+        }),
+      ),
+    }),
+    async handler() {
+      return { sections: PERMISSION_SECTIONS };
+    },
+  }),
+
+  listRoles: defineAction({
+    description:
+      "Lists staff roles with their permission keys. On first use (empty roles table) seeds the starter roles — Admin (all permissions), Manager, Cashier, Stock Keeper, Wholesale Staff — modelled on the shop's current UltimatePOS Admin2 pattern (Admin2-style roles get stock reports but no profit/loss or user/role management).",
+    request: z.object({}),
+    response: z.object({ roles: z.array(roleOut) }),
+    async handler(ctx) {
+      await ensureSeedRoles(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.roles).orderBy(asc(schema.roles.id));
+      const counts = await db
+        .select({
+          roleId: schema.staffUsers.roleId,
+          c: sql<number>`count(*)`,
+        })
+        .from(schema.staffUsers)
+        .groupBy(schema.staffUsers.roleId);
+      const countByRole = new Map<number, number>();
+      for (const r of counts) if (r.roleId) countByRole.set(r.roleId, r.c);
+      return {
+        roles: rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          description: r.description,
+          permissions: parsePermissions(r.permissions),
+          userCount: countByRole.get(r.id) ?? 0,
+          isBuiltinAdmin: r.name === BUILTIN_ADMIN_NAME,
+          createdAt: r.createdAt.toISOString(),
+          updatedAt: r.updatedAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  saveRole: defineAction({
+    description:
+      "Creates a role or updates an existing one (name, description and the permission-key checklist). Role names must be unique; unknown permission keys are rejected.",
+    request: z.object({
+      id: z.number().int().positive().optional(),
+      name: z.string().trim().min(1).max(100),
+      description: z.string().trim().max(500).default(""),
+      permissions: z.array(z.string().max(60)).max(200).default([]),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeedRoles(ctx);
+      const perms = [...new Set(args.permissions)];
+      for (const p of perms)
+        if (!ALL_PERMISSION_KEYS.has(p)) throw new Error(`Permission မရှိပါ: ${p}`);
+      const dup = await db
+        .select()
+        .from(schema.roles)
+        .where(eq(schema.roles.name, args.name))
+        .limit(1);
+      if (dup[0] && dup[0].id !== args.id)
+        throw new Error("ဒီ role နာမည် ရှိပြီးသားပါ — တခြားနာမည် ရွေးပါ");
+      if (args.id) {
+        const existing = await db
+          .select()
+          .from(schema.roles)
+          .where(eq(schema.roles.id, args.id))
+          .limit(1);
+        if (!existing[0]) throw new Error("Role မတွေ့ပါ");
+        if (existing[0].name === BUILTIN_ADMIN_NAME && args.name !== BUILTIN_ADMIN_NAME)
+          throw new Error("Admin role နာမည် ပြောင်းလို့ မရပါ");
+        await db
+          .update(schema.roles)
+          .set({
+            name: args.name,
+            description: args.description,
+            permissions: JSON.stringify(perms),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.roles.id, args.id));
+        ctx.invalidateQueries();
+        return { id: args.id };
+      }
+      const ins = await db
+        .insert(schema.roles)
+        .values({
+          name: args.name,
+          description: args.description,
+          permissions: JSON.stringify(perms),
+        })
+        .returning({ id: schema.roles.id });
+      const id = ins[0]?.id;
+      if (!id) throw new Error("Role သိမ်းလို့ မရပါ");
+      ctx.invalidateQueries();
+      return { id };
+    },
+  }),
+
+  deleteRole: defineAction({
+    description:
+      "Deletes a role. Refused for the built-in Admin role and for any role that still has staff users assigned — reassign those users first.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<z.infer<typeof voidResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.roles)
+        .where(eq(schema.roles.id, args.id))
+        .limit(1);
+      const role = rows[0];
+      if (!role) throw new Error("Role မတွေ့ပါ");
+      if (role.name === BUILTIN_ADMIN_NAME)
+        throw new Error("Admin role ကို ဖျက်လို့ မရပါ");
+      const assigned = await db
+        .select({ c: sql<number>`count(*)` })
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.roleId, args.id));
+      if ((assigned[0]?.c ?? 0) > 0)
+        throw new Error(
+          `ဒီ role သုံးနေတဲ့ user ${assigned[0]?.c} ယောက် ရှိသေးတယ် — အရင် role ပြောင်းပေးပြီးမှ ဖျက်ပါ`,
+        );
+      await db.delete(schema.roles).where(eq(schema.roles.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  listUsers: defineAction({
+    description:
+      "Lists staff users (name, phone login ID, optional email, role, access locations, primary location, login/active flags, whether a password/PIN is set, salary and payment details). Password and PIN hashes are never returned.",
+    request: z.object({}),
+    response: z.object({ users: z.array(staffUserOut) }),
+    async handler(ctx) {
+      await ensureSeedRoles(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.staffUsers)
+        .orderBy(asc(schema.staffUsers.name));
+      const roleRows = await db.select().from(schema.roles);
+      const roleName = new Map(roleRows.map((r) => [r.id, r.name]));
+      return {
+        users: rows.map((u) => ({
+          id: u.id,
+          name: u.name,
+          phone: u.phone,
+          email: u.email,
+          roleId: u.roleId,
+          roleName: u.roleId ? (roleName.get(u.roleId) ?? "") : "",
+          accessLocations: parseLocations(u.accessLocations),
+          primaryLocation: u.primaryLocation,
+          allowLogin: u.allowLogin,
+          isActive: u.isActive,
+          hasPassword: u.passwordHash !== null && u.passwordHash !== "",
+          hasPin: u.pinHash !== null && u.pinHash !== "",
+          basicSalary: u.basicSalary,
+          joinDate: u.joinDate,
+          bankName: u.bankName,
+          bankAccountName: u.bankAccountName,
+          bankAccountNumber: u.bankAccountNumber,
+          kbzpayPhone: u.kbzpayPhone,
+          cbpayPhone: u.cbpayPhone,
+          ayapayPhone: u.ayapayPhone,
+          createdAt: u.createdAt.toISOString(),
+          updatedAt: u.updatedAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  saveUser: defineAction({
+    description:
+      "Creates a staff user or updates an existing one. Phone is the unique login ID; email is optional. Password and PIN are optional when editing (blank keeps the existing one); a PIN must be exactly 4 digits. Password and PIN are stored only as PBKDF2-SHA256 salted hashes. No sales section (max discount / commission) — deferred by request.",
+    request: z.object({
+      id: z.number().int().positive().optional(),
+      name: z.string().trim().min(1).max(200),
+      phone: z.string().trim().min(3).max(30),
+      email: z.string().trim().max(200).optional(),
+      password: z.string().min(4).max(100).optional(),
+      pin: z
+        .string()
+        .regex(/^\d{4}$/, "PIN က ဂဏန်း 4 လုံး အတိအကျ ဖြစ်ရပါမယ်")
+        .optional(),
+      roleId: z.number().int().positive(),
+      accessLocations: z.array(stockLocation).max(50).default([]),
+      primaryLocation: stockLocation.default("retail"),
+      allowLogin: z.boolean().default(true),
+      isActive: z.boolean().default(true),
+      basicSalary: z.number().int().min(0).max(1000000000).nullable().optional(),
+      joinDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .nullable()
+        .optional(),
+      bankName: z.string().trim().max(100).default(""),
+      bankAccountName: z.string().trim().max(200).default(""),
+      bankAccountNumber: z.string().trim().max(60).default(""),
+      kbzpayPhone: z.string().trim().max(30).default(""),
+      cbpayPhone: z.string().trim().max(30).default(""),
+      ayapayPhone: z.string().trim().max(30).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeedRoles(ctx);
+      const role = await db
+        .select()
+        .from(schema.roles)
+        .where(eq(schema.roles.id, args.roleId))
+        .limit(1);
+      if (!role[0]) throw new Error("Role မတွေ့ပါ — role အရင် ရွေးပါ");
+      // Access / primary locations must be registered locations.
+      const knownCodes = new Set((await ensureLocations(ctx)).map((l) => l.code));
+      for (const code of [...args.accessLocations, args.primaryLocation])
+        if (!knownCodes.has(code))
+          throw new Error(`နေရာ "${code}" မရှိပါ — Settings → Business Locations မှာ အရင် ထည့်ပါ`);
+      const dup = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.phone, args.phone))
+        .limit(1);
+      if (dup[0] && dup[0].id !== args.id)
+        throw new Error("ဒီဖုန်းနံပါတ်နဲ့ user ရှိပြီးသားပါ — ဖုန်းက login ID မို့ ထပ်လို့ မရပါ");
+      const email =
+        args.email && args.email.trim() !== "" ? args.email.trim() : null;
+      const base = {
+        name: args.name,
+        phone: args.phone,
+        email,
+        roleId: args.roleId,
+        accessLocations: JSON.stringify([...new Set(args.accessLocations)]),
+        primaryLocation: args.primaryLocation,
+        allowLogin: args.allowLogin,
+        isActive: args.isActive,
+        basicSalary: args.basicSalary ?? null,
+        joinDate: args.joinDate ?? null,
+        bankName: args.bankName,
+        bankAccountName: args.bankAccountName,
+        bankAccountNumber: args.bankAccountNumber,
+        kbzpayPhone: args.kbzpayPhone,
+        cbpayPhone: args.cbpayPhone,
+        ayapayPhone: args.ayapayPhone,
+        updatedAt: new Date(),
+      };
+      if (args.id) {
+        const existing = await db
+          .select()
+          .from(schema.staffUsers)
+          .where(eq(schema.staffUsers.id, args.id))
+          .limit(1);
+        if (!existing[0]) throw new Error("User မတွေ့ပါ");
+        const patch: Partial<typeof base> & {
+          passwordHash?: string;
+          pinHash?: string;
+        } = { ...base };
+        if (args.password) patch.passwordHash = await hashSecret(args.password);
+        if (args.pin) patch.pinHash = await hashSecret(args.pin);
+        await db
+          .update(schema.staffUsers)
+          .set(patch)
+          .where(eq(schema.staffUsers.id, args.id));
+        ctx.invalidateQueries();
+        return { id: args.id };
+      }
+      const ins = await db
+        .insert(schema.staffUsers)
+        .values({
+          ...base,
+          passwordHash: args.password ? await hashSecret(args.password) : null,
+          pinHash: args.pin ? await hashSecret(args.pin) : null,
+        })
+        .returning({ id: schema.staffUsers.id });
+      const id = ins[0]?.id;
+      if (!id) throw new Error("User သိမ်းလို့ မရပါ");
+      ctx.invalidateQueries();
+      return { id };
+    },
+  }),
+
+  setUserActive: defineAction({
+    description:
+      "Activates or deactivates a staff user. Deactivating also blocks login and PIN entry; the record (and its salary/payment details) is kept.",
+    request: z.object({
+      id: z.number().int().positive(),
+      isActive: z.boolean(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<z.infer<typeof voidResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.id, args.id))
+        .limit(1);
+      if (!rows[0]) throw new Error("User မတွေ့ပါ");
+      await db
+        .update(schema.staffUsers)
+        .set({ isActive: args.isActive, updatedAt: new Date() })
+        .where(eq(schema.staffUsers.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deleteUser: defineAction({
+    description:
+      "Removes a staff user by deactivating them (soft delete): isActive off and login blocked, record kept so history and salary records stay intact.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<z.infer<typeof voidResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.id, args.id))
+        .limit(1);
+      if (!rows[0]) throw new Error("User မတွေ့ပါ");
+      await db
+        .update(schema.staffUsers)
+        .set({ isActive: false, allowLogin: false, updatedAt: new Date() })
+        .where(eq(schema.staffUsers.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  verifyPin: defineAction({
+    description:
+      "The POS login check (PIN form): verifies a staff user's 4-digit PIN by phone number and returns the user summary plus their role's permissions (never any hash). The client keeps the returned user + the entered credentials as its login session and sends the credentials as viewerAuth on later calls, where the server re-verifies them; the Users screen's test panel uses the same check.",
+    request: z.object({
+      phone: z.string().trim().min(3).max(30),
+      pin: z.string().regex(/^\d{4}$/, "PIN က ဂဏန်း 4 လုံး အတိအကျ ဖြစ်ရပါမယ်"),
+    }),
+    response: authResult,
+    async handler(ctx, args): Promise<z.infer<typeof authResult>> {
+      const db = ctx.db<typeof schema>();
+      const fail = (message: string): z.infer<typeof authResult> => ({
+        ok: false,
+        message,
+        user: null,
+      });
+      const rows = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.phone, args.phone))
+        .limit(1);
+      const u = rows[0];
+      if (!u) return fail("ဒီဖုန်းနံပါတ်နဲ့ user မရှိပါ");
+      if (!u.isActive) return fail("ဒီ user ကို ပိတ်ထားပါတယ် — Admin ကို ပြောပါ");
+      if (!u.allowLogin) return fail("ဒီ user က login ဝင်ခွင့် မရှိပါ");
+      if (!u.pinHash) return fail("ဒီ user အတွက် PIN မသတ်မှတ်ရသေးပါ");
+      const okPin = await verifySecret(args.pin, u.pinHash);
+      if (!okPin) return fail("PIN မှားနေပါတယ် — ပြန်စစ်ပြီး ထပ်ရိုက်ပါ");
+      const role = u.roleId
+        ? (await db.select().from(schema.roles).where(eq(schema.roles.id, u.roleId)).limit(1))[0]
+        : undefined;
+      return {
+        ok: true,
+        message: "PIN မှန်ပါတယ်",
+        user: {
+          id: u.id,
+          name: u.name,
+          phone: u.phone,
+          roleId: u.roleId,
+          roleName: role?.name ?? "",
+          // The built-in Admin role effectively holds EVERY permission
+          // key, including keys added after the role was seeded.
+          permissions: role
+            ? role.name === BUILTIN_ADMIN_NAME
+              ? [...ALL_PERMISSION_KEYS]
+              : parsePermissions(role.permissions)
+            : [],
+          accessLocations: parseLocations(u.accessLocations),
+          primaryLocation: u.primaryLocation,
+        },
+      };
+    },
+  }),
+
+  verifyLogin: defineAction({
+    description:
+      "The POS login check (password form): verifies a staff user's password by phone number and returns the user summary plus their role's permissions (never any hash). The client keeps the returned user + the entered credentials as its login session and sends the credentials as viewerAuth on later calls, where the server re-verifies them.",
+    request: z.object({
+      phone: z.string().trim().min(3).max(30),
+      password: z.string().min(1).max(100),
+    }),
+    response: authResult,
+    async handler(ctx, args): Promise<z.infer<typeof authResult>> {
+      const db = ctx.db<typeof schema>();
+      const fail = (message: string): z.infer<typeof authResult> => ({
+        ok: false,
+        message,
+        user: null,
+      });
+      const rows = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.phone, args.phone))
+        .limit(1);
+      const u = rows[0];
+      if (!u) return fail("ဒီဖုန်းနံပါတ်နဲ့ user မရှိပါ");
+      if (!u.isActive) return fail("ဒီ user ကို ပိတ်ထားပါတယ် — Admin ကို ပြောပါ");
+      if (!u.allowLogin) return fail("ဒီ user က login ဝင်ခွင့် မရှိပါ");
+      if (!u.passwordHash) return fail("ဒီ user အတွက် password မသတ်မှတ်ရသေးပါ");
+      const okPw = await verifySecret(args.password, u.passwordHash);
+      if (!okPw) return fail("Password မှားနေပါတယ် — ပြန်စစ်ပြီး ထပ်ရိုက်ပါ");
+      const role = u.roleId
+        ? (await db.select().from(schema.roles).where(eq(schema.roles.id, u.roleId)).limit(1))[0]
+        : undefined;
+      return {
+        ok: true,
+        message: "Login မှန်ပါတယ်",
+        user: {
+          id: u.id,
+          name: u.name,
+          phone: u.phone,
+          roleId: u.roleId,
+          roleName: role?.name ?? "",
+          permissions: role
+            ? role.name === BUILTIN_ADMIN_NAME
+              ? [...ALL_PERMISSION_KEYS]
+              : parsePermissions(role.permissions)
+            : [],
+          accessLocations: parseLocations(u.accessLocations),
+          primaryLocation: u.primaryLocation,
+        },
+      };
+    },
+  }),
+
+  // ---------- stationery control actions (Pyae, 2026-12-02) ----------
+
+  listStationeryItems: defineAction({
+    description:
+      "The Stationery section's item list: every stationery item (own tables — never selling products) with its live stock in the dedicated Stationery store, reorder level, low-stock flag (stock ≤ reorder level), track mode (issue = record every issue-out; count = monthly-count consumable), category, the item's editable purchase price (ဝယ်ဈေး) and its attached voucher photo URL when one is set. Opening the section seeds the 69-item starter catalog from Pyae's list ONCE when the table is empty (SKUs STN-0001..STN-0069 with their opening stock). Batch costs / stock values are Admin-view only (null for staff logins); also returns which stationery writes this login may do (issue / purchase / adjust / manage permission keys).",
+    request: z.object({ viewerAuth }),
+    response: z.object({
+      canViewCost: z.boolean(),
+      canIssue: z.boolean(),
+      canPurchase: z.boolean(),
+      canAdjust: z.boolean(),
+      canManage: z.boolean(),
+      lowStockCount: z.number(),
+      totalStockValue: z.number().nullable(),
+      categories: z.array(z.string()),
+      items: z.array(stationeryItemOut),
+    }),
+    async handler(ctx, args) {
+      await ensureStationerySeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
+      const rows = await db
+        .select()
+        .from(schema.stationeryItems)
+        .orderBy(asc(schema.stationeryItems.sku));
+      const stockMap = await stationeryStockMap(ctx);
+      let lowStockCount = 0;
+      let totalStockValue = 0;
+      const items = await Promise.all(
+        rows.map(async (it) => {
+          const s = stockMap.get(it.id) ?? { stock: 0, lastCost: 0, stockValue: 0 };
+          const lowStock = s.stock <= it.reorderLevel;
+          if (lowStock && it.active) lowStockCount += 1;
+          totalStockValue += s.stockValue;
+          return {
+            id: it.id,
+            sku: it.sku,
+            name: it.name,
+            category: it.category,
+            unit: it.unit,
+            reorderLevel: it.reorderLevel,
+            trackMode: it.trackMode,
+            active: it.active,
+            stock: s.stock,
+            lowStock,
+            lastCost: canViewCost ? s.lastCost : null,
+            stockValue: canViewCost ? s.stockValue : null,
+            purchasePrice: it.purchasePrice,
+            imageUrl: it.imageBlobKey ? await ctx.blobs.getUrl(it.imageBlobKey) : null,
+          };
+        }),
+      );
+      return {
+        canViewCost,
+        canIssue: await viewerHasPermission(ctx, args.viewerAuth, "stationery.issue"),
+        canPurchase: await viewerHasPermission(ctx, args.viewerAuth, "stationery.purchase"),
+        canAdjust: await viewerHasPermission(ctx, args.viewerAuth, "stationery.adjust"),
+        canManage: await viewerHasPermission(ctx, args.viewerAuth, "stationery.manage"),
+        lowStockCount,
+        totalStockValue: canViewCost ? totalStockValue : null,
+        categories: [...schema.STATIONERY_CATEGORIES],
+        items,
+      };
+    },
+  }),
+
+  saveStationeryItem: defineAction({
+    description:
+      "Adds a new stationery item (SKU auto-generated as the next STN-#### number) or edits an existing one (name / category / unit / reorder level / track mode / active / purchase price ဝယ်ဈေး). The purchase price is editable per item (Pyae, 2026-12-02 — the 69 opening items start at 0 because his list had no prices); saving a price also writes it onto the item's opening batches (purchase_id NULL) so issue-outs out of opening stock post their Expense at that price. Omitting purchasePrice on an edit keeps the stored price; batches bought later keep their own per-purchase cost. The voucher photo is set separately via setStationeryItemImage. Permission-gated: stationery.manage. Stationery items live only in the stationery tables — they can never be sold, so there is no selling price here.",
+    request: z.object({
+      id: z.number().int().positive().optional(),
+      name: z.string().trim().min(1).max(200),
+      category: z.string().trim().min(1).max(60),
+      unit: z.string().trim().min(1).max(20).default("Pcs"),
+      reorderLevel: z.number().int().min(0).max(100000),
+      trackMode: z.enum(["issue", "count"]),
+      purchasePrice: z.number().int().min(0).max(100000000).optional(),
+      active: z.boolean().default(true),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), itemId: z.number(), sku: z.string() }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; itemId: number; sku: string }> {
+      await requirePermission(ctx, args.viewerAuth, "stationery.manage", "Stationery ပစ္စည်း ထည့်/ပြင်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      if (args.id !== undefined) {
+        const [row] = await db
+          .select()
+          .from(schema.stationeryItems)
+          .where(eq(schema.stationeryItems.id, args.id))
+          .limit(1);
+        if (!row) throw new Error("Stationery ပစ္စည်း မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+        const purchasePrice = args.purchasePrice ?? row.purchasePrice;
+        await db
+          .update(schema.stationeryItems)
+          .set({
+            name: args.name,
+            category: args.category,
+            unit: args.unit,
+            reorderLevel: args.reorderLevel,
+            trackMode: args.trackMode,
+            purchasePrice,
+            active: args.active,
+          })
+          .where(eq(schema.stationeryItems.id, args.id));
+        // A (re)set purchase price values the item's opening stock:
+        // opening batches (no purchase behind them) take the price so
+        // issue-outs out of them post Expense at it. Purchased batches
+        // keep the cost they were actually bought at.
+        if (args.purchasePrice !== undefined && args.purchasePrice !== row.purchasePrice) {
+          await db
+            .update(schema.stationeryBatches)
+            .set({ costPrice: args.purchasePrice })
+            .where(
+              and(
+                eq(schema.stationeryBatches.itemId, args.id),
+                isNull(schema.stationeryBatches.purchaseId),
+              ),
+            );
+        }
+        ctx.invalidateQueries();
+        return { ok: true as const, itemId: row.id, sku: row.sku };
+      }
+      const all = await db.select({ sku: schema.stationeryItems.sku }).from(schema.stationeryItems);
+      let maxN = 0;
+      for (const r of all) {
+        const m = /^STN-(\d+)$/.exec(r.sku);
+        if (m) maxN = Math.max(maxN, Number(m[1]));
+      }
+      const sku = `STN-${String(maxN + 1).padStart(4, "0")}`;
+      const [row] = await db
+        .insert(schema.stationeryItems)
+        .values({
+          sku,
+          name: args.name,
+          category: args.category,
+          unit: args.unit,
+          reorderLevel: args.reorderLevel,
+          trackMode: args.trackMode,
+          purchasePrice: args.purchasePrice ?? 0,
+          active: args.active,
+        })
+        .returning({ id: schema.stationeryItems.id });
+      if (!row) throw new Error("Stationery ပစ္စည်း သိမ်းလို့ မရပါ — ပြန်ကြိုးစားပါ");
+      ctx.invalidateQueries();
+      return { ok: true as const, itemId: row.id, sku };
+    },
+  }),
+
+  setStationeryItemImage: defineAction({
+    description:
+      "Sets or clears the voucher / receipt photo attached to one stationery item (Pyae, 2026-12-02). The client sends the picked photo as base64 (JPEG/PNG only — snapped with the camera or picked from the gallery); the bytes are stored as an owned blob and only its key is kept on the item row. Passing no image clears the photo. The photo shows on the item detail in the Stationery item list. Permission-gated: stationery.manage.",
+    request: z.object({
+      itemId: z.number().int().positive(),
+      image: z
+        .object({ dataBase64: z.string().min(1).max(14000000), mimeType: z.string() })
+        .optional(),
+      viewerAuth,
+    }),
+    response: z.object({ imageUrl: z.string().nullable() }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "stationery.manage", "Stationery ပစ္စည်း ပုံ ထည့်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.stationeryItems)
+        .where(eq(schema.stationeryItems.id, args.itemId))
+        .limit(1);
+      if (!row) throw new Error("Stationery ပစ္စည်း မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+      if (!args.image) {
+        await db
+          .update(schema.stationeryItems)
+          .set({ imageBlobKey: null })
+          .where(eq(schema.stationeryItems.id, args.itemId));
+        ctx.invalidateQueries();
+        return { imageUrl: null };
+      }
+      if (args.image.mimeType !== "image/jpeg" && args.image.mimeType !== "image/png")
+        throw new Error("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+      const binary = atob(args.image.dataBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const ext = args.image.mimeType === "image/png" ? "png" : "jpg";
+      const key = `stationery-images/${args.itemId}-${Date.now()}.${ext}`;
+      await ctx.blobs.put(key, bytes, { contentType: args.image.mimeType });
+      await db
+        .update(schema.stationeryItems)
+        .set({ imageBlobKey: key })
+        .where(eq(schema.stationeryItems.id, args.itemId));
+      ctx.invalidateQueries();
+      return { imageUrl: await ctx.blobs.getUrl(key) };
+    },
+  }),
+
+  createStationeryPurchase: defineAction({
+    description:
+      "Records a stationery purchase (stock-in for the Stationery store): supplier free text, note, and lines of item / qty / unit cost. Each line becomes a stationery batch with its own cost, so later issues value at the real batch cost (FIFO). A stationery purchase is ONLY stock — it never creates a supplier due, never touches product COGS, and is not an expense (the expense happens when an item is issued out). Permission-gated: stationery.purchase.",
+    request: z.object({
+      supplier: z.string().trim().max(200).default(""),
+      note: z.string().trim().max(500).default(""),
+      createdBy: z.string().trim().max(100).default(""),
+      items: z
+        .array(
+          z.object({
+            itemId: z.number().int().positive(),
+            qty: z.number().int().min(1).max(1000000),
+            costPrice: z.number().int().min(0).max(100000000),
+          }),
+        )
+        .min(1)
+        .max(100),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      purchaseId: z.number(),
+      totalCost: z.number(),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; purchaseId: number; totalCost: number }> {
+      await requirePermission(ctx, args.viewerAuth, "stationery.purchase", "Stationery ဝယ်သွင်းခွင့်");
+      const db = ctx.db<typeof schema>();
+      const itemRows = await db.select().from(schema.stationeryItems);
+      const byId = new Map(itemRows.map((r) => [r.id, r]));
+      for (const line of args.items) {
+        const it = byId.get(line.itemId);
+        if (!it) throw new Error("Stationery ပစ္စည်း တစ်ခုခု မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+        if (!it.active) throw new Error(`${it.name} ကို ပိတ်ထားပါတယ် — အရင် ပြန်ဖွင့်ပါ`);
+      }
+      const totalCost = args.items.reduce((s, l) => s + l.qty * l.costPrice, 0);
+      const [header] = await db
+        .insert(schema.stationeryPurchases)
+        .values({
+          supplier: args.supplier,
+          note: args.note,
+          totalCost,
+          createdBy: args.createdBy,
+        })
+        .returning({ id: schema.stationeryPurchases.id });
+      if (!header) throw new Error("Stationery purchase သိမ်းလို့ မရပါ — ပြန်ကြိုးစားပါ");
+      for (const line of args.items) {
+        const [batch] = await db
+          .insert(schema.stationeryBatches)
+          .values({
+            itemId: line.itemId,
+            purchaseId: header.id,
+            qtyIn: line.qty,
+            qtyRemaining: line.qty,
+            costPrice: line.costPrice,
+          })
+          .returning({ id: schema.stationeryBatches.id });
+        if (!batch) throw new Error("Stationery batch သိမ်းလို့ မရပါ — ပြန်ကြိုးစားပါ");
+        await db.insert(schema.stationeryPurchaseItems).values({
+          purchaseId: header.id,
+          itemId: line.itemId,
+          batchId: batch.id,
+          qty: line.qty,
+          costPrice: line.costPrice,
+        });
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, purchaseId: header.id, totalCost };
+    },
+  }),
+
+  listStationeryPurchases: defineAction({
+    description:
+      "Lists stationery purchases (stock-ins to the Stationery store), newest first, with their lines (item name / SKU, qty, unit cost). Unit costs and totals are Admin-view only (null for staff logins), matching how selling purchase costs are gated.",
+    request: z.object({
+      limit: z.number().int().positive().max(500).default(50),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewCost: z.boolean(),
+      purchases: z.array(
+        z.object({
+          id: z.number(),
+          supplier: z.string(),
+          note: z.string(),
+          createdBy: z.string(),
+          createdAt: z.string(),
+          totalCost: z.number().nullable(),
+          totalQty: z.number(),
+          items: z.array(
+            z.object({
+              itemId: z.number(),
+              sku: z.string(),
+              name: z.string(),
+              qty: z.number(),
+              costPrice: z.number().nullable(),
+            }),
+          ),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
+      const rows = await db
+        .select()
+        .from(schema.stationeryPurchases)
+        .orderBy(desc(schema.stationeryPurchases.id))
+        .limit(args.limit);
+      const itemRows = await db.select().from(schema.stationeryItems);
+      const byId = new Map(itemRows.map((r) => [r.id, r]));
+      const out = [];
+      for (const p of rows) {
+        const lines = await db
+          .select()
+          .from(schema.stationeryPurchaseItems)
+          .where(eq(schema.stationeryPurchaseItems.purchaseId, p.id));
+        out.push({
+          id: p.id,
+          supplier: p.supplier,
+          note: p.note,
+          createdBy: p.createdBy,
+          createdAt: p.createdAt.toISOString(),
+          totalCost: canViewCost ? p.totalCost : null,
+          totalQty: lines.reduce((s, l) => s + l.qty, 0),
+          items: lines.map((l) => ({
+            itemId: l.itemId,
+            sku: byId.get(l.itemId)?.sku ?? "",
+            name: byId.get(l.itemId)?.name ?? "(ဖျက်ပြီး)",
+            qty: l.qty,
+            costPrice: canViewCost ? l.costPrice : null,
+          })),
+        });
+      }
+      return { canViewCost, purchases: out };
+    },
+  }),
+
+  issueStationeryItem: defineAction({
+    description:
+      "Issues stationery out to a person (the Issue flow for countable / valuable items): item, qty, WHO took it (required), purpose (optional). Stock deducts FIFO from the item's stationery batches and the batch cost consumed posts to Expense in the same write — a Stationery-category expense row dated `today`, noting the item, qty and who took it (an issue whose batches carry no recorded cost — opening stock — posts NO expense row and says so in the result). Refused when the Stationery store holds less than the qty. Permission-gated: stationery.issue.",
+    request: z.object({
+      itemId: z.number().int().positive(),
+      qty: z.number().int().min(1).max(1000000),
+      takenBy: z.string().trim().min(1).max(100),
+      purpose: z.string().trim().max(300).default(""),
+      createdBy: z.string().trim().max(100).default(""),
+      today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      issueId: z.number(),
+      referenceNo: z.string(),
+      costTotal: z.number(),
+      expensePosted: z.boolean(),
+      remainingStock: z.number(),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{
+      ok: true;
+      issueId: number;
+      referenceNo: string;
+      costTotal: number;
+      expensePosted: boolean;
+      remainingStock: number;
+    }> {
+      await requirePermission(ctx, args.viewerAuth, "stationery.issue", "Stationery ထုတ်ပေးခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [item] = await db
+        .select()
+        .from(schema.stationeryItems)
+        .where(eq(schema.stationeryItems.id, args.itemId))
+        .limit(1);
+      if (!item) throw new Error("Stationery ပစ္စည်း မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+      if (!item.active) throw new Error(`${item.name} ကို ပိတ်ထားပါတယ် — ထုတ်ပေးလို့ မရပါ`);
+      const batches = await db
+        .select()
+        .from(schema.stationeryBatches)
+        .where(
+          and(
+            eq(schema.stationeryBatches.itemId, item.id),
+            sql`${schema.stationeryBatches.qtyRemaining} > 0`,
+          ),
+        )
+        .orderBy(asc(schema.stationeryBatches.receivedAt), asc(schema.stationeryBatches.id));
+      const available = batches.reduce((s, b) => s + b.qtyRemaining, 0);
+      if (available < args.qty)
+        throw new Error(
+          `${item.name} — Stationery stock ${available} ခုပဲ ကျန်ပါတယ်၊ ${args.qty} ခု ထုတ်ပေးလို့ မရပါ`,
+        );
+      // FIFO plan: oldest batch first.
+      type Take = { batchId: number; qty: number; costPrice: number };
+      const takes: Take[] = [];
+      let need = args.qty;
+      let costTotal = 0;
+      for (const b of batches) {
+        if (need <= 0) break;
+        const take = Math.min(need, b.qtyRemaining);
+        takes.push({ batchId: b.id, qty: take, costPrice: b.costPrice });
+        costTotal += take * b.costPrice;
+        need -= take;
+      }
+
+      // Post the expense FIRST (the issue header links to it). A
+      // zero-cost issue (opening stock, no recorded purchase price)
+      // writes no expense row — there is no cost to book yet.
+      let expenseId: number | null = null;
+      if (costTotal > 0) {
+        await ensureExpenseCategories(ctx);
+        const [exp] = await db
+          .insert(schema.expenses)
+          .values({
+            category: "Stationery",
+            amount: costTotal,
+            method: "cash",
+            note: `Stationery ထုတ်ပေး — ${item.name} (${item.sku}) × ${args.qty} → ${args.takenBy}${args.purpose ? ` · ${args.purpose}` : ""}`,
+            expenseDate: args.today,
+          })
+          .returning({ id: schema.expenses.id });
+        expenseId = exp?.id ?? null;
+      }
+
+      const now = new Date();
+      const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const dayEnd = new Date(dayStart.getTime() + 86400000);
+      const todays = await db
+        .select({ id: schema.stationeryIssues.id })
+        .from(schema.stationeryIssues)
+        .where(
+          and(
+            gte(schema.stationeryIssues.createdAt, dayStart),
+            lt(schema.stationeryIssues.createdAt, dayEnd),
+          ),
+        );
+      const referenceNo = stationeryIssueRefFor(now, todays.length + 1);
+      const [header] = await db
+        .insert(schema.stationeryIssues)
+        .values({
+          referenceNo,
+          itemId: item.id,
+          qty: args.qty,
+          costTotal,
+          takenBy: args.takenBy,
+          purpose: args.purpose,
+          expenseId,
+          createdBy: args.createdBy,
+          createdAt: now,
+        })
+        .returning({ id: schema.stationeryIssues.id });
+      if (!header) throw new Error("Issue သိမ်းလို့ မရပါ — ပြန်ကြိုးစားပါ");
+
+      const statements: BatchItem<"pg">[] = [];
+      for (const t of takes) {
+        statements.push(
+          db.insert(schema.stationeryIssueBatches).values({
+            issueId: header.id,
+            batchId: t.batchId,
+            qty: t.qty,
+            costPrice: t.costPrice,
+          }),
+        );
+        statements.push(
+          db
+            .update(schema.stationeryBatches)
+            .set({
+              qtyRemaining: sql`${schema.stationeryBatches.qtyRemaining} - ${t.qty}`,
+            })
+            .where(eq(schema.stationeryBatches.id, t.batchId)),
+        );
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        issueId: header.id,
+        referenceNo,
+        costTotal,
+        expensePosted: expenseId !== null,
+        remainingStock: available - args.qty,
+      };
+    },
+  }),
+
+  listStationeryIssues: defineAction({
+    description:
+      "Lists stationery issue-out records in [fromMs, toMs), newest first: reference no, item, qty, who took it, purpose, who recorded it, the batch cost consumed and whether that cost was posted to Expense (false when the issued stock was opening stock with no recorded purchase cost).",
+    request: z.object({
+      fromMs: z.number().int().min(0),
+      toMs: z.number().int().min(0),
+      limit: z.number().int().positive().max(500).default(200),
+    }),
+    response: z.object({
+      issues: z.array(
+        z.object({
+          id: z.number(),
+          referenceNo: z.string(),
+          itemId: z.number(),
+          sku: z.string(),
+          name: z.string(),
+          qty: z.number(),
+          costTotal: z.number(),
+          expensePosted: z.boolean(),
+          takenBy: z.string(),
+          purpose: z.string(),
+          createdBy: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+      totalQty: z.number(),
+      totalCost: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.stationeryIssues)
+        .where(
+          and(
+            gte(schema.stationeryIssues.createdAt, new Date(args.fromMs)),
+            lt(schema.stationeryIssues.createdAt, new Date(args.toMs + 1)),
+          ),
+        )
+        .orderBy(desc(schema.stationeryIssues.id))
+        .limit(args.limit);
+      const itemRows = await db.select().from(schema.stationeryItems);
+      const byId = new Map(itemRows.map((r) => [r.id, r]));
+      return {
+        issues: rows.map((r) => ({
+          id: r.id,
+          referenceNo: r.referenceNo,
+          itemId: r.itemId,
+          sku: byId.get(r.itemId)?.sku ?? "",
+          name: byId.get(r.itemId)?.name ?? "(ဖျက်ပြီး)",
+          qty: r.qty,
+          costTotal: r.costTotal,
+          expensePosted: r.expenseId !== null,
+          takenBy: r.takenBy,
+          purpose: r.purpose,
+          createdBy: r.createdBy,
+          createdAt: r.createdAt.toISOString(),
+        })),
+        totalQty: rows.reduce((s, r) => s + r.qty, 0),
+        totalCost: rows.reduce((s, r) => s + r.costTotal, 0),
+      };
+    },
+  }),
+
+  createStationeryAdjustment: defineAction({
+    description:
+      "Creates a stationery count adjustment from a physical count (the monthly count for cheap consumables — pens, tape, A4…): auto Reference No (STA-YYYYMMDD-NNNN), a REQUIRED reason (count_error / damaged / expired / lost / other — 'other' also requires the note), created-by, and one line per counted item carrying only the PHYSICAL counted qty; the server reads the item's live total as the system qty and computes the difference itself. A decrease deducts FIFO across the item's batches and records the removed units' batch cost as the (negative) cost impact; an increase lands on the item's newest batch (a fresh zero-cost batch when it has none) valued at its latest batch cost. Lines with zero difference are refused. The cost impact is a stationery record figure only — it is NOT posted as an expense (only issue-outs post expenses). Permission-gated: stationery.adjust.",
+    request: z.object({
+      reason: z.enum(schema.STATIONERY_ADJUSTMENT_REASONS),
+      note: z.string().trim().max(500).default(""),
+      createdBy: z.string().trim().max(100).default(""),
+      items: z
+        .array(
+          z.object({
+            itemId: z.number().int().positive(),
+            countedQty: z.number().int().min(0).max(1000000),
+          }),
+        )
+        .min(1)
+        .max(200),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      adjustmentId: z.number(),
+      referenceNo: z.string(),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; adjustmentId: number; referenceNo: string }> {
+      await requirePermission(ctx, args.viewerAuth, "stationery.adjust", "Stationery Adjustment လုပ်ခွင့်");
+      if (args.reason === "other" && args.note === "")
+        throw new Error("အကြောင်းရင်း «အခြား» ရွေးထားရင် မှတ်ချက် ရေးပေးပါ — ဘာကြောင့် adjust လုပ်တာလဲ ဆိုတာ မှတ်တမ်းမှာ ရှိရပါမယ်");
+      const db = ctx.db<typeof schema>();
+      const seen = new Set<number>();
+      type Line = {
+        itemId: number;
+        systemQty: number;
+        countedQty: number;
+        qtyChange: number;
+        costImpact: number;
+        takes: { batchId: number; qty: number }[];
+        growBatchId: number | null;
+        growCost: number;
+      };
+      const lines: Line[] = [];
+      for (const line of args.items) {
+        if (seen.has(line.itemId))
+          throw new Error("ပစ္စည်း တစ်ခုတည်း နှစ်လိုင်း ထည့်ထားပါတယ် — ပြန်စစ်ပေးပါ");
+        seen.add(line.itemId);
+        const [item] = await db
+          .select()
+          .from(schema.stationeryItems)
+          .where(eq(schema.stationeryItems.id, line.itemId))
+          .limit(1);
+        if (!item) throw new Error("Stationery ပစ္စည်း တစ်ခုခု မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+        const batches = await db
+          .select()
+          .from(schema.stationeryBatches)
+          .where(eq(schema.stationeryBatches.itemId, item.id))
+          .orderBy(asc(schema.stationeryBatches.receivedAt), asc(schema.stationeryBatches.id));
+        const systemQty = batches.reduce((s, b) => s + b.qtyRemaining, 0);
+        const qtyChange = line.countedQty - systemQty;
+        if (qtyChange === 0)
+          throw new Error(
+            `${item.name} — System အရေအတွက်နဲ့ ရေတွက်တာ တူညီနေတယ်၊ adjust လုပ်စရာ မရှိပါ (အဲ့လိုင်းကို ဖယ်ပြီး ပြန်သိမ်းပါ)`,
+          );
+        const takes: { batchId: number; qty: number }[] = [];
+        let costImpact = 0;
+        let growBatchId: number | null = null;
+        let growCost = 0;
+        if (qtyChange < 0) {
+          let need = -qtyChange;
+          for (const b of batches) {
+            if (need <= 0) break;
+            if (b.qtyRemaining <= 0) continue;
+            const take = Math.min(need, b.qtyRemaining);
+            takes.push({ batchId: b.id, qty: take });
+            costImpact -= take * b.costPrice;
+            need -= take;
+          }
+        } else {
+          const newest = batches[batches.length - 1];
+          growBatchId = newest ? newest.id : null;
+          growCost = newest ? newest.costPrice : 0;
+          costImpact = qtyChange * growCost;
+        }
+        lines.push({
+          itemId: item.id,
+          systemQty,
+          countedQty: line.countedQty,
+          qtyChange,
+          costImpact,
+          takes,
+          growBatchId,
+          growCost,
+        });
+      }
+
+      const now = new Date();
+      const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const dayEnd = new Date(dayStart.getTime() + 86400000);
+      const todays = await db
+        .select({ id: schema.stationeryAdjustments.id })
+        .from(schema.stationeryAdjustments)
+        .where(
+          and(
+            gte(schema.stationeryAdjustments.createdAt, dayStart),
+            lt(schema.stationeryAdjustments.createdAt, dayEnd),
+          ),
+        );
+      const referenceNo = stationeryAdjRefFor(now, todays.length + 1);
+      const [header] = await db
+        .insert(schema.stationeryAdjustments)
+        .values({
+          referenceNo,
+          reason: args.reason,
+          note: args.note,
+          createdBy: args.createdBy,
+          createdAt: now,
+        })
+        .returning({ id: schema.stationeryAdjustments.id });
+      if (!header) throw new Error("Stationery adjustment သိမ်းလို့ မရပါ — ပြန်ကြိုးစားပါ");
+
+      const statements: BatchItem<"pg">[] = [];
+      for (const line of lines) {
+        statements.push(
+          db.insert(schema.stationeryAdjustmentItems).values({
+            adjustmentId: header.id,
+            itemId: line.itemId,
+            systemQty: line.systemQty,
+            countedQty: line.countedQty,
+            qtyChange: line.qtyChange,
+            costImpact: line.costImpact,
+          }),
+        );
+        for (const t of line.takes) {
+          statements.push(
+            db
+              .update(schema.stationeryBatches)
+              .set({
+                qtyRemaining: sql`${schema.stationeryBatches.qtyRemaining} - ${t.qty}`,
+              })
+              .where(eq(schema.stationeryBatches.id, t.batchId)),
+          );
+        }
+        if (line.qtyChange > 0 && line.growBatchId !== null) {
+          statements.push(
+            db
+              .update(schema.stationeryBatches)
+              .set({
+                qtyIn: sql`${schema.stationeryBatches.qtyIn} + ${line.qtyChange}`,
+                qtyRemaining: sql`${schema.stationeryBatches.qtyRemaining} + ${line.qtyChange}`,
+              })
+              .where(eq(schema.stationeryBatches.id, line.growBatchId)),
+          );
+        }
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      // An increase on an item with NO batch at all needs a fresh batch
+      // (cannot be expressed in the batch above — its id doesn't exist
+      // until inserted).
+      for (const line of lines) {
+        if (line.qtyChange > 0 && line.growBatchId === null) {
+          await db.insert(schema.stationeryBatches).values({
+            itemId: line.itemId,
+            purchaseId: null,
+            qtyIn: line.qtyChange,
+            qtyRemaining: line.qtyChange,
+            costPrice: 0,
+          });
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, adjustmentId: header.id, referenceNo };
+    },
+  }),
+
+  listStationeryAdjustments: defineAction({
+    description:
+      "Lists stationery count-adjustment documents in [fromMs, toMs), newest first: reference no, reason (+ label), note, created-by, and every line (item, system qty, counted qty, signed change, cost impact). Cost impacts are Admin-view only (null for staff logins); quantities stay visible.",
+    request: z.object({
+      fromMs: z.number().int().min(0).optional(),
+      toMs: z.number().int().min(0).optional(),
+      limit: z.number().int().positive().max(500).default(50),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewCost: z.boolean(),
+      adjustments: z.array(
+        z.object({
+          id: z.number(),
+          referenceNo: z.string(),
+          reason: z.string(),
+          reasonLabel: z.string(),
+          note: z.string(),
+          createdBy: z.string(),
+          createdAt: z.string(),
+          totalChange: z.number(),
+          totalCostImpact: z.number().nullable(),
+          items: z.array(
+            z.object({
+              itemId: z.number(),
+              sku: z.string(),
+              name: z.string(),
+              systemQty: z.number(),
+              countedQty: z.number(),
+              qtyChange: z.number(),
+              costImpact: z.number().nullable(),
+            }),
+          ),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
+      const dateConds = [
+        ...(args.fromMs !== undefined
+          ? [gte(schema.stationeryAdjustments.createdAt, new Date(args.fromMs))]
+          : []),
+        ...(args.toMs !== undefined
+          ? [lt(schema.stationeryAdjustments.createdAt, new Date(args.toMs + 1))]
+          : []),
+      ];
+      const rows = await db
+        .select()
+        .from(schema.stationeryAdjustments)
+        .where(dateConds.length > 0 ? and(...dateConds) : undefined)
+        .orderBy(desc(schema.stationeryAdjustments.id))
+        .limit(args.limit);
+      const itemRows = await db.select().from(schema.stationeryItems);
+      const byId = new Map(itemRows.map((r) => [r.id, r]));
+      const out = [];
+      for (const a of rows) {
+        const lines = await db
+          .select()
+          .from(schema.stationeryAdjustmentItems)
+          .where(eq(schema.stationeryAdjustmentItems.adjustmentId, a.id));
+        out.push({
+          id: a.id,
+          referenceNo: a.referenceNo,
+          reason: a.reason,
+          reasonLabel: STATIONERY_REASON_LABELS[a.reason] ?? a.reason,
+          note: a.note,
+          createdBy: a.createdBy,
+          createdAt: a.createdAt.toISOString(),
+          totalChange: lines.reduce((s, l) => s + l.qtyChange, 0),
+          totalCostImpact: canViewCost
+            ? lines.reduce((s, l) => s + l.costImpact, 0)
+            : null,
+          items: lines.map((l) => ({
+            itemId: l.itemId,
+            sku: byId.get(l.itemId)?.sku ?? "",
+            name: byId.get(l.itemId)?.name ?? "(ဖျက်ပြီး)",
+            systemQty: l.systemQty,
+            countedQty: l.countedQty,
+            qtyChange: l.qtyChange,
+            costImpact: canViewCost ? l.costImpact : null,
+          })),
+        });
+      }
+      return { canViewCost, adjustments: out };
+    },
+  }),
+
+  getStationeryReport: defineAction({
+    description:
+      "The monthly stationery report for [fromMs, toMs): totals (purchased in qty + cost, issued out qty + cost consumed, count-adjustment net qty + cost impact, CURRENT remaining stock qty + value), issued per item (with remaining stock), and issued per person (who took what, how much, what it cost). Reads ONLY the stationery tables plus its own purchase/issue/adjustment records — stationery never enters the sales / P&L product figures; the issue costs it reports are the same amounts posted to Expense. Costs are Admin-view only (null for staff logins); quantities stay visible.",
+    request: z.object({
+      fromMs: z.number().int().min(0),
+      toMs: z.number().int().min(0),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewCost: z.boolean(),
+      totals: z.object({
+        purchasedQty: z.number(),
+        purchasedCost: z.number().nullable(),
+        issuedQty: z.number(),
+        issuedCost: z.number().nullable(),
+        adjustmentNetQty: z.number(),
+        adjustmentCostImpact: z.number().nullable(),
+        remainingQty: z.number(),
+        remainingValue: z.number().nullable(),
+      }),
+      byItem: z.array(
+        z.object({
+          itemId: z.number(),
+          sku: z.string(),
+          name: z.string(),
+          category: z.string(),
+          issuedQty: z.number(),
+          issuedCost: z.number().nullable(),
+          adjustedQty: z.number(),
+          remainingStock: z.number(),
+        }),
+      ),
+      byPerson: z.array(
+        z.object({
+          takenBy: z.string(),
+          issueCount: z.number(),
+          qty: z.number(),
+          cost: z.number().nullable(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      await ensureStationerySeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
+      const from = new Date(args.fromMs);
+      const to = new Date(args.toMs + 1);
+      const inRange = { from, to };
+      const purchases = await db
+        .select()
+        .from(schema.stationeryPurchases)
+        .where(
+          and(
+            gte(schema.stationeryPurchases.createdAt, inRange.from),
+            lt(schema.stationeryPurchases.createdAt, inRange.to),
+          ),
+        );
+      let purchasedQty = 0;
+      let purchasedCost = 0;
+      for (const p of purchases) {
+        purchasedCost += p.totalCost;
+        const lines = await db
+          .select()
+          .from(schema.stationeryPurchaseItems)
+          .where(eq(schema.stationeryPurchaseItems.purchaseId, p.id));
+        purchasedQty += lines.reduce((s, l) => s + l.qty, 0);
+      }
+      const issues = await db
+        .select()
+        .from(schema.stationeryIssues)
+        .where(
+          and(
+            gte(schema.stationeryIssues.createdAt, inRange.from),
+            lt(schema.stationeryIssues.createdAt, inRange.to),
+          ),
+        );
+      const adjDocs = await db
+        .select()
+        .from(schema.stationeryAdjustments)
+        .where(
+          and(
+            gte(schema.stationeryAdjustments.createdAt, inRange.from),
+            lt(schema.stationeryAdjustments.createdAt, inRange.to),
+          ),
+        );
+      let adjustmentNetQty = 0;
+      let adjustmentCostImpact = 0;
+      const adjByItem = new Map<number, number>();
+      for (const a of adjDocs) {
+        const lines = await db
+          .select()
+          .from(schema.stationeryAdjustmentItems)
+          .where(eq(schema.stationeryAdjustmentItems.adjustmentId, a.id));
+        for (const l of lines) {
+          adjustmentNetQty += l.qtyChange;
+          adjustmentCostImpact += l.costImpact;
+          adjByItem.set(l.itemId, (adjByItem.get(l.itemId) ?? 0) + l.qtyChange);
+        }
+      }
+      const itemRows = await db
+        .select()
+        .from(schema.stationeryItems)
+        .orderBy(asc(schema.stationeryItems.sku));
+      const stockMap = await stationeryStockMap(ctx);
+      const issuedByItem = new Map<number, { qty: number; cost: number }>();
+      const personMap = new Map<string, { count: number; qty: number; cost: number }>();
+      for (const iss of issues) {
+        const cur = issuedByItem.get(iss.itemId) ?? { qty: 0, cost: 0 };
+        cur.qty += iss.qty;
+        cur.cost += iss.costTotal;
+        issuedByItem.set(iss.itemId, cur);
+        const p = personMap.get(iss.takenBy) ?? { count: 0, qty: 0, cost: 0 };
+        p.count += 1;
+        p.qty += iss.qty;
+        p.cost += iss.costTotal;
+        personMap.set(iss.takenBy, p);
+      }
+      let remainingQty = 0;
+      let remainingValue = 0;
+      for (const [, s] of stockMap) {
+        remainingQty += s.stock;
+        remainingValue += s.stockValue;
+      }
+      return {
+        canViewCost,
+        totals: {
+          purchasedQty,
+          purchasedCost: canViewCost ? purchasedCost : null,
+          issuedQty: issues.reduce((s, r) => s + r.qty, 0),
+          issuedCost: canViewCost ? issues.reduce((s, r) => s + r.costTotal, 0) : null,
+          adjustmentNetQty,
+          adjustmentCostImpact: canViewCost ? adjustmentCostImpact : null,
+          remainingQty,
+          remainingValue: canViewCost ? remainingValue : null,
+        },
+        byItem: itemRows
+          .filter(
+            (it) =>
+              issuedByItem.has(it.id) ||
+              adjByItem.has(it.id) ||
+              (stockMap.get(it.id)?.stock ?? 0) > 0,
+          )
+          .map((it) => ({
+            itemId: it.id,
+            sku: it.sku,
+            name: it.name,
+            category: it.category,
+            issuedQty: issuedByItem.get(it.id)?.qty ?? 0,
+            issuedCost: canViewCost ? (issuedByItem.get(it.id)?.cost ?? 0) : null,
+            adjustedQty: adjByItem.get(it.id) ?? 0,
+            remainingStock: stockMap.get(it.id)?.stock ?? 0,
+          })),
+        byPerson: [...personMap.entries()]
+          .map(([takenBy, p]) => ({
+            takenBy,
+            issueCount: p.count,
+            qty: p.qty,
+            cost: canViewCost ? p.cost : null,
+          }))
+          .sort((a, b) => b.qty - a.qty),
+      };
+    },
+  }),
+} satisfies ActionsModule;

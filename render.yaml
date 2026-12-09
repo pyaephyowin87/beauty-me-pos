@@ -1,0 +1,26 @@
+# Beauty & Me POS — Render Blueprint.
+# One Starter web service + one Basic-256mb Postgres, nothing bigger.
+# Push to main auto-deploys; migrations run at service start
+# (production/migrate.ts) before the port opens.
+services:
+  - type: web
+    name: beauty-me-pos
+    runtime: docker
+    plan: starter
+    branch: main
+    autoDeploy: true
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: beauty-me-pos-db
+          property: connectionString
+      - key: NODE_ENV
+        value: production
+
+databases:
+  - name: beauty-me-pos-db
+    plan: basic-256mb
+    databaseName: beauty_me_pos
+    user: beauty_me_pos

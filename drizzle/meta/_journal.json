@@ -1,0 +1,195 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1795434840082,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1795434840082,
+      "tag": "0002_pos_phase_1_schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1795436437809,
+      "tag": "0003_add_locations_and_wholesale_price",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1796119113166,
+      "tag": "0004_add_staff_users_and_roles",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796120919992,
+      "tag": "0005_add_suppliers_and_supplier_payments",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1796121098949,
+      "tag": "0006_add_product_description_and_image",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796123970222,
+      "tag": "0007_stock_transfer_documents_and_delivery_expenses",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796130875468,
+      "tag": "0008_add_purchase_and_sale_payments",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1796131049542,
+      "tag": "0009_add_sale_shipping_status_and_created_by",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1796137160080,
+      "tag": "0010_add_customer_address",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1796179381414,
+      "tag": "0011_add_stock_adjustments",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796185670286,
+      "tag": "0012_add_expense_entry_fields_and_categories",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796188008510,
+      "tag": "0013_add_expense_photo",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1796213252511,
+      "tag": "0014_transfer_receive_confirm_flow",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1796218114375,
+      "tag": "0015_add_settings_and_business_locations",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1796218968589,
+      "tag": "0016_add_stationery_control_section",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1796219788450,
+      "tag": "0017_add_stationery_item_purchase_price_and_photo",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1796244588942,
+      "tag": "0018_add_purchase_voucher_photo",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1796264852688,
+      "tag": "0019_add_option_weight_and_transfer_transport_allocation",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1796398090170,
+      "tag": "0020_add_purchase_edited_by_and_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1796745183613,
+      "tag": "0021_add_customer_second_phone_business_email_note",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1796797557190,
+      "tag": "0022_walk_in_customer_and_sale_notes",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1796797944287,
+      "tag": "0023_add_shipping_details_and_delivery_fee",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1796799014714,
+      "tag": "0024_add_customer_facebook_name_and_sale_snapshot",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1796800010119,
+      "tag": "0025_add_sale_source_channel_and_page",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1796804677652,
+      "tag": "0026_transfer_owner_approval",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1796811603338,
+      "tag": "0027_add_discount_type_and_value",
+      "breakpoints": true
+    }
+  ]
+}

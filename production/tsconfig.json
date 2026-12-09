@@ -1,0 +1,1 @@
+{"compilerOptions":{"lib":["ES2022"],"rootDir":"..","tsBuildInfoFile":"./.tsbuildinfo.production","types":["bun-types"]},"extends":"../tsconfig.base.json","include":["*.ts","../server/src/**/*"]}

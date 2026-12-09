@@ -1,0 +1,1 @@
+ALTER TABLE `expenses` ADD COLUMN `image_blob_key` text;

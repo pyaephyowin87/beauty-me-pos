@@ -1,0 +1,2102 @@
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { api, type ApiResponse } from "./api";
+import { useAuth } from "./auth";
+import { useLocations } from "./locations";
+import {
+fmtDate,
+fmtDateTime,
+fmtDay,
+ks,
+num,
+PAYMENT_LABELS,
+todayStr,
+type SaleLocation,
+} from "./lib";
+import { DateRangeFilter, presetRangeMs, type DateRange } from "./DateRangeFilter";
+import { useLang } from "./i18n";
+import { DataTable, ExportButtons, Td, Th } from "./DataTable";
+import { sourceLabel } from "./SourceFields";
+
+type ReportData = ApiResponse<typeof api, "getReport">;
+type GroupRow = ReportData["byProduct"][number];
+
+type ReportId =
+  | "pnl"
+  | "purchaseSale"
+  | "stock"
+  | "expiry"
+  | "adjustment"
+  | "trending"
+  | "productSell"
+  | "productPurchase"
+  | "purchasePayment"
+  | "sellPayment"
+  | "supplierCustomer"
+  | "expense"
+  | "activity";
+
+const REPORT_OPTIONS: { id: ReportId; labelKey: string }[] = [
+  { id: "pnl", labelKey: "ropt.pnl" },
+  { id: "purchaseSale", labelKey: "ropt.purchaseSale" },
+  { id: "stock", labelKey: "ropt.stock" },
+  { id: "expiry", labelKey: "ropt.expiry" },
+  { id: "adjustment", labelKey: "ropt.adjustment" },
+  { id: "trending", labelKey: "ropt.trending" },
+  { id: "productSell", labelKey: "ropt.productSell" },
+  { id: "productPurchase", labelKey: "ropt.productPurchase" },
+  { id: "purchasePayment", labelKey: "ropt.purchasePayment" },
+  { id: "sellPayment", labelKey: "ropt.sellPayment" },
+  { id: "supplierCustomer", labelKey: "ropt.supplierCustomer" },
+  { id: "expense", labelKey: "ropt.expense" },
+  { id: "activity", labelKey: "ropt.activity" },
+];
+
+// Reports that consume the sale-location filter (stock / expiry /
+// adjustment / expense rows carry their own or no location).
+const LOCATION_REPORTS: ReportId[] = [
+  "pnl",
+  "purchaseSale",
+  "trending",
+  "productSell",
+  "productPurchase",
+  "purchasePayment",
+  "sellPayment",
+  "supplierCustomer",
+  "activity",
+];
+
+const WEEKDAY_LABELS: Record<number, string> = {
+  0: "တနင်္ဂနွေ (Sunday)",
+  1: "တနင်္လာ (Monday)",
+  2: "အင်္ဂါ (Tuesday)",
+  3: "ဗုဒ္ဓဟူး (Wednesday)",
+  4: "ကြာသပတေး (Thursday)",
+  5: "သောကြာ (Friday)",
+  6: "စနေ (Saturday)",
+};
+
+const WEEKDAY_LABELS_EN: Record<number, string> = {
+  0: "Sunday",
+  1: "Monday",
+  2: "Tuesday",
+  3: "Wednesday",
+  4: "Thursday",
+  5: "Friday",
+  6: "Saturday",
+};
+
+const ACTIVITY_LABELS: Record<string, string> = {
+  added: "ဘောင်ချာ အသစ် ဖွင့်",
+  payment_added: "Payment ထည့်",
+  payment_edited: "Payment ပြင်",
+  payment_deleted: "Payment ဖျက်",
+  voided: "ဘောင်ချာ ပယ်ဖျက်",
+  shipping_changed: "Shipping အခြေအနေ ပြောင်း",
+  edited: "ဘောင်ချာ ပြင်",
+};
+
+const EXPENSE_LABELS: Record<string, string> = {
+  delivery: "Delivery",
+};
+
+function Panel({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="mt-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3">
+      {children}
+    </div>
+  );
+}
+
+function EmptyNote({ text }: { text: string }) {
+  return <p className="mt-3 text-sm text-[var(--dim)]">{text}</p>;
+}
+
+/** One summary line as a table row: label (+ subtext) and amount. */
+function SummaryRow({
+  label,
+  sub,
+  value,
+  strong,
+  danger,
+  ok,
+}: {
+  label: string;
+  sub?: string;
+  value: string;
+  strong?: boolean;
+  danger?: boolean;
+  ok?: boolean;
+}) {
+  return (
+    <tr>
+      <Td>
+        <p className={`text-sm ${strong ? "font-bold" : "font-semibold"}`}>{label}</p>
+        {sub && <p className="text-xs text-[var(--dim)]">{sub}</p>}
+      </Td>
+      <Td
+        numeric
+        className={`${strong ? "text-lg font-bold" : "font-bold"} ${
+          danger ? "text-[var(--danger)]" : ok ? "text-[var(--ok)]" : ""
+        }`}
+      >
+        {value}
+      </Td>
+    </tr>
+  );
+}
+
+/** One profit-by table (products / categories / brands): name, qty,
+ * revenue, and the Admin-only cost / profit columns (they exist only
+ * when the server sent them — staff rows carry null). */
+function GroupList({
+  rows,
+  emptyText,
+  label,
+  filename,
+  nameHeader,
+}: {
+  rows: GroupRow[];
+  emptyText?: string;
+  label: string;
+  filename: string;
+  nameHeader: string;
+}) {
+  const { t, lang } = useLang();
+  if (rows.length === 0)
+    return <EmptyNote text={emptyText ?? t("reports.noSalesPeriod")} />;
+  const showCost = rows.some((p) => p.cogs !== null);
+  const showProfit = rows.some((p) => p.profit !== null);
+  return (
+    <>
+      <ExportButtons
+        data={{
+          label,
+          filename,
+          headers: [
+            nameHeader,
+            "Qty",
+            "Sales",
+            ...(showCost ? ["Cost"] : []),
+            ...(showProfit ? ["Profit"] : []),
+          ],
+          rows: rows.map((p) => [
+            p.name,
+            p.qty,
+            p.revenue,
+            ...(showCost ? [p.cogs ?? ""] : []),
+            ...(showProfit ? [p.profit ?? ""] : []),
+          ]),
+        }}
+      />
+      <DataTable ariaLabel={label} minWidth={620}>
+        <thead>
+          <tr>
+            <Th>{nameHeader}</Th>
+            <Th numeric>Qty</Th>
+            <Th numeric>{lang === "en" ? "Sales" : "ရောင်းအား"}</Th>
+            {showCost && <Th numeric>{lang === "en" ? "Cost" : "ဝယ်ဈေး"}</Th>}
+            {showProfit && <Th numeric>{lang === "en" ? "Profit" : "အမြတ်"}</Th>}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((p) => (
+            <tr key={p.name}>
+              <Td className="min-w-52 font-semibold">{p.name}</Td>
+              <Td numeric>{num(p.qty)} ခု</Td>
+              <Td numeric>{ks(p.revenue)}</Td>
+              {showCost && <Td numeric>{p.cogs !== null ? ks(p.cogs) : "—"}</Td>}
+              {showProfit && (
+                <Td
+                  numeric
+                  className={`font-bold ${
+                    p.profit !== null && p.profit < 0
+                      ? "text-[var(--danger)]"
+                      : "text-[var(--ok)]"
+                  }`}
+                >
+                  {p.profit !== null
+                    ? `${p.profit < 0 ? "−" : "+"}${ks(Math.abs(p.profit))}`
+                    : "—"}
+                </Td>
+              )}
+            </tr>
+          ))}
+        </tbody>
+      </DataTable>
+    </>
+  );
+}
+
+type ProfitTab = "products" | "categories" | "brands" | "locations" | "invoice" | "date" | "day" | "customer";
+
+const PROFIT_TABS: { id: ProfitTab; labelKey: string }[] = [
+  { id: "products", labelKey: "ptab.products" },
+  { id: "categories", labelKey: "ptab.categories" },
+  { id: "brands", labelKey: "ptab.brands" },
+  { id: "locations", labelKey: "ptab.locations" },
+  { id: "invoice", labelKey: "ptab.invoice" },
+  { id: "date", labelKey: "ptab.date" },
+  { id: "day", labelKey: "ptab.day" },
+  { id: "customer", labelKey: "ptab.customer" },
+];
+
+/** Per-tab search hint key for the profit-by search box. */
+const PROFIT_SEARCH_HINTS: Record<ProfitTab, string> = {
+  products: "psearch.products",
+  categories: "psearch.categories",
+  brands: "psearch.brands",
+  locations: "psearch.locations",
+  invoice: "psearch.invoice",
+  date: "psearch.date",
+  day: "psearch.day",
+  customer: "psearch.customer",
+};
+
+function ProfitLossReport({ r }: { r: ReportData }) {
+  const { label: locLabel } = useLocations();
+  const { t, lang } = useLang();
+  const [tab, setTab] = useState<ProfitTab>("products");
+  // Search over the ACTIVE profit-by tab's rows only (Pyae, 2026-12-02):
+  // product / category / brand / location names, invoice no, the date as
+  // shown (DD-MM-YYYY), weekday names, customer name or phone.
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
+  const hit = (...fields: string[]) =>
+    q === "" || fields.some((f) => f.toLowerCase().includes(q));
+  const noMatch = q !== "";
+  const noMatchText =
+    lang === "en"
+      ? `No matches for “${query.trim()}”`
+      : `“${query.trim()}” နဲ့ ကိုက်ညီတာ မတွေ့ပါ`;
+  const filteredLocations = r.byLocation.filter((l) =>
+    hit(locLabel(l.location), l.location),
+  );
+  const filteredInvoices = r.byInvoice.filter((v) => hit(v.voucherNo));
+  const filteredDays = r.byDay.filter((d) => hit(fmtDay(d.day), d.day));
+  const filteredWeekdays = [1, 2, 3, 4, 5, 6, 0].filter((wd) =>
+    hit(WEEKDAY_LABELS[wd] ?? "", WEEKDAY_LABELS_EN[wd] ?? ""),
+  );
+  const filteredCustomers = r.byCustomer.filter((c) => hit(c.name, c.phone));
+  const showProfit = r.canViewProfit;
+  const margin =
+    showProfit && r.grossProfit !== null && r.revenue > 0
+      ? Math.round((r.grossProfit / r.revenue) * 1000) / 10
+      : 0;
+  const profitTd = (profit: number | null | undefined) => (
+    <Td
+      numeric
+      className={`font-bold ${
+        profit !== null && profit !== undefined && profit < 0
+          ? "text-[var(--danger)]"
+          : "text-[var(--ok)]"
+      }`}
+    >
+      {profit !== null && profit !== undefined
+        ? `${profit < 0 ? "−" : "+"}${ks(Math.abs(profit))}`
+        : "—"}
+    </Td>
+  );
+
+  if (!showProfit) {
+    // Profit & Loss is an Admin-only report: staff see the lock note and
+    // the operational sales total only — every profit / cost figure is
+    // null from the server, so nothing more can render here.
+    return (
+      <>
+        <p className="mt-3 rounded-lg bg-[var(--surface-alt)] px-3.5 py-2.5 text-sm font-semibold text-[var(--dim)]">
+          {t("pnl.locked")}
+        </p>
+        <ExportButtons
+          data={{
+            label: "Profit and Loss",
+            filename: "profit-and-loss",
+            headers: ["Item", "Amount"],
+            rows: [[t("pnl.totalSales"), r.revenue]],
+          }}
+        />
+        <DataTable ariaLabel={t("ropt.pnl")} minWidth={420}>
+          <thead>
+            <tr>
+              <Th>Item</Th>
+              <Th numeric>Amount</Th>
+            </tr>
+          </thead>
+          <tbody>
+            <SummaryRow
+              label={t("pnl.totalSales")}
+              sub={
+                lang === "en"
+                  ? `${num(r.voucherCount)} vouchers · ${num(r.itemsSold)} items`
+                  : `${num(r.voucherCount)} စောင် · ${num(r.itemsSold)} ခု`
+              }
+              value={ks(r.revenue)}
+              strong
+            />
+          </tbody>
+        </DataTable>
+      </>
+    );
+  }
+
+  return (
+    <>
+      <ExportButtons
+        data={{
+          label: "Profit and Loss",
+          filename: "profit-and-loss",
+          headers: ["Item", "Amount"],
+          rows: [
+            [t("pnl.totalSales"), r.revenue],
+            [t("pnl.closingStock"), r.closingStockCost ?? ""],
+            [t("pnl.cogs"), r.cogs ?? ""],
+            [t("pnl.gross"), r.grossProfit ?? ""],
+            ...(r.totalExpense > 0
+              ? [[t("pnl.totalExpense"), -r.totalExpense] as (string | number)[]]
+              : []),
+            ...(r.totalPayroll !== null && r.totalPayroll > 0
+              ? [[t("pnl.payroll"), -r.totalPayroll] as (string | number)[]]
+              : []),
+            ...(r.adjustmentNet !== null && r.adjustmentNet !== 0
+              ? [
+                  [
+                    r.adjustmentNet < 0 ? t("pnl.adjLoss") : t("pnl.adjGain"),
+                    r.adjustmentNet,
+                  ] as (string | number)[],
+                ]
+              : []),
+            [t("pnl.net"), r.netProfit ?? ""],
+          ],
+        }}
+      />
+      <DataTable ariaLabel={t("ropt.pnl")} minWidth={420}>
+        <thead>
+          <tr>
+            <Th>Item</Th>
+            <Th numeric>Amount</Th>
+          </tr>
+        </thead>
+        <tbody>
+          <SummaryRow
+            label={t("pnl.totalSales")}
+            sub={
+              lang === "en"
+                ? `${num(r.voucherCount)} vouchers · ${num(r.itemsSold)} items sold`
+                : `${num(r.voucherCount)} စောင် · ${num(r.itemsSold)} ခု ရောင်းထွက်`
+            }
+            value={ks(r.revenue)}
+            strong
+          />
+          <SummaryRow
+            label={t("pnl.closingStock")}
+            sub={
+              lang === "en"
+                ? r.closingStockSale !== null
+                  ? `Current stock at purchase price · at sale price ${ks(r.closingStockSale)}`
+                  : "Current stock at purchase price"
+                : r.closingStockSale !== null
+                  ? `လက်ကျန် stock တန်ဖိုး ဝယ်ဈေးနဲ့ · ရောင်းဈေးနဲ့ဆို ${ks(r.closingStockSale)}`
+                  : "လက်ကျန် stock တန်ဖိုး ဝယ်ဈေးနဲ့"
+            }
+            value={r.closingStockCost !== null ? ks(r.closingStockCost) : "—"}
+          />
+          <SummaryRow
+            label={t("pnl.cogs")}
+            sub={t("pnl.cogsSub")}
+            value={r.cogs !== null ? ks(r.cogs) : "—"}
+          />
+          <SummaryRow
+            label={t("pnl.gross")}
+            sub={`Total Sales − COGS · Margin ${margin}%`}
+            value={r.grossProfit !== null ? ks(r.grossProfit) : "—"}
+            strong
+            ok={r.grossProfit !== null && r.grossProfit >= 0}
+            danger={r.grossProfit !== null && r.grossProfit < 0}
+          />
+          {r.totalExpense > 0 && (
+            <SummaryRow
+              label={t("pnl.totalExpense")}
+              sub={
+                r.deliveryExpense > 0
+                  ? lang === "en"
+                    ? `Including Delivery expenses ${ks(r.deliveryExpense)}`
+                    : `Delivery အသုံးစရိတ် ${ks(r.deliveryExpense)} အပါအဝင်`
+                  : undefined
+              }
+              value={`−${ks(r.totalExpense)}`}
+              danger
+            />
+          )}
+          {r.totalPayroll !== null && r.totalPayroll > 0 && (
+            <SummaryRow label={t("pnl.payroll")} value={`−${ks(r.totalPayroll)}`} danger />
+          )}
+          {r.adjustmentNet !== null && r.adjustmentNet < 0 && (
+            <SummaryRow
+              label={t("pnl.adjLoss")}
+              sub={t("pnl.adjLossSub")}
+              value={`−${ks(Math.abs(r.adjustmentNet))}`}
+              danger
+            />
+          )}
+          {r.adjustmentNet !== null && r.adjustmentNet > 0 && (
+            <SummaryRow
+              label={t("pnl.adjGain")}
+              sub={t("pnl.adjGainSub")}
+              value={`+${ks(r.adjustmentNet)}`}
+              ok
+            />
+          )}
+          <SummaryRow
+            label={t("pnl.net")}
+            sub={t("pnl.netSub")}
+            value={r.netProfit !== null ? ks(r.netProfit) : "—"}
+            strong
+            ok={r.netProfit !== null && r.netProfit >= 0}
+            danger={r.netProfit !== null && r.netProfit < 0}
+          />
+        </tbody>
+      </DataTable>
+      <p className="mt-2 text-xs text-[var(--dim)]">{t("pnl.note")}</p>
+
+      {/* Profit-by tabs — products / categories / brands / locations /
+          invoice / date / day / customer. No service-staff tab: this POS
+          does not track commissions. */}
+      <div className="mt-4 flex flex-wrap gap-1.5" role="group" aria-label={t("reports.profitTabsAria")}>
+        {PROFIT_TABS.map((tb) => (
+          <button
+            key={tb.id}
+            type="button"
+            onClick={() => {
+              setTab(tb.id);
+              setQuery("");
+            }}
+            aria-pressed={tab === tb.id}
+            className={`rounded-full px-3 py-1.5 text-[13px] font-semibold ${
+              tab === tb.id
+                ? "bg-[var(--accent)] text-[var(--accent-ink)]"
+                : "bg-[var(--surface-alt)] text-[var(--dim)]"
+            }`}
+          >
+            {t(tb.labelKey)}
+          </button>
+        ))}
+      </div>
+
+      {/* Search box — filters only the active tab's rows below. */}
+      <div className="relative mt-3">
+        <svg
+          className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--dim)]"
+          width="16"
+          height="16"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          aria-hidden="true"
+        >
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+        </svg>
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder={t(PROFIT_SEARCH_HINTS[tab])}
+          aria-label={t("reports.searchAria")}
+          className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] py-2 pl-9 pr-9 text-sm text-[var(--text)]"
+        />
+        {query !== "" && (
+          <button
+            type="button"
+            onClick={() => setQuery("")}
+            aria-label={t("reports.clearSearch")}
+            className="absolute right-1.5 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full text-base leading-none text-[var(--dim)]"
+          >
+            ×
+          </button>
+        )}
+      </div>
+
+      {tab === "products" && (
+        <GroupList
+          rows={r.byProduct.filter((p) => hit(p.name))}
+          emptyText={noMatch ? noMatchText : t("reports.noSalesPeriod")}
+          label="Profit by Product"
+          filename="profit-by-product"
+          nameHeader="Product"
+        />
+      )}
+      {tab === "categories" && (
+        <GroupList
+          rows={r.byCategory.filter((p) => hit(p.name))}
+          emptyText={noMatch ? noMatchText : t("reports.noSalesPeriod")}
+          label="Profit by Category"
+          filename="profit-by-category"
+          nameHeader="Category"
+        />
+      )}
+      {tab === "brands" && (
+        <GroupList
+          rows={r.byBrand.filter((p) => hit(p.name))}
+          emptyText={noMatch ? noMatchText : t("reports.noSalesPeriod")}
+          label="Profit by Brand"
+          filename="profit-by-brand"
+          nameHeader="Brand"
+        />
+      )}
+      {tab === "locations" &&
+        (filteredLocations.length === 0 ? (
+          <EmptyNote text={noMatch ? noMatchText : t("reports.noSalesPeriod")} />
+        ) : (
+          <>
+            <ExportButtons
+              data={{
+                label: "Profit by Location",
+                filename: "profit-by-location",
+                headers: ["Location", "Vouchers", "Sales", "Profit"],
+                rows: filteredLocations.map((l) => [
+                  locLabel(l.location),
+                  l.vouchers,
+                  l.revenue,
+                  l.profit ?? "",
+                ]),
+              }}
+            />
+            <DataTable ariaLabel="Profit by Location" minWidth={560}>
+              <thead>
+                <tr>
+                  <Th>Location</Th>
+                  <Th numeric>Vouchers</Th>
+                  <Th numeric>{lang === "en" ? "Sales" : "ရောင်းအား"}</Th>
+                  <Th numeric>{lang === "en" ? "Profit" : "အမြတ်"}</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredLocations.map((l) => (
+                  <tr key={l.location}>
+                    <Td className="font-semibold">{locLabel(l.location)}</Td>
+                    <Td numeric>{num(l.vouchers)} စောင်</Td>
+                    <Td numeric>{ks(l.revenue)}</Td>
+                    {profitTd(l.profit)}
+                  </tr>
+                ))}
+              </tbody>
+            </DataTable>
+          </>
+        ))}
+      {tab === "invoice" &&
+        (filteredInvoices.length === 0 ? (
+          <EmptyNote text={noMatch ? noMatchText : t("reports.noInvoicePeriod")} />
+        ) : (
+          <>
+            <ExportButtons
+              data={{
+                label: "Profit by Invoice",
+                filename: "profit-by-invoice",
+                headers: ["Date", "Invoice No", "Customer name", "Location", "Sales", "Profit"],
+                rows: filteredInvoices.map((v) => [
+                  fmtDateTime(v.date),
+                  v.voucherNo,
+                  v.customerName,
+                  locLabel(v.location),
+                  v.revenue,
+                  v.profit ?? "",
+                ]),
+              }}
+            />
+            <DataTable ariaLabel="Profit by Invoice" minWidth={820}>
+              <thead>
+                <tr>
+                  <Th>Date</Th>
+                  <Th>Invoice No</Th>
+                  <Th>Customer name</Th>
+                  <Th>Location</Th>
+                  <Th numeric>{lang === "en" ? "Sales" : "ရောင်းအား"}</Th>
+                  <Th numeric>{lang === "en" ? "Profit" : "အမြတ်"}</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredInvoices.map((v) => (
+                  <tr key={v.voucherNo}>
+                    <Td className="whitespace-nowrap text-[13px]">{fmtDateTime(v.date)}</Td>
+                    <Td className="whitespace-nowrap font-semibold">{v.voucherNo}</Td>
+                    <Td className="min-w-40">{v.customerName}</Td>
+                    <Td className="whitespace-nowrap">{locLabel(v.location)}</Td>
+                    <Td numeric>{ks(v.revenue)}</Td>
+                    {profitTd(v.profit)}
+                  </tr>
+                ))}
+              </tbody>
+            </DataTable>
+          </>
+        ))}
+      {tab === "date" &&
+        (filteredDays.length === 0 ? (
+          <EmptyNote text={noMatch ? noMatchText : t("reports.noSalesPeriod")} />
+        ) : (
+          <>
+            <ExportButtons
+              data={{
+                label: "Profit by Date",
+                filename: "profit-by-date",
+                headers: ["Date", "Vouchers", "Sales", "Profit"],
+                rows: filteredDays.map((d) => [fmtDay(d.day), d.vouchers, d.revenue, d.profit ?? ""]),
+              }}
+            />
+            <DataTable ariaLabel="Profit by Date" minWidth={560}>
+              <thead>
+                <tr>
+                  <Th>Date</Th>
+                  <Th numeric>Vouchers</Th>
+                  <Th numeric>{lang === "en" ? "Sales" : "ရောင်းအား"}</Th>
+                  <Th numeric>{lang === "en" ? "Profit" : "အမြတ်"}</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredDays.map((d) => (
+                  <tr key={d.day}>
+                    <Td className="whitespace-nowrap font-semibold tabular-nums">{fmtDay(d.day)}</Td>
+                    <Td numeric>{num(d.vouchers)} စောင်</Td>
+                    <Td numeric>{ks(d.revenue)}</Td>
+                    {profitTd(d.profit)}
+                  </tr>
+                ))}
+              </tbody>
+            </DataTable>
+          </>
+        ))}
+      {tab === "day" &&
+        (filteredWeekdays.length === 0 ? (
+          <EmptyNote text={noMatchText} />
+        ) : (
+          <>
+            <ExportButtons
+              data={{
+                label: "Profit by Day",
+                filename: "profit-by-day",
+                headers: ["Day", "Vouchers", "Sales", "Profit"],
+                rows: filteredWeekdays.map((wd) => {
+                  const d = r.byWeekday.find((x) => x.weekday === wd);
+                  return [
+                    WEEKDAY_LABELS_EN[wd] ?? "",
+                    d?.vouchers ?? 0,
+                    d?.revenue ?? 0,
+                    d?.profit ?? "",
+                  ];
+                }),
+              }}
+            />
+            <DataTable ariaLabel="Profit by Day" minWidth={560}>
+              <thead>
+                <tr>
+                  <Th>Day</Th>
+                  <Th numeric>Vouchers</Th>
+                  <Th numeric>{lang === "en" ? "Sales" : "ရောင်းအား"}</Th>
+                  <Th numeric>{lang === "en" ? "Profit" : "အမြတ်"}</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredWeekdays.map((wd) => {
+                  const d = r.byWeekday.find((x) => x.weekday === wd);
+                  return (
+                    <tr key={wd}>
+                      <Td className="font-semibold">
+                        {lang === "en" ? WEEKDAY_LABELS_EN[wd] : WEEKDAY_LABELS[wd]}
+                      </Td>
+                      <Td numeric>{num(d?.vouchers ?? 0)} စောင်</Td>
+                      <Td numeric>{ks(d?.revenue ?? 0)}</Td>
+                      {profitTd(d?.profit)}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </DataTable>
+          </>
+        ))}
+      {tab === "customer" &&
+        (filteredCustomers.length === 0 ? (
+          <EmptyNote text={noMatch ? noMatchText : t("reports.noSalesPeriod")} />
+        ) : (
+          <>
+            <ExportButtons
+              data={{
+                label: "Profit by Customer",
+                filename: "profit-by-customer",
+                headers: ["Customer name", "Phone", "Vouchers", "Sales", "Profit"],
+                rows: filteredCustomers.map((c) => [
+                  c.name,
+                  c.phone,
+                  c.vouchers,
+                  c.revenue,
+                  c.profit ?? "",
+                ]),
+              }}
+            />
+            <DataTable ariaLabel="Profit by Customer" minWidth={720}>
+              <thead>
+                <tr>
+                  <Th>Customer name</Th>
+                  <Th>Phone</Th>
+                  <Th numeric>Vouchers</Th>
+                  <Th numeric>{lang === "en" ? "Sales" : "ရောင်းအား"}</Th>
+                  <Th numeric>{lang === "en" ? "Profit" : "အမြတ်"}</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredCustomers.map((c) => (
+                  <tr key={c.name}>
+                    <Td className="min-w-44 font-semibold">{c.name}</Td>
+                    <Td className="whitespace-nowrap tabular-nums">{c.phone || "—"}</Td>
+                    <Td numeric>{num(c.vouchers)} စောင်</Td>
+                    <Td numeric>{ks(c.revenue)}</Td>
+                    {profitTd(c.profit)}
+                  </tr>
+                ))}
+              </tbody>
+            </DataTable>
+          </>
+        ))}
+    </>
+  );
+}
+
+function MethodSummary({ rows }: { rows: { method: string; amount: number; count: number }[] }) {
+  if (rows.length === 0) return null;
+  return (
+    <DataTable ariaLabel="Payment Method Summary" minWidth={420}>
+      <thead>
+        <tr>
+          <Th>Payment Method</Th>
+          <Th numeric>Count</Th>
+          <Th numeric>Amount</Th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((m) => (
+          <tr key={m.method}>
+            <Td>{PAYMENT_LABELS[m.method] ?? m.method}</Td>
+            <Td numeric>{num(m.count)} ကြိမ်</Td>
+            <Td numeric className="font-bold">{ks(m.amount)}</Td>
+          </tr>
+        ))}
+      </tbody>
+    </DataTable>
+  );
+}
+
+export function ReportsScreen() {
+  const { saleLocs, label: locLabel } = useLocations();
+  const { viewerAuth, isAdmin } = useAuth();
+  const { t, lang } = useLang();
+  // Same standard Date Range filter as every list (default: Today).
+  const [range, setRange] = useState<DateRange>(() => presetRangeMs("today"));
+  const [locFilter, setLocFilter] = useState<"all" | SaleLocation>("all");
+  const [reportId, setReportId] = useState<ReportId>("pnl");
+  // Table search (Pyae, 2026-12-09): filters the active report's rows
+  // within the date range, like every other list. Profit & Loss keeps
+  // its own per-tab search, so this box hides there.
+  const [reportQuery, setReportQuery] = useState("");
+  const rq = reportQuery.trim().toLowerCase();
+  const match = (...fields: (string | null | undefined)[]) =>
+    rq === "" || fields.some((f) => (f ?? "").toLowerCase().includes(rq));
+
+  const locArg = locFilter === "all" ? undefined : locFilter;
+  const needReport = ["pnl", "purchaseSale", "trending", "productSell"].includes(reportId);
+  const needHub = [
+    "purchaseSale",
+    "productPurchase",
+    "purchasePayment",
+    "sellPayment",
+    "supplierCustomer",
+    "expense",
+    "activity",
+  ].includes(reportId);
+  const needStock = ["stock", "expiry"].includes(reportId);
+  const needAdj = reportId === "adjustment";
+
+  const report = useQuery({
+    queryKey: ["report", range.fromMs, range.toMs, locFilter, isAdmin ? "admin" : "staff"],
+    queryFn: () =>
+      api.getReport({ fromMs: range.fromMs, toMs: range.toMs, location: locArg, viewerAuth }),
+    enabled: needReport,
+  });
+  const hub = useQuery({
+    queryKey: ["reportsHub", range.fromMs, range.toMs, locFilter, isAdmin ? "admin" : "staff"],
+    queryFn: () =>
+      api.getReportsHub({ fromMs: range.fromMs, toMs: range.toMs, location: locArg, viewerAuth }),
+    enabled: needHub,
+  });
+  const stock = useQuery({
+    queryKey: ["stockReport", isAdmin ? "admin" : "staff"],
+    queryFn: () => api.getStockReport({ today: todayStr(), viewerAuth }),
+    enabled: needStock,
+  });
+  const adjustments = useQuery({
+    queryKey: ["reportAdjustments", range.fromMs, range.toMs, isAdmin ? "admin" : "staff"],
+    queryFn: () =>
+      api.listStockAdjustments({
+        limit: 200,
+        fromMs: range.fromMs,
+        toMs: range.toMs,
+        viewerAuth,
+      }),
+    enabled: needAdj,
+  });
+
+  const r = report.data;
+  const h = hub.data;
+  const s = stock.data;
+
+  // Stock Expiry rows: every live batch expiring within 90 days (or
+  // already expired), soonest first — derived from the stock report.
+  const expiryRows = s
+    ? s.groups
+        .flatMap((g) =>
+          g.batches
+            .filter((b) => b.daysToExpiry !== null && b.daysToExpiry <= 90)
+            .map((b) => ({
+              key: `${g.optionId}-${g.location}-${b.id}`,
+              name: g.optionName ? `${g.productName} (${g.optionName})` : g.productName,
+              location: g.location,
+              expiryDate: b.expiryDate,
+              daysToExpiry: b.daysToExpiry ?? 0,
+              qty: b.qtyRemaining,
+            })),
+        )
+        .sort((a, b) => a.daysToExpiry - b.daysToExpiry)
+    : [];
+
+  const adjDocs = adjustments.data?.adjustments ?? [];
+  const adjNetChange = adjDocs.reduce((sum, a) => sum + a.totalChange, 0);
+  const adjCostImpact = adjustments.data?.canViewCost
+    ? adjDocs.reduce((sum, a) => sum + (a.totalCostImpact ?? 0), 0)
+    : null;
+
+  return (
+    <div className="mx-auto max-w-[1800px] px-3 pb-28 pt-3 sm:px-4 lg:px-6 lg:pb-8">
+      {/* Report picker — one dropdown, the same compact pattern as the
+          date filter, so 13 reports stay one tap away on the phone. */}
+      <label className="block">
+        <span className="text-xs font-semibold text-[var(--dim)]">{t("reports.pick")}</span>
+        <select
+          value={reportId}
+          onChange={(e) => { setReportId(e.target.value as ReportId); setReportQuery(""); }}
+          aria-label={t("reports.pick")}
+          className="mt-0.5 w-full max-w-md rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
+        >
+          {REPORT_OPTIONS.map((o) => (
+            <option key={o.id} value={o.id}>
+              {t(o.labelKey)}
+            </option>
+          ))}
+        </select>
+      </label>
+
+      <div className="mt-3">
+        <DateRangeFilter defaultPreset="today" onChange={setRange} />
+      </div>
+      {LOCATION_REPORTS.includes(reportId) && (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <div className="flex rounded-lg bg-[var(--surface-alt)] p-0.5" role="group" aria-label={t("reports.locationAria")}>
+            {(
+              [
+                ["all", t("reports.allLocations")],
+                ...saleLocs.map((l) => [l.code, locLabel(l.code)] as [string, string]),
+              ] as ["all" | SaleLocation, string][]
+            ).map(([l, label]) => (
+              <button
+                key={l}
+                type="button"
+                onClick={() => setLocFilter(l)}
+                aria-pressed={locFilter === l}
+                className={`rounded-md px-3.5 py-1.5 text-sm font-semibold ${locFilter === l ? "bg-[var(--surface)] text-[var(--text)]" : "text-[var(--dim)]"}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {reportId !== "pnl" && (
+        <input
+          type="search"
+          value={reportQuery}
+          onChange={(e) => setReportQuery(e.target.value)}
+          placeholder={lang === "en" ? "Search in this report…" : "ဒီ report ထဲမှာ ရှာပါ…"}
+          aria-label={lang === "en" ? "Search in this report" : "ဒီ report ထဲမှာ ရှာရန်"}
+          className="mt-2 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+        />
+      )}
+
+      {/* ---------- Profit & Loss ---------- */}
+      {reportId === "pnl" && (
+        <>
+          {report.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
+          {r && <ProfitLossReport r={r} />}
+        </>
+      )}
+
+      {/* ---------- Purchase & Sale ---------- */}
+      {reportId === "purchaseSale" && (
+        <>
+          {(report.isPending || hub.isPending) && (
+            <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>
+          )}
+          {h && r && (
+            <>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                <Panel>
+                  <p className="text-[13px] text-[var(--dim)]">စုစုပေါင်း အဝယ် (Purchase)</p>
+                  <p className="mt-0.5 text-xl font-bold tabular-nums text-[var(--text)]">
+                    {ks(h.purchaseSale.purchaseTotal)}
+                  </p>
+                  <p className="text-xs text-[var(--dim)]">
+                    {num(h.purchaseSale.purchaseCount)} စောင် · {num(h.purchaseSale.purchaseQty)} ခု ဝင်
+                  </p>
+                </Panel>
+                <Panel>
+                  <p className="text-[13px] text-[var(--dim)]">စုစုပေါင်း အရောင်း (Sale)</p>
+                  <p className="mt-0.5 text-xl font-bold tabular-nums text-[var(--text)]">
+                    {ks(h.purchaseSale.saleTotal)}
+                  </p>
+                  <p className="text-xs text-[var(--dim)]">
+                    {num(h.purchaseSale.saleVouchers)} စောင် · {num(h.purchaseSale.saleQty)} ခု ရောင်းထွက်
+                    {h.purchaseSale.saleDiscount > 0 && (
+                      <> · Discount {ks(h.purchaseSale.saleDiscount)}</>
+                    )}
+                  </p>
+                </Panel>
+              </div>
+              {r.byLocation.filter((l) => match(locLabel(l.location), l.location)).length > 0 && (
+                <>
+                  <ExportButtons
+                    data={{
+                      label: "Sales by Location",
+                      filename: "sales-by-location",
+                      headers: ["Location", "Vouchers", "Sales"],
+                      rows: r.byLocation
+                        .filter((l) => match(locLabel(l.location), l.location))
+                        .map((l) => [locLabel(l.location), l.vouchers, l.revenue]),
+                    }}
+                  />
+                  <DataTable ariaLabel="Sales by Location" minWidth={520}>
+                    <thead>
+                      <tr>
+                        <Th>Location</Th>
+                        <Th numeric>Vouchers</Th>
+                        <Th numeric>Sales</Th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {r.byLocation
+                        .filter((l) => match(locLabel(l.location), l.location))
+                        .map((l) => (
+                          <tr key={l.location}>
+                            <Td className="font-semibold">{locLabel(l.location)}</Td>
+                            <Td numeric>{num(l.vouchers)} စောင်</Td>
+                            <Td numeric className="font-bold">{ks(l.revenue)}</Td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </DataTable>
+                </>
+              )}
+              {r.bySource.filter((x) => match(sourceLabel(x.channel, x.page), x.channel, x.page)).length > 0 && (
+                <>
+                  <ExportButtons
+                    data={{
+                      label: "Sales by Source",
+                      filename: "sales-by-source",
+                      headers: ["Source", "Vouchers", "Sales"],
+                      rows: r.bySource
+                        .filter((x) => match(sourceLabel(x.channel, x.page), x.channel, x.page))
+                        .map((x) => [sourceLabel(x.channel, x.page), x.vouchers, x.revenue]),
+                    }}
+                  />
+                  <DataTable ariaLabel="Sales by Source" minWidth={520}>
+                    <thead>
+                      <tr>
+                        <Th>Source</Th>
+                        <Th numeric>Vouchers</Th>
+                        <Th numeric>Sales</Th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {r.bySource
+                        .filter((x) => match(sourceLabel(x.channel, x.page), x.channel, x.page))
+                        .map((x) => (
+                          <tr key={`${x.channel}|${x.page}`}>
+                            <Td className="font-semibold">{sourceLabel(x.channel, x.page)}</Td>
+                            <Td numeric>{num(x.vouchers)} စောင်</Td>
+                            <Td numeric className="font-bold">{ks(x.revenue)}</Td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </DataTable>
+                </>
+              )}
+              {r.byPayment.filter((p) => match(PAYMENT_LABELS[p.method] ?? p.method, p.method)).length > 0 && (
+                <>
+                  <ExportButtons
+                    data={{
+                      label: "Sales by Payment Method",
+                      filename: "sales-by-payment-method",
+                      headers: ["Payment Method", "Sales"],
+                      rows: r.byPayment
+                        .filter((p) => match(PAYMENT_LABELS[p.method] ?? p.method, p.method))
+                        .map((p) => [PAYMENT_LABELS[p.method] ?? p.method, p.revenue]),
+                    }}
+                  />
+                  <DataTable ariaLabel="Sales by Payment Method" minWidth={460}>
+                    <thead>
+                      <tr>
+                        <Th>Payment Method</Th>
+                        <Th numeric>Sales</Th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {r.byPayment
+                        .filter((p) => match(PAYMENT_LABELS[p.method] ?? p.method, p.method))
+                        .map((p) => (
+                          <tr key={p.method}>
+                            <Td>{PAYMENT_LABELS[p.method] ?? p.method}</Td>
+                            <Td numeric className="font-bold">{ks(p.revenue)}</Td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </DataTable>
+                </>
+              )}
+              {h.purchaseSale.purchaseCount === 0 && h.purchaseSale.saleVouchers === 0 && (
+                <EmptyNote text="ဒီကာလမှာ အဝယ် / အရောင်း မရှိသေးပါ" />
+              )}
+            </>
+          )}
+        </>
+      )}
+
+      {/* ---------- Stock Report ---------- */}
+      {reportId === "stock" && (
+        <>
+          {stock.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
+          {s && (
+            <>
+              <Panel>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  <div>
+                    <p className="text-[13px] text-[var(--dim)]">Stock တန်ဖိုး (ဝယ်ဈေး)</p>
+                    <p className="mt-0.5 text-lg font-bold tabular-nums text-[var(--text)]">
+                      {s.stockValue !== null ? ks(s.stockValue) : "Admin only"}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[13px] text-[var(--dim)]">Retail</p>
+                    <p className="mt-0.5 text-lg font-bold tabular-nums text-[var(--text)]">
+                      {s.stockValueRetail !== null ? ks(s.stockValueRetail) : "—"}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[13px] text-[var(--dim)]">Wholesale</p>
+                    <p className="mt-0.5 text-lg font-bold tabular-nums text-[var(--text)]">
+                      {s.stockValueWholesale !== null ? ks(s.stockValueWholesale) : "—"}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[13px] text-[var(--dim)]">Warehouse</p>
+                    <p className="mt-0.5 text-lg font-bold tabular-nums text-[var(--text)]">
+                      {s.stockValueWarehouse !== null ? ks(s.stockValueWarehouse) : "—"}
+                    </p>
+                  </div>
+                </div>
+                <p className="mt-2 text-xs text-[var(--dim)]">
+                  Stock နည်းနေတာ {num(s.lowStockCount)} မျိုး · သက်တမ်းကုန်တော့မယ် {num(s.expiringSoonCount)} ခု ·
+                  သက်တမ်းကုန်ပြီး {num(s.expiredCount)} ခု
+                </p>
+              </Panel>
+              {s.groups.length === 0 ? (
+                <EmptyNote text="Stock မရှိသေးပါ" />
+              ) : (
+                (() => {
+                  const groups = s.groups.filter((g) =>
+                    match(g.productName, g.optionName, g.brand, locLabel(g.location)),
+                  );
+                  if (groups.length === 0)
+                    return <EmptyNote text={t("common.noResults")} />;
+                  return (
+                    <>
+                      <ExportButtons
+                        data={{
+                          label: "Stock Report",
+                          filename: "stock-report",
+                          headers: ["Product", "Brand", "Location", "Batches", "Stock", "Status"],
+                          rows: groups.map((g) => [
+                            g.optionName ? `${g.productName} (${g.optionName})` : g.productName,
+                            g.brand,
+                            locLabel(g.location),
+                            g.batches.length,
+                            g.totalStock,
+                            g.lowStock ? "Stock နည်း" : "",
+                          ]),
+                        }}
+                      />
+                      <DataTable ariaLabel="Stock Report" minWidth={760}>
+                        <thead>
+                          <tr>
+                            <Th>Product</Th>
+                            <Th>Brand</Th>
+                            <Th>Location</Th>
+                            <Th numeric>Batches</Th>
+                            <Th numeric>Stock</Th>
+                            <Th>Status</Th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {groups.slice(0, 100).map((g) => (
+                            <tr key={`${g.optionId}-${g.location}`}>
+                              <Td className="min-w-52 font-semibold">
+                                {g.optionName ? `${g.productName} (${g.optionName})` : g.productName}
+                              </Td>
+                              <Td>{g.brand || "—"}</Td>
+                              <Td className="whitespace-nowrap">{locLabel(g.location)}</Td>
+                              <Td numeric>{num(g.batches.length)} ခု</Td>
+                              <Td numeric className="font-bold">{num(g.totalStock)} ခု</Td>
+                              <Td>
+                                {g.lowStock ? (
+                                  <span className="rounded bg-[var(--warn-bg)] px-1.5 py-0.5 text-[11px] font-bold text-[var(--warn)]">
+                                    Stock နည်း
+                                  </span>
+                                ) : (
+                                  "—"
+                                )}
+                              </Td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </DataTable>
+                      {groups.length > 100 && (
+                        <p className="mt-2 text-xs text-[var(--dim)]">
+                          ပထမ ၁၀၀ ပဲ ပြထားပါတယ် — အသေးစိတ်ကို Stock tab မှာ ကြည့်ပါ (Export မှာ အားလုံး ပါပါတယ်)
+                        </p>
+                      )}
+                    </>
+                  );
+                })()
+              )}
+            </>
+          )}
+        </>
+      )}
+
+      {/* ---------- Stock Expiry Report ---------- */}
+      {reportId === "expiry" && (
+        <>
+          {stock.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
+          {s && (
+            <>
+              <Panel>
+                <p className="text-sm text-[var(--dim)]">
+                  သက်တမ်းကုန်ပြီး <span className="font-bold text-[var(--danger)]">{num(s.expiredCount)} ခု</span> ·
+                  ရက် ၉၀ အတွင်း ကုန်တော့မယ်{" "}
+                  <span className="font-bold text-[var(--warn)]">{num(s.expiringSoonCount)} ခု</span>
+                </p>
+              </Panel>
+              {expiryRows.length === 0 ? (
+                <EmptyNote text="ရက် ၉၀ အတွင်း သက်တမ်းကုန်မယ့် batch မရှိပါ" />
+              ) : (
+                (() => {
+                  const rows = expiryRows.filter((b) =>
+                    match(b.name, locLabel(b.location), b.expiryDate ? fmtDate(b.expiryDate) : ""),
+                  );
+                  if (rows.length === 0) return <EmptyNote text={t("common.noResults")} />;
+                  return (
+                    <>
+                      <ExportButtons
+                        data={{
+                          label: "Stock Expiry Report",
+                          filename: "stock-expiry-report",
+                          headers: ["Product", "Location", "Expiry Date", "Qty", "Days to Expiry"],
+                          rows: rows.map((b) => [
+                            b.name,
+                            locLabel(b.location),
+                            b.expiryDate ? fmtDate(b.expiryDate) : "",
+                            b.qty,
+                            b.daysToExpiry,
+                          ]),
+                        }}
+                      />
+                      <DataTable ariaLabel="Stock Expiry Report" minWidth={760}>
+                        <thead>
+                          <tr>
+                            <Th>Product</Th>
+                            <Th>Location</Th>
+                            <Th>Expiry Date</Th>
+                            <Th numeric>Qty</Th>
+                            <Th>Status</Th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {rows.map((b) => (
+                            <tr key={b.key}>
+                              <Td className="min-w-52 font-semibold">{b.name}</Td>
+                              <Td className="whitespace-nowrap">{locLabel(b.location)}</Td>
+                              <Td className="whitespace-nowrap tabular-nums">
+                                {b.expiryDate ? fmtDate(b.expiryDate) : "—"}
+                              </Td>
+                              <Td numeric className="font-bold">{num(b.qty)} ခု</Td>
+                              <Td>
+                                <span
+                                  className={`rounded-md px-2 py-1 text-xs font-bold ${
+                                    b.daysToExpiry < 0
+                                      ? "bg-[var(--danger-bg)] text-[var(--danger)]"
+                                      : "bg-[var(--warn-bg)] text-[var(--warn)]"
+                                  }`}
+                                >
+                                  {b.daysToExpiry < 0
+                                    ? `ကုန်ပြီး ${num(-b.daysToExpiry)} ရက်`
+                                    : `နောက် ${num(b.daysToExpiry)} ရက်`}
+                                </span>
+                              </Td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </DataTable>
+                    </>
+                  );
+                })()
+              )}
+            </>
+          )}
+        </>
+      )}
+
+      {/* ---------- Stock Adjustment Report ---------- */}
+      {reportId === "adjustment" && (
+        <>
+          {adjustments.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
+          {adjustments.data && (
+            <>
+              <Panel>
+                <p className="text-sm text-[var(--dim)]">
+                  Adjustment စာရွက် {num(adjDocs.length)} စောင် · အသားတင် ပြောင်းလဲမှု{" "}
+                  <span className="font-bold text-[var(--text)]">
+                    {adjNetChange > 0 ? "+" : ""}
+                    {num(adjNetChange)} ခု
+                  </span>
+                  {adjCostImpact !== null && (
+                    <>
+                      {" "}· ဝယ်ဈေး သက်ရောက်မှု{" "}
+                      <span
+                        className={`font-bold ${adjCostImpact < 0 ? "text-[var(--danger)]" : "text-[var(--ok)]"}`}
+                      >
+                        {adjCostImpact < 0 ? "−" : "+"}
+                        {ks(Math.abs(adjCostImpact))}
+                      </span>
+                    </>
+                  )}
+                </p>
+              </Panel>
+              {adjDocs.length === 0 ? (
+                <EmptyNote text="ဒီကာလမှာ Stock Adjustment မရှိသေးပါ" />
+              ) : (
+                (() => {
+                  const docs = adjDocs.filter((a) =>
+                    match(
+                      a.referenceNo,
+                      locLabel(a.location),
+                      a.reasonLabel,
+                      a.createdBy,
+                      a.note,
+                      ...a.items.map((it) => it.productName),
+                    ),
+                  );
+                  if (docs.length === 0) return <EmptyNote text={t("common.noResults")} />;
+                  const showCost = docs.some((a) => a.totalCostImpact !== null);
+                  const flatRows = docs.flatMap((a) =>
+                    a.items.map((it) => ({ a, it })),
+                  );
+                  return (
+                    <>
+                      <ExportButtons
+                        data={{
+                          label: "Stock Adjustment Report",
+                          filename: "stock-adjustment-report",
+                          headers: [
+                            "Date",
+                            "Reference No",
+                            "Location",
+                            "Reason",
+                            "Product",
+                            "System Qty",
+                            "Counted Qty",
+                            "Change",
+                            ...(showCost ? ["Cost Impact"] : []),
+                            "Created By",
+                            "Note",
+                          ],
+                          rows: flatRows.map(({ a, it }) => [
+                            fmtDateTime(a.createdAt),
+                            a.referenceNo,
+                            locLabel(a.location),
+                            a.reasonLabel,
+                            it.optionName ? `${it.productName} (${it.optionName})` : it.productName,
+                            it.systemQty,
+                            it.countedQty,
+                            it.qtyChange,
+                            ...(showCost ? [it.costImpact ?? ""] : []),
+                            a.createdBy,
+                            a.note,
+                          ]),
+                        }}
+                      />
+                      <DataTable ariaLabel="Stock Adjustment Report" minWidth={1080}>
+                        <thead>
+                          <tr>
+                            <Th>Date</Th>
+                            <Th>Reference No</Th>
+                            <Th>Location</Th>
+                            <Th>Reason</Th>
+                            <Th>Product</Th>
+                            <Th numeric>System</Th>
+                            <Th numeric>Counted</Th>
+                            <Th numeric>Change</Th>
+                            {showCost && <Th numeric>Cost Impact</Th>}
+                            <Th>Created By</Th>
+                            <Th>Note</Th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {flatRows.map(({ a, it }, i) => (
+                            <tr key={`${a.id}-${i}`}>
+                              <Td className="whitespace-nowrap text-[13px]">{fmtDateTime(a.createdAt)}</Td>
+                              <Td className="whitespace-nowrap font-bold">{a.referenceNo}</Td>
+                              <Td className="whitespace-nowrap">{locLabel(a.location)}</Td>
+                              <Td className="whitespace-nowrap">{a.reasonLabel}</Td>
+                              <Td className="min-w-48 font-semibold">
+                                {it.optionName ? `${it.productName} (${it.optionName})` : it.productName}
+                              </Td>
+                              <Td numeric>{num(it.systemQty)}</Td>
+                              <Td numeric>{num(it.countedQty)}</Td>
+                              <Td
+                                numeric
+                                className={`font-bold ${
+                                  it.qtyChange < 0 ? "text-[var(--danger)]" : "text-[var(--ok)]"
+                                }`}
+                              >
+                                {it.qtyChange > 0 ? "+" : ""}
+                                {num(it.qtyChange)}
+                              </Td>
+                              {showCost && (
+                                <Td numeric>
+                                  {it.costImpact !== null
+                                    ? `${it.costImpact < 0 ? "−" : "+"}${ks(Math.abs(it.costImpact))}`
+                                    : "—"}
+                                </Td>
+                              )}
+                              <Td className="whitespace-nowrap">{a.createdBy || "—"}</Td>
+                              <Td className="min-w-36 text-[13px] text-[var(--dim)]">{a.note || "—"}</Td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </DataTable>
+                    </>
+                  );
+                })()
+              )}
+            </>
+          )}
+        </>
+      )}
+
+      {/* ---------- Trending Products ---------- */}
+      {reportId === "trending" && (
+        <>
+          {report.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
+          {r &&
+            (() => {
+              const rows = [...r.byProduct]
+                .sort((a, b) => b.qty - a.qty)
+                .slice(0, 20)
+                .filter((p) => match(p.name));
+              if (rows.length === 0)
+                return (
+                  <EmptyNote
+                    text={rq ? t("common.noResults") : "ဒီကာလမှာ အရောင်း မရှိသေးပါ"}
+                  />
+                );
+              const showProfit = rows.some((p) => p.profit !== null);
+              return (
+                <>
+                  <ExportButtons
+                    data={{
+                      label: "Trending Products",
+                      filename: "trending-products",
+                      headers: ["Rank", "Product", "Qty Sold", "Sales", ...(showProfit ? ["Profit"] : [])],
+                      rows: rows.map((p, i) => [
+                        i + 1,
+                        p.name,
+                        p.qty,
+                        p.revenue,
+                        ...(showProfit ? [p.profit ?? ""] : []),
+                      ]),
+                    }}
+                  />
+                  <DataTable ariaLabel="Trending Products" minWidth={640}>
+                    <thead>
+                      <tr>
+                        <Th numeric>Rank</Th>
+                        <Th>Product</Th>
+                        <Th numeric>Qty Sold</Th>
+                        <Th numeric>Sales</Th>
+                        {showProfit && <Th numeric>အမြတ် (Profit)</Th>}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {rows.map((p, i) => (
+                        <tr key={p.name}>
+                          <Td numeric className="text-base font-bold text-[var(--accent)]">
+                            {num(i + 1)}
+                          </Td>
+                          <Td className="min-w-52 font-semibold">{p.name}</Td>
+                          <Td numeric>{num(p.qty)} ခု</Td>
+                          <Td numeric>{ks(p.revenue)}</Td>
+                          {showProfit && (
+                            <Td
+                              numeric
+                              className={`font-bold ${
+                                p.profit !== null && p.profit < 0
+                                  ? "text-[var(--danger)]"
+                                  : "text-[var(--ok)]"
+                              }`}
+                            >
+                              {p.profit !== null ? ks(p.profit) : "—"}
+                            </Td>
+                          )}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </DataTable>
+                </>
+              );
+            })()}
+        </>
+      )}
+
+      {/* ---------- Product Sell Report ---------- */}
+      {reportId === "productSell" && (
+        <>
+          {report.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
+          {r && (
+            <GroupList
+              rows={r.byProduct.filter((p) => match(p.name))}
+              label="Product Sell Report"
+              filename="product-sell-report"
+              nameHeader="Product"
+            />
+          )}
+        </>
+      )}
+
+      {/* ---------- Product Purchase Report ---------- */}
+      {reportId === "productPurchase" && (
+        <>
+          {hub.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
+          {h &&
+            (h.productPurchase.length === 0 ? (
+              <EmptyNote text="ဒီကာလမှာ အဝယ် မရှိသေးပါ" />
+            ) : (
+              (() => {
+                const rows = h.productPurchase.filter((p) => match(p.name));
+                if (rows.length === 0) return <EmptyNote text={t("common.noResults")} />;
+                const showCost = rows.some((p) => p.cost !== null);
+                return (
+                  <>
+                    <ExportButtons
+                      data={{
+                        label: "Product Purchase Report",
+                        filename: "product-purchase-report",
+                        headers: ["Product", "Qty In", ...(showCost ? ["Total Cost"] : [])],
+                        rows: rows.map((p) => [
+                          p.name,
+                          p.qty,
+                          ...(showCost ? [p.cost ?? ""] : []),
+                        ]),
+                      }}
+                    />
+                    <DataTable ariaLabel="Product Purchase Report" minWidth={560}>
+                      <thead>
+                        <tr>
+                          <Th>Product</Th>
+                          <Th numeric>Qty In</Th>
+                          {showCost && <Th numeric>Total Cost</Th>}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((p) => (
+                          <tr key={p.name}>
+                            <Td className="min-w-52 font-semibold">{p.name}</Td>
+                            <Td numeric>{num(p.qty)} ခု</Td>
+                            {showCost && (
+                              <Td numeric className="font-bold">
+                                {p.cost !== null ? ks(p.cost) : "—"}
+                              </Td>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </DataTable>
+                  </>
+                );
+              })()
+            ))}
+        </>
+      )}
+
+      {/* ---------- Purchase Payment Report ---------- */}
+      {reportId === "purchasePayment" && (
+        <>
+          {hub.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
+          {h && (
+            <>
+              <DataTable ariaLabel="Purchase Payment Summary" minWidth={420}>
+                <thead>
+                  <tr>
+                    <Th>Item</Th>
+                    <Th numeric>Amount</Th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <SummaryRow
+                    label="Supplier တွေကို ပေးပြီး စုစုပေါင်း"
+                    sub={`${num(h.purchasePayments.count)} ကြိမ်`}
+                    value={ks(h.purchasePayments.total)}
+                    strong
+                  />
+                </tbody>
+              </DataTable>
+              <MethodSummary rows={h.purchasePayments.byMethod} />
+              {h.purchasePayments.rows.length === 0 ? (
+                <EmptyNote text="ဒီကာလမှာ Purchase payment မရှိသေးပါ" />
+              ) : (
+                (() => {
+                  const rows = h.purchasePayments.rows.filter((p) =>
+                    match(
+                      p.party,
+                      p.purchaseRef,
+                      p.referenceNo,
+                      PAYMENT_LABELS[p.method] ?? p.method,
+                      p.note,
+                      fmtDateTime(p.paidAt),
+                    ),
+                  );
+                  if (rows.length === 0) return <EmptyNote text={t("common.noResults")} />;
+                  return (
+                    <>
+                      <ExportButtons
+                        data={{
+                          label: "Purchase Payment Report",
+                          filename: "purchase-payment-report",
+                          headers: ["Date", "Supplier", "Purchase Reference", "Reference No", "Payment Method", "Amount", "Note"],
+                          rows: rows.map((p) => [
+                            fmtDateTime(p.paidAt),
+                            p.party || "Supplier",
+                            p.purchaseRef ?? "",
+                            p.referenceNo,
+                            PAYMENT_LABELS[p.method] ?? p.method,
+                            p.amount,
+                            p.note,
+                          ]),
+                        }}
+                      />
+                      <DataTable ariaLabel="Purchase Payment Report" minWidth={980}>
+                        <thead>
+                          <tr>
+                            <Th>Date</Th>
+                            <Th>Supplier</Th>
+                            <Th>Purchase Reference</Th>
+                            <Th>Reference No</Th>
+                            <Th>Payment Method</Th>
+                            <Th numeric>Amount</Th>
+                            <Th>Note</Th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {rows.map((p) => (
+                            <tr key={`${p.kind}-${p.id}`}>
+                              <Td className="whitespace-nowrap text-[13px]">{fmtDateTime(p.paidAt)}</Td>
+                              <Td className="min-w-44 font-semibold">{p.party || "Supplier"}</Td>
+                              <Td className="whitespace-nowrap">{p.purchaseRef || "—"}</Td>
+                              <Td className="whitespace-nowrap tabular-nums">{p.referenceNo || "—"}</Td>
+                              <Td className="whitespace-nowrap">
+                                {PAYMENT_LABELS[p.method] ?? p.method}
+                                {p.kind === "supplier" && (
+                                  <span className="block text-xs text-[var(--dim)]">Supplier payment</span>
+                                )}
+                              </Td>
+                              <Td numeric className="font-bold">{ks(p.amount)}</Td>
+                              <Td className="min-w-36 text-[13px] text-[var(--dim)]">{p.note || "—"}</Td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </DataTable>
+                    </>
+                  );
+                })()
+              )}
+            </>
+          )}
+        </>
+      )}
+
+      {/* ---------- Sell Payment Report ---------- */}
+      {reportId === "sellPayment" && (
+        <>
+          {hub.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
+          {h && (
+            <>
+              <DataTable ariaLabel="Sell Payment Summary" minWidth={420}>
+                <thead>
+                  <tr>
+                    <Th>Item</Th>
+                    <Th numeric>Amount</Th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <SummaryRow
+                    label="Customer တွေဆီက ရပြီး စုစုပေါင်း"
+                    sub={`${num(h.sellPayments.count)} ကြိမ် (ရောင်းချိန် ပေးတာရော၊ Due နောက်မှ ပေးတာရော)`}
+                    value={ks(h.sellPayments.total)}
+                    strong
+                  />
+                </tbody>
+              </DataTable>
+              <MethodSummary rows={h.sellPayments.byMethod} />
+              {h.sellPayments.rows.length === 0 ? (
+                <EmptyNote text="ဒီကာလမှာ Sell payment မရှိသေးပါ" />
+              ) : (
+                (() => {
+                  const rows = h.sellPayments.rows.filter((p) =>
+                    match(
+                      p.voucherNo,
+                      p.referenceNo,
+                      p.customerName,
+                      PAYMENT_LABELS[p.method] ?? p.method,
+                      p.note,
+                      fmtDateTime(p.paidAt),
+                    ),
+                  );
+                  if (rows.length === 0) return <EmptyNote text={t("common.noResults")} />;
+                  return (
+                    <>
+                      <ExportButtons
+                        data={{
+                          label: "Sell Payment Report",
+                          filename: "sell-payment-report",
+                          headers: ["Date", "Invoice No", "Customer name", "Reference No", "Payment Method", "Amount", "Note"],
+                          rows: rows.map((p) => [
+                            fmtDateTime(p.paidAt),
+                            p.voucherNo,
+                            p.customerName,
+                            p.referenceNo,
+                            PAYMENT_LABELS[p.method] ?? p.method,
+                            p.amount,
+                            p.note,
+                          ]),
+                        }}
+                      />
+                      <DataTable ariaLabel="Sell Payment Report" minWidth={980}>
+                        <thead>
+                          <tr>
+                            <Th>Date</Th>
+                            <Th>Invoice No</Th>
+                            <Th>Customer name</Th>
+                            <Th>Reference No</Th>
+                            <Th>Payment Method</Th>
+                            <Th numeric>Amount</Th>
+                            <Th>Note</Th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {rows.map((p) => (
+                            <tr key={`${p.kind}-${p.id}-${p.paidAt}`}>
+                              <Td className="whitespace-nowrap text-[13px]">{fmtDateTime(p.paidAt)}</Td>
+                              <Td className="whitespace-nowrap font-semibold">{p.voucherNo || "—"}</Td>
+                              <Td className="min-w-40">{p.customerName || "—"}</Td>
+                              <Td className="whitespace-nowrap tabular-nums">{p.referenceNo || "—"}</Td>
+                              <Td className="whitespace-nowrap">{PAYMENT_LABELS[p.method] ?? p.method}</Td>
+                              <Td numeric className="font-bold">{ks(p.amount)}</Td>
+                              <Td className="min-w-36 text-[13px] text-[var(--dim)]">{p.note || "—"}</Td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </DataTable>
+                    </>
+                  );
+                })()
+              )}
+            </>
+          )}
+        </>
+      )}
+
+      {/* ---------- Supplier & Customer Report ---------- */}
+      {reportId === "supplierCustomer" && (
+        <>
+          {hub.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
+          {h && (
+            <>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                <Panel>
+                  <p className="text-[13px] text-[var(--dim)]">Supplier ပေးရန် ကျန် (Due)</p>
+                  <p className="mt-0.5 text-xl font-bold tabular-nums text-[var(--warn)]">
+                    {ks(h.supplierCustomer.totalSupplierDue)}
+                  </p>
+                </Panel>
+                <Panel>
+                  <p className="text-[13px] text-[var(--dim)]">Customer ဆီက ရရန် ကျန် (Due)</p>
+                  <p className="mt-0.5 text-xl font-bold tabular-nums text-[var(--warn)]">
+                    {ks(h.supplierCustomer.totalCustomerDue)}
+                  </p>
+                </Panel>
+              </div>
+
+              <h2 className="mt-5 text-[15px] font-bold text-[var(--text)]">Supplier အလိုက်</h2>
+              {h.supplierCustomer.suppliers.length === 0 ? (
+                <EmptyNote text="Supplier မရှိသေးပါ" />
+              ) : (
+                (() => {
+                  const rows = [...h.supplierCustomer.suppliers]
+                    .sort((a, b) => b.due - a.due)
+                    .filter((sup) => match(sup.businessName, sup.mobile));
+                  if (rows.length === 0) return <EmptyNote text={t("common.noResults")} />;
+                  return (
+                    <>
+                      <ExportButtons
+                        data={{
+                          label: "Supplier Report",
+                          filename: "supplier-report",
+                          headers: ["Supplier", "Mobile", "Purchases", "Total Purchased", "Total Paid", "Due", "Advance"],
+                          rows: rows.map((sup) => [
+                            sup.businessName,
+                            sup.mobile,
+                            sup.purchaseCount,
+                            sup.totalPurchased,
+                            sup.totalPaid,
+                            sup.due,
+                            sup.advance,
+                          ]),
+                        }}
+                      />
+                      <DataTable ariaLabel="Supplier အလိုက်" minWidth={900}>
+                        <thead>
+                          <tr>
+                            <Th>Supplier</Th>
+                            <Th>Mobile</Th>
+                            <Th numeric>Purchases</Th>
+                            <Th numeric>Total Purchased</Th>
+                            <Th numeric>Total Paid</Th>
+                            <Th numeric>Due</Th>
+                            <Th numeric>Advance</Th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {rows.map((sup) => (
+                            <tr key={sup.id}>
+                              <Td className="min-w-44 font-semibold">{sup.businessName}</Td>
+                              <Td className="whitespace-nowrap tabular-nums">{sup.mobile}</Td>
+                              <Td numeric>{num(sup.purchaseCount)} စောင်</Td>
+                              <Td numeric>{ks(sup.totalPurchased)}</Td>
+                              <Td numeric>{ks(sup.totalPaid)}</Td>
+                              <Td numeric>
+                                {sup.due > 0 ? (
+                                  <span className="font-bold text-[var(--warn)]">Due {ks(sup.due)}</span>
+                                ) : sup.advance > 0 ? (
+                                  <span className="font-bold text-[var(--ok)]">Paid</span>
+                                ) : (
+                                  <span className="font-bold text-[var(--ok)]">Paid</span>
+                                )}
+                              </Td>
+                              <Td numeric>
+                                {sup.advance > 0 ? (
+                                  <span className="font-bold text-[var(--ok)]">{ks(sup.advance)}</span>
+                                ) : (
+                                  ks(0)
+                                )}
+                              </Td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </DataTable>
+                    </>
+                  );
+                })()
+              )}
+
+              <h2 className="mt-5 text-[15px] font-bold text-[var(--text)]">Customer အလိုက်</h2>
+              {(() => {
+                const rows = h.supplierCustomer.customers
+                  .filter((c) => c.totalSpent > 0 || c.due > 0)
+                  .sort((a, b) => b.totalSpent - a.totalSpent)
+                  .filter((c) => match(c.name, c.phone));
+                if (rows.length === 0)
+                  return (
+                    <EmptyNote
+                      text={rq ? t("common.noResults") : "Customer အရောင်း မရှိသေးပါ"}
+                    />
+                  );
+                return (
+                  <>
+                    <ExportButtons
+                      data={{
+                        label: "Customer Report",
+                        filename: "customer-report",
+                        headers: ["Customer name", "Phone", "Vouchers", "Total Spent", "Due"],
+                        rows: rows.map((c) => [c.name, c.phone, c.vouchers, c.totalSpent, c.due]),
+                      }}
+                    />
+                    <DataTable ariaLabel="Customer အလိုက်" minWidth={760}>
+                      <thead>
+                        <tr>
+                          <Th>Customer name</Th>
+                          <Th>Phone</Th>
+                          <Th numeric>Vouchers</Th>
+                          <Th numeric>Total Spent</Th>
+                          <Th numeric>Due</Th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((c) => (
+                          <tr key={c.id}>
+                            <Td className="min-w-44 font-semibold">{c.name}</Td>
+                            <Td className="whitespace-nowrap tabular-nums">{c.phone || "—"}</Td>
+                            <Td numeric>{num(c.vouchers)} စောင်</Td>
+                            <Td numeric>{ks(c.totalSpent)}</Td>
+                            <Td numeric>
+                              {c.due > 0 ? (
+                                <span className="font-bold text-[var(--warn)]">Due {ks(c.due)}</span>
+                              ) : (
+                                ks(0)
+                              )}
+                            </Td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </DataTable>
+                  </>
+                );
+              })()}
+            </>
+          )}
+        </>
+      )}
+
+      {/* ---------- Expense Report ---------- */}
+      {reportId === "expense" && (
+        <>
+          {hub.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
+          {h && (
+            <>
+              <DataTable ariaLabel="Expense Summary" minWidth={420}>
+                <thead>
+                  <tr>
+                    <Th>Item</Th>
+                    <Th numeric>Amount</Th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <SummaryRow
+                    label={lang === "en" ? "Total Expense" : "စုစုပေါင်း Expense"}
+                    sub={
+                      lang === "en"
+                        ? `${num(h.expenses.count)} items`
+                        : `${num(h.expenses.count)} ခု`
+                    }
+                    value={ks(h.expenses.total)}
+                    strong
+                  />
+                </tbody>
+              </DataTable>
+              {h.expenses.byCategory.filter((c) =>
+                match(EXPENSE_LABELS[c.category] ?? c.category),
+              ).length > 0 && (
+                <>
+                  <ExportButtons
+                    data={{
+                      label: "Expense by Category",
+                      filename: "expense-by-category",
+                      headers: ["Category", "Count", "Amount"],
+                      rows: h.expenses.byCategory
+                        .filter((c) => match(EXPENSE_LABELS[c.category] ?? c.category))
+                        .map((c) => [EXPENSE_LABELS[c.category] ?? c.category, c.count, c.amount]),
+                    }}
+                  />
+                  <DataTable ariaLabel="Expense by Category" minWidth={480}>
+                    <thead>
+                      <tr>
+                        <Th>Category</Th>
+                        <Th numeric>Count</Th>
+                        <Th numeric>Amount</Th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {h.expenses.byCategory
+                        .filter((c) => match(EXPENSE_LABELS[c.category] ?? c.category))
+                        .map((c) => (
+                          <tr key={c.category}>
+                            <Td>{EXPENSE_LABELS[c.category] ?? c.category}</Td>
+                            <Td numeric>
+                              {num(c.count)} {lang === "en" ? "items" : "ခု"}
+                            </Td>
+                            <Td numeric className="font-bold">{ks(c.amount)}</Td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </DataTable>
+                </>
+              )}
+              {h.expenses.rows.length === 0 ? (
+                <EmptyNote text={t("exp.empty")} />
+              ) : (
+                (() => {
+                  const rows = h.expenses.rows.filter((e) =>
+                    match(
+                      EXPENSE_LABELS[e.category] ?? e.category,
+                      e.transferRef,
+                      PAYMENT_LABELS[e.method] ?? e.method,
+                      e.note,
+                      fmtDate(e.date),
+                    ),
+                  );
+                  if (rows.length === 0) return <EmptyNote text={t("common.noResults")} />;
+                  return (
+                    <>
+                      <ExportButtons
+                        data={{
+                          label: "Expense Report",
+                          filename: "expense-report",
+                          headers: ["Date", "Category", "Transfer Reference", "Payment Method", "Amount", "Note"],
+                          rows: rows.map((e) => [
+                            fmtDate(e.date),
+                            EXPENSE_LABELS[e.category] ?? e.category,
+                            e.transferRef ?? "",
+                            PAYMENT_LABELS[e.method] ?? e.method,
+                            e.amount,
+                            e.note,
+                          ]),
+                        }}
+                      />
+                      <DataTable ariaLabel="Expense Report" minWidth={860}>
+                        <thead>
+                          <tr>
+                            <Th>Date</Th>
+                            <Th>Category</Th>
+                            <Th>Transfer Reference</Th>
+                            <Th>Payment Method</Th>
+                            <Th numeric>Amount</Th>
+                            <Th>Note</Th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {rows.map((e) => (
+                            <tr key={e.id}>
+                              <Td className="whitespace-nowrap tabular-nums">{fmtDate(e.date)}</Td>
+                              <Td className="min-w-36 font-semibold">
+                                {EXPENSE_LABELS[e.category] ?? e.category}
+                              </Td>
+                              <Td className="whitespace-nowrap">{e.transferRef || "—"}</Td>
+                              <Td className="whitespace-nowrap">{PAYMENT_LABELS[e.method] ?? e.method}</Td>
+                              <Td numeric className="font-bold">{ks(e.amount)}</Td>
+                              <Td className="min-w-36 text-[13px] text-[var(--dim)]">{e.note || "—"}</Td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </DataTable>
+                    </>
+                  );
+                })()
+              )}
+            </>
+          )}
+        </>
+      )}
+
+      {/* ---------- Activity Log ---------- */}
+      {reportId === "activity" && (
+        <>
+          {hub.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
+          {h &&
+            (h.activities.length === 0 ? (
+              <EmptyNote text="ဒီကာလမှာ activity မရှိသေးပါ" />
+            ) : (
+              (() => {
+                const rows = h.activities.filter((a) =>
+                  match(
+                    ACTIVITY_LABELS[a.action] ?? a.action,
+                    a.voucherNo,
+                    a.customerName,
+                    a.byWhom,
+                    a.note,
+                    fmtDateTime(a.createdAt),
+                  ),
+                );
+                if (rows.length === 0) return <EmptyNote text={t("common.noResults")} />;
+                return (
+                  <>
+                    <ExportButtons
+                      data={{
+                        label: "Activity Log",
+                        filename: "activity-log",
+                        headers: ["Date", "Action", "Invoice No", "Customer name", "By", "Status Change", "Note"],
+                        rows: rows.map((a) => [
+                          fmtDateTime(a.createdAt),
+                          ACTIVITY_LABELS[a.action] ?? a.action,
+                          a.voucherNo,
+                          a.customerName,
+                          a.byWhom,
+                          a.statusFrom && a.statusTo ? `${a.statusFrom} → ${a.statusTo}` : "",
+                          a.note,
+                        ]),
+                      }}
+                    />
+                    <DataTable ariaLabel="Activity Log" minWidth={980}>
+                      <thead>
+                        <tr>
+                          <Th>Date</Th>
+                          <Th>Action</Th>
+                          <Th>Invoice No</Th>
+                          <Th>Customer name</Th>
+                          <Th>By</Th>
+                          <Th>Status Change</Th>
+                          <Th>Note</Th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((a) => (
+                          <tr key={a.id}>
+                            <Td className="whitespace-nowrap text-[13px]">{fmtDateTime(a.createdAt)}</Td>
+                            <Td className="min-w-44 font-semibold">
+                              {ACTIVITY_LABELS[a.action] ?? a.action}
+                            </Td>
+                            <Td className="whitespace-nowrap">{a.voucherNo || "—"}</Td>
+                            <Td className="min-w-36">{a.customerName || "—"}</Td>
+                            <Td className="whitespace-nowrap">{a.byWhom || "—"}</Td>
+                            <Td className="whitespace-nowrap">
+                              {a.statusFrom && a.statusTo
+                                ? `${a.statusFrom} → ${a.statusTo}`
+                                : "—"}
+                            </Td>
+                            <Td className="min-w-40 text-[13px] text-[var(--dim)]">{a.note || "—"}</Td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </DataTable>
+                  </>
+                );
+              })()
+            ))}
+        </>
+      )}
+    </div>
+  );
+}

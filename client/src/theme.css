@@ -1,0 +1,153 @@
+@import url('https://fonts.googleapis.com/css2?family=Noto+Sans+Myanmar:wght@400;500;600;700;800&display=swap');
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+  --font-sans: "Noto Sans Myanmar", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #f6f6f7;
+  --surface: #ffffff;
+  --surface-alt: #efeff1;
+  --text: #1d1d20;
+  --dim: #6f6f76;
+  --border: #e3e3e6;
+  --accent: #d7427e;
+  --on-accent: #ffffff;
+  --accent-deep: #934994;
+  --accent-ink: #ffffff;
+  --warn: #b97a16;
+  --warn-bg: #fdf3e0;
+  --danger: #c22e4d;
+  --danger-bg: #fdeef1;
+  --ok: #1e7d4f;
+  --ok-bg: #e8f6ee;
+  --radius: 10px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-alt);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161618;
+    --surface: #1f1f22;
+    --surface-alt: #26262a;
+    --text: #f2f2f4;
+    --dim: #a3a3ab;
+    --border: #333338;
+    --accent: #ec6ba1;
+    --on-accent: #1d1d20;
+    --accent-deep: #c084d8;
+    --accent-ink: #1d1d20;
+    --warn: #e8b45a;
+    --warn-bg: #3d2f16;
+    --danger: #ff8fa5;
+    --danger-bg: #40202a;
+    --ok: #6fd598;
+    --ok-bg: #1d3527;
+  }
+}
+
+html {
+  font-family: var(--font-sans);
+}
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+}
+
+/* POS list tables (DataTable.tsx): row separators + zebra striping so
+   a long list scans like the UltimatePOS table. */
+.pos-table tbody tr {
+  border-top: 1px solid var(--border);
+}
+.pos-table tbody tr:nth-child(even) {
+  background: color-mix(in srgb, var(--surface-alt) 45%, transparent);
+}
+
+/* Wholesale voucher / invoice: A5 paper (Pyae, 2026-12-09 — wholesale
+   does not use the 80mm thermal printer). The named page makes the
+   browser print dialog default to A5 for these sheets; Retail
+   vouchers keep the thermal width below. */
+@page a5-voucher {
+  size: A5 portrait;
+  margin: 8mm;
+}
+
+/* Receipt print: only the voucher sheet prints. */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .receipt-sheet, .receipt-sheet *,
+  .transfer-sheet, .transfer-sheet *,
+  .invoice-sheet, .invoice-sheet *,
+  .packing-sheet, .packing-sheet * {
+    visibility: visible;
+  }
+  .receipt-sheet {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 80mm;
+    box-shadow: none !important;
+  }
+  /* 58mm paper choice (Settings → Receipt Printers). */
+  .receipt-sheet.paper-58 {
+    width: 58mm;
+  }
+  /* Wholesale A5 voucher: fill the A5 page (named @page above). */
+  .receipt-sheet.paper-a5 {
+    page: a5-voucher;
+    width: 100%;
+    max-width: none !important;
+    box-shadow: none !important;
+  }
+  /* Stock transfer document: full page width (A4-friendly). */
+  .transfer-sheet {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 100%;
+    max-width: none !important;
+    box-shadow: none !important;
+  }
+  /* Sell Details printouts (invoice / packing slip): hidden on screen,
+     shown full-width only for the print that requested them. */
+  .invoice-sheet, .packing-sheet {
+    display: block !important;
+    position: absolute;
+    inset: 0 auto auto 0;
+    left: 0 !important;
+    width: 100%;
+    max-width: none !important;
+    box-shadow: none !important;
+  }
+  /* Wholesale invoice reprint (Sell Details → Print Invoice): A5. */
+  .invoice-sheet.paper-a5 {
+    page: a5-voucher;
+  }
+}

@@ -117,41 +117,52 @@ export function ContactsScreen({
 }: {
   onNewPurchase: (supplierId: number) => void;
 }) {
+  const { can } = useAuth();
   const [view, setView] = useState<"suppliers" | "customers">("suppliers");
+  // Same hide-without-view-permission rule as the section tabs
+  // (Pyae, 2026-12-09): Suppliers exists only with suppliers.view,
+  // Customers only with customers.view (Manager sees Customers
+  // only; Stock Keeper sees Suppliers only).
+  const tabs = [
+    ...(can("suppliers.view")
+      ? [{ id: "suppliers" as const, label: "Suppliers" }]
+      : []),
+    ...(can("customers.view")
+      ? [{ id: "customers" as const, label: "Customers" }]
+      : []),
+  ];
+  const activeView = tabs.some((t) => t.id === view) ? view : tabs[0]?.id;
   return (
     <div className="mx-auto max-w-[1800px] px-3 pb-28 pt-3 sm:px-4 lg:px-6 lg:pb-8">
-      <div
-        role="tablist"
-        aria-label="Suppliers နဲ့ Customers ရွေးရန်"
-        className="flex rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1"
-      >
-        {(
-          [
-            { id: "suppliers", label: "Suppliers" },
-            { id: "customers", label: "Customers" },
-          ] as const
-        ).map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            role="tab"
-            aria-selected={view === t.id}
-            onClick={() => setView(t.id)}
-            className={`flex-1 rounded-lg py-2 text-sm font-bold ${
-              view === t.id
-                ? "bg-[var(--accent)] text-[var(--on-accent)]"
-                : "text-[var(--dim)]"
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
-      {view === "suppliers" ? (
-        <SuppliersView onNewPurchase={onNewPurchase} />
-      ) : (
-        <CustomersView />
+      {tabs.length > 1 && (
+        <div
+          role="tablist"
+          aria-label="Suppliers နဲ့ Customers ရွေးရန်"
+          className="flex rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1"
+        >
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={activeView === t.id}
+              onClick={() => setView(t.id)}
+              className={`flex-1 rounded-lg py-2 text-sm font-bold ${
+                activeView === t.id
+                  ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                  : "text-[var(--dim)]"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
       )}
+      {activeView === "suppliers" ? (
+        <SuppliersView onNewPurchase={onNewPurchase} />
+      ) : activeView === "customers" ? (
+        <CustomersView />
+      ) : null}
     </div>
   );
 }
@@ -570,13 +581,17 @@ function SupplierDetail({
             </div>
 
             <div className="mt-3 flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => onNewPurchase(s.id)}
-                className="rounded-lg bg-[var(--accent)] px-3.5 py-2 text-sm font-bold text-[var(--on-accent)]"
-              >
-                ဝယ်ယူမှု အသစ် (New Purchase)
-              </button>
+              {/* New Purchase jumps to the Purchase tab — only with
+                  purchase.view + purchase.add (hidden otherwise). */}
+              {can("purchase.view") && can("purchase.add") && (
+                <button
+                  type="button"
+                  onClick={() => onNewPurchase(s.id)}
+                  className="rounded-lg bg-[var(--accent)] px-3.5 py-2 text-sm font-bold text-[var(--on-accent)]"
+                >
+                  ဝယ်ယူမှု အသစ် (New Purchase)
+                </button>
+              )}
               {canPaySupplier && (
                 <button
                   type="button"

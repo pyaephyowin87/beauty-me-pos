@@ -3115,7 +3115,7 @@ export const Actions = {
 
   listPurchases: defineAction({
     description:
-      "Lists recent stock-in purchases with their destination location, line items and batch details, plus each purchase's payment state: reference no, amount paid from its linked purchase payments, remaining due, and payment status (paid when the payments reach the total, due otherwise). Optional fromMs/toMs bound the list by creation date (the POS Date Range filter). Per-line unit cost prices are Admin-view only: null (with canViewCost false) unless viewerAuth verifies as an Admin-role login. The purchase total stays visible to staff — it is the basis of the purchase's Paid/Due, which are operational payment figures, not a cost display. Each purchase also resolves imageUrl from its supplier invoice / voucher photo blob key (null when no photo is attached).",
+      "Lists recent stock-in purchases with their destination location, line items and batch details, plus each purchase's payment state: reference no, amount paid from its linked purchase payments, remaining due, and payment status (paid when the payments reach the total, due otherwise). Optional fromMs/toMs bound the list by creation date (the POS Date Range filter). Permission-gated (Pyae, 2026-12-09 — Manager has no purchase.* and must not see List Purchase at all): the login in viewerAuth must hold the purchase.view permission (the Admin role always does; setup mode open), otherwise the list is refused. Per-line unit cost prices are Admin-view only: null (with canViewCost false) unless viewerAuth verifies as an Admin-role login. Each purchase also resolves imageUrl from its supplier invoice / voucher photo blob key (null when no photo is attached).",
     request: z.object({
       limit: z.number().int().positive().max(500).default(30),
       fromMs: z.number().int().min(0).optional(),
@@ -3155,6 +3155,9 @@ export const Actions = {
       ),
     }),
     async handler(ctx, args) {
+      // No purchase.view, no purchase list (Pyae, 2026-12-09) — the
+      // client hides the tab/screen, the server refuses the data.
+      await requirePermission(ctx, args.viewerAuth, "purchase.view", "Purchase ကြည့်ခွင့်");
       const db = ctx.db<typeof schema>();
       const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
       const dateConds = [
@@ -3564,8 +3567,11 @@ export const Actions = {
 
   getPurchasePayments: defineAction({
     description:
-      "Returns one purchase's View Payments detail (the popup behind the Paid/Due badge in List Purchase): supplier name + mobile, reference no, date, location, total, paid so far, remaining due, payment status, the supplier's advance balance, and every payment recorded against this purchase (newest first) with its auto reference no.",
-    request: z.object({ purchaseId: z.number().int().positive() }),
+      "Returns one purchase's View Payments detail (the popup behind the Paid/Due badge in List Purchase): supplier name + mobile, reference no, date, location, total, paid so far, remaining due, payment status, the supplier's advance balance, and every payment recorded against this purchase (newest first) with its auto reference no. Permission-gated like listPurchases (Pyae, 2026-12-09): the login in viewerAuth must hold purchase.view (the Admin role always does; setup mode open).",
+    request: z.object({
+      purchaseId: z.number().int().positive(),
+      viewerAuth,
+    }),
     response: z.object({
       purchase: z.object({
         id: z.number(),
@@ -3584,6 +3590,7 @@ export const Actions = {
       payments: z.array(paymentOut),
     }),
     async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "purchase.view", "Purchase ကြည့်ခွင့်");
       const db = ctx.db<typeof schema>();
       const [pur] = await db
         .select()

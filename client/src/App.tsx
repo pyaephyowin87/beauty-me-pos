@@ -153,6 +153,44 @@ const ICONS: Record<Tab, ReactNode> = {
   ),
 };
 
+/** Which role permission(s) open each section tab (Pyae, 2026-12-09 —
+ * "manager role မှာလေ purchase တွေ ပါနေလို့ရယ်": Manager has no
+ * purchase.* at all yet still saw the Purchase tab + List Purchase).
+ * A tab shows only when the login holds at least one of its keys —
+ * the section's view permission where one exists (purchase.view,
+ * products.view, stock.view, sell.view for the Sales list,
+ * reports.view / stock.report, customers.view / suppliers.view for
+ * Contacts), otherwise the section's own working permission
+ * (sell.add for the POS screen, stock.adjustment, expense.manage,
+ * stationery.*). Home is the landing screen for every login (its
+ * figures are already masked server-side). MLM opens on any of its
+ * sub-views' keys; MlmScreen filters the sub-views the same way, so
+ * MLM Purchase stays hidden without purchase.view. This only hides
+ * sections — it never changes which permissions a role holds, and
+ * the server enforces the same gates (listPurchases refuses without
+ * purchase.view). */
+const TAB_ACCESS: Record<Tab, string[] | null> = {
+  home: null,
+  sell: ["sell.add"],
+  sales: ["sell.view"],
+  products: ["products.view"],
+  stock: ["stock.view"],
+  adjustment: ["stock.adjustment"],
+  purchase: ["purchase.view"],
+  mlm: ["stock.view", "stock.transfer", "purchase.view"],
+  expense: ["expense.manage"],
+  stationery: [
+    "stationery.issue",
+    "stationery.purchase",
+    "stationery.adjust",
+    "stationery.manage",
+  ],
+  reports: ["reports.view", "stock.report"],
+  contacts: ["customers.view", "suppliers.view"],
+  users: ["users.view", "roles.view"],
+  settings: ["settings.access"],
+};
+
 const TABS: { id: Tab; labelKey: string }[] = [
   { id: "home", labelKey: "tab.home" },
   { id: "sell", labelKey: "tab.sell" },
@@ -199,16 +237,17 @@ function Shell({
   setupMode: boolean;
 }) {
   const { session, viewerAuth, isAdmin, can, logout } = useAuth();
-  // Settings + Users are Admin-only (Pyae, 2026-12-02 / 2026-12-09):
-  // the tabs exist only for logins holding settings.access /
-  // users.view / roles.view (only the Admin role carries them by
-  // default); the server enforces the same gates on every write.
+  // Every section tab is permission-gated (TAB_ACCESS above): a tab
+  // the login has no view/working permission for does not exist for
+  // that login at all — no Purchase tab without purchase.view, no
+  // Settings/Users without their keys (Admin-only by default).
   const canSettings = can("settings.access");
   const canUsers = can("users.view") || can("roles.view");
-  const visibleTabs = TABS.filter(
-    (tb) =>
-      (tb.id !== "settings" || canSettings) && (tb.id !== "users" || canUsers),
-  );
+  const visibleTabs = TABS.filter((tb) => {
+    const keys = TAB_ACCESS[tb.id];
+    return keys === null || keys.some((k) => can(k));
+  });
+  const tabVisible = (id: Tab) => visibleTabs.some((tb) => tb.id === id);
   const { t, lang } = useLang();
   // "ဘောင်ချာ ၂ စောင်" in Burmese, "2 vouchers" in English — the word
   // order differs, so the count phrase is composed per language.
@@ -216,6 +255,10 @@ function Shell({
     lang === "en" ? `${num(n)} vouchers` : `ဘောင်ချာ ${num(n)} စောင်`;
   // The Home screen is the landing tab after login (Pyae, 2026-12-01).
   const [tab, setTab] = useState<Tab>("home");
+  // If the selected tab is not visible to this login (permission
+  // removed, a handoff aimed at a hidden section, login switched),
+  // fall back to Home instead of rendering a hidden screen.
+  const activeTab: Tab = tabVisible(tab) ? tab : "home";
   // One-shot handoff: a supplier's "New Purchase" quick action jumps to the
   // Purchase tab with Add Purchase open and that supplier preselected.
   const [purchaseRequest, setPurchaseRequest] = useState<StockInRequest | null>(null);
@@ -244,6 +287,13 @@ function Shell({
     (dash.data?.lowStockCount ?? 0) +
     (dash.data?.expiringSoonCount ?? 0) +
     (dash.data?.expiredCount ?? 0);
+  // Header badges jump to Stock / MLM — only show them when that
+  // section is visible to this login.
+  const showTransferBadge =
+    tabVisible("stock") && (dash.data?.pendingTransferCount ?? 0) > 0;
+  const showMlmBadge =
+    tabVisible("mlm") && (dash.data?.pendingMlmTransferCount ?? 0) > 0;
+  const showAlertBadge = tabVisible("stock") && alertTotal > 0;
 
   if (!authReady) {
     return (
@@ -304,7 +354,7 @@ function Shell({
           )}
           {/* Awaiting-approval queue (owner-approval gate): Pending
               transfers waiting for an Admin to approve the send. */}
-          {(dash.data?.pendingTransferCount ?? 0) > 0 && (
+          {showTransferBadge && (
             <button
               type="button"
               onClick={() => {
@@ -317,24 +367,24 @@ function Shell({
               ⏳ {t("shell.transferApproval")} {num(dash.data?.pendingTransferCount ?? 0)}
             </button>
           )}
-          {(dash.data?.pendingMlmTransferCount ?? 0) > 0 && (
+          {showMlmBadge && (
             <button
               type="button"
               onClick={() => {
                 setApprovalQueueRequest(Date.now());
                 setTab("mlm");
               }}
-              className={`${(dash.data?.pendingTransferCount ?? 0) > 0 ? "" : "ml-auto "}rounded-full bg-[var(--warn-bg)] px-2.5 py-0.5 text-[13px] font-bold tabular-nums text-[var(--warn)]`}
+              className={`${showTransferBadge ? "" : "ml-auto "}rounded-full bg-[var(--warn-bg)] px-2.5 py-0.5 text-[13px] font-bold tabular-nums text-[var(--warn)]`}
               aria-label={t("shell.transferApprovalAria")}
             >
               ⏳ {t("shell.mlmTransferApproval")} {num(dash.data?.pendingMlmTransferCount ?? 0)}
             </button>
           )}
-          {alertTotal > 0 && (
+          {showAlertBadge && (
             <button
               type="button"
               onClick={() => setTab("stock")}
-              className={`${(dash.data?.pendingTransferCount ?? 0) + (dash.data?.pendingMlmTransferCount ?? 0) > 0 ? "" : "ml-auto "}text-[13px] font-semibold text-[var(--warn)] underline underline-offset-2`}
+              className={`${showTransferBadge || showMlmBadge ? "" : "ml-auto "}text-[13px] font-semibold text-[var(--warn)] underline underline-offset-2`}
               aria-label={t("shell.stockAlertsAria")}
             >
               {t("shell.stockAlerts")} {num(alertTotal)} {t("shell.items")}
@@ -377,43 +427,49 @@ function Shell({
       </header>
 
       <main className="order-3 w-full flex-1">
-        {tab === "home" && (
+        {activeTab === "home" && (
           <HomeScreen
             onGoSell={() => setTab("sell")}
             onGoPurchase={() => setTab("purchase")}
             onGoStock={() => setTab("stock")}
           />
         )}
-        {tab === "sell" && <SellScreen />}
-        {tab === "sales" && <SalesScreen />}
-        {tab === "products" && (
+        {activeTab === "sell" && <SellScreen />}
+        {activeTab === "sales" && <SalesScreen />}
+        {activeTab === "products" && (
           <ProductsScreen
             editProductRequest={editProductRequest}
             onEditProductHandled={() => setEditProductRequest(null)}
           />
         )}
-        {tab === "stock" && (
+        {activeTab === "stock" && (
           <StockScreen
             approvalQueueRequest={approvalQueueRequest}
             onApprovalQueueHandled={() => setApprovalQueueRequest(0)}
-            onEditProduct={(productId) => {
-              setEditProductRequest({ productId, nonce: Date.now() });
-              setTab("products");
-            }}
+            onEditProduct={
+              // No Products tab without products.view — the stock
+              // row's Edit action disappears with it.
+              tabVisible("products")
+                ? (productId) => {
+                    setEditProductRequest({ productId, nonce: Date.now() });
+                    setTab("products");
+                  }
+                : undefined
+            }
           />
         )}
-        {tab === "adjustment" && <AdjustmentScreen />}
-        {tab === "purchase" && (
+        {activeTab === "adjustment" && <AdjustmentScreen />}
+        {activeTab === "purchase" && (
           <PurchaseScreen
             purchaseRequest={purchaseRequest}
             onPurchaseHandled={() => setPurchaseRequest(null)}
           />
         )}
-        {tab === "mlm" && <MlmScreen approvalQueueRequest={approvalQueueRequest} onApprovalQueueHandled={() => setApprovalQueueRequest(0)} />}
-        {tab === "expense" && <ExpensesScreen />}
-        {tab === "stationery" && <StationeryScreen />}
-        {tab === "reports" && <ReportsScreen />}
-        {tab === "contacts" && (
+        {activeTab === "mlm" && <MlmScreen approvalQueueRequest={approvalQueueRequest} onApprovalQueueHandled={() => setApprovalQueueRequest(0)} />}
+        {activeTab === "expense" && <ExpensesScreen />}
+        {activeTab === "stationery" && <StationeryScreen />}
+        {activeTab === "reports" && <ReportsScreen />}
+        {activeTab === "contacts" && (
           <ContactsScreen
             onNewPurchase={(supplierId) => {
               setPurchaseRequest({ supplierId, nonce: Date.now() });
@@ -421,8 +477,8 @@ function Shell({
             }}
           />
         )}
-        {tab === "users" && canUsers && <UsersScreen />}
-        {tab === "settings" && canSettings && <SettingsScreen />}
+        {activeTab === "users" && canUsers && <UsersScreen />}
+        {activeTab === "settings" && canSettings && <SettingsScreen />}
       </main>
 
       <nav
@@ -440,9 +496,9 @@ function Shell({
               key={tb.id}
               type="button"
               onClick={() => setTab(tb.id)}
-              aria-pressed={tab === tb.id}
+              aria-pressed={activeTab === tb.id}
               className={`flex min-w-0 flex-col items-center gap-0.5 overflow-hidden px-0 py-2 text-center text-[9px] font-semibold leading-tight lg:min-w-fit lg:flex-row lg:gap-1.5 lg:whitespace-nowrap lg:px-3 lg:py-2.5 lg:text-[13px] ${
-                tab === tb.id
+                activeTab === tb.id
                   ? "text-[var(--accent)] lg:bg-[var(--surface-alt)] lg:shadow-[inset_0_-2px_0_var(--accent)]"
                   : "text-[var(--dim)]"
               }`}

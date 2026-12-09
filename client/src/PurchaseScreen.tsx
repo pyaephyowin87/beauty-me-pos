@@ -295,6 +295,12 @@ export function PurchaseScreen({
   // tab hides without it and createPurchase / importPurchase enforce
   // the same gate server-side (Pyae's standing rule, 2026-12-04).
   const canAddPurchase = can("purchase.add");
+  // The whole Purchase section exists only with purchase.view
+  // (Pyae, 2026-12-09 — Manager has no purchase.* and must not see
+  // the tab or List Purchase at all). The tab/sub-view are hidden
+  // in App/MlmScreen; this guard is the belt-and-braces for any
+  // other path in, and listPurchases refuses server-side too.
+  const canViewPurchase = can("purchase.view");
   // List Purchase date filter — the ONE standard Date Range filter
   // (default: This Year), applied server-side via listPurchases.
   const [pRange, setPRange] = useState<DateRange>(() => presetRangeMs("thisYear"));
@@ -307,6 +313,7 @@ export function PurchaseScreen({
         toMs: pRange.toMs,
         viewerAuth,
       }),
+    enabled: canViewPurchase,
   });
   const catalog = useQuery({ queryKey: ["catalog"], queryFn: () => api.getCatalog({}) });
   const suppliers = useQuery({
@@ -738,6 +745,17 @@ export function PurchaseScreen({
       )
     );
   });
+
+  if (!canViewPurchase) {
+    return (
+      <div className="mx-auto max-w-[1800px] px-3 pb-28 pt-3 sm:px-4 lg:px-6 lg:pb-8">
+        <p className="rounded-lg border border-[var(--warn)] bg-[var(--warn-bg)] px-3 py-3 text-sm font-semibold text-[var(--warn)]">
+          🔒 Purchase ကြည့်ခွင့် မရှိပါ — purchase.view permission ရှိတဲ့
+          role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="mx-auto max-w-[1800px] px-3 pb-28 pt-3 sm:px-4 lg:px-6 lg:pb-8">
@@ -2268,7 +2286,7 @@ function PurchasePaymentsModal({
   const canPayment = can("purchase.payment");
   const q = useQuery({
     queryKey: ["purchasePayments", purchaseId],
-    queryFn: () => api.getPurchasePayments({ purchaseId }),
+    queryFn: () => api.getPurchasePayments({ purchaseId, viewerAuth }),
   });
   const [form, setForm] = useState<
     null | { mode: "add" } | { mode: "edit"; payment: PaymentRecord }

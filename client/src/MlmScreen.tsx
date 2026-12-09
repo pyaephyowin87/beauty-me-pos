@@ -40,17 +40,33 @@ export function MlmScreen({
   onApprovalQueueHandled?: () => void;
 }) {
   const { mlmLocation, label: locLabel } = useLocations();
+  const { can } = useAuth();
   const [view, setView] = useState<MlmView>("stock");
+  const mlmCode = mlmLocation?.code;
+
+  // Sub-views follow the same hide-without-permission rule as the
+  // section tabs (Pyae, 2026-12-09): MLM Purchase exists only with
+  // purchase.view (Manager keeps MLM Stock + Transfers on his
+  // stock.view / stock.transfer, but never sees a purchase list),
+  // MLM Stock needs stock.view, MLM Transfers stock.view or
+  // stock.transfer.
+  const views: { id: MlmView; label: string }[] = [
+    ...(can("stock.view")
+      ? [{ id: "stock" as const, label: "MLM Stock" }]
+      : []),
+    ...(can("purchase.view")
+      ? [{ id: "purchase" as const, label: "MLM Purchase" }]
+      : []),
+    ...(can("stock.view") || can("stock.transfer")
+      ? [{ id: "transfers" as const, label: "MLM Transfers" }]
+      : []),
+  ];
+  const activeView: MlmView | undefined = views.some((v) => v.id === view)
+    ? view
+    : views[0]?.id;
   useEffect(() => {
     if (approvalQueueRequest > 0) setView("transfers");
   }, [approvalQueueRequest]);
-  const mlmCode = mlmLocation?.code;
-
-  const views: { id: MlmView; label: string }[] = [
-    { id: "stock", label: "MLM Stock" },
-    { id: "purchase", label: "MLM Purchase" },
-    { id: "transfers", label: "MLM Transfers" },
-  ];
 
   return (
     <>
@@ -69,9 +85,9 @@ export function MlmScreen({
               key={v.id}
               type="button"
               onClick={() => setView(v.id)}
-              aria-pressed={view === v.id}
+              aria-pressed={activeView === v.id}
               className={`flex-1 rounded-md px-2 py-2 text-sm font-bold ${
-                view === v.id
+                activeView === v.id
                   ? "bg-[var(--accent)] text-[var(--accent-ink)]"
                   : "text-[var(--dim)]"
               }`}
@@ -101,13 +117,13 @@ export function MlmScreen({
             Locations မှာ «MLM Warehouse» ကို အရင် ထည့်ပါ
           </p>
         </div>
-      ) : view === "stock" ? (
+      ) : activeView === "stock" ? (
         <MlmStockView mlmCode={mlmCode} />
-      ) : view === "purchase" ? (
+      ) : activeView === "purchase" ? (
         <PurchaseScreen scope="mlm" />
-      ) : (
+      ) : activeView === "transfers" ? (
         <StockScreen mode="mlm" approvalQueueRequest={approvalQueueRequest} onApprovalQueueHandled={onApprovalQueueHandled} />
-      )}
+      ) : null}
     </>
   );
 }

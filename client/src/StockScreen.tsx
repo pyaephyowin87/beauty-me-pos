@@ -1661,10 +1661,13 @@ export function StockScreen({
                               ariaLabel: `${r.productName} batch အသေးစိတ် ${expanded?.mode === "batches" ? "Close" : "View"}`,
                               onClick: () => toggleStockExpand(r.optionId, "batches"),
                             },
-                            {
+                            // Edit jumps to the Products tab — only
+                            // offered when that tab is visible to
+                            // this login (products.view).
+                            onEditProduct && {
                               label: "Edit",
                               ariaLabel: `${r.productName} ပြင်မယ်`,
-                              onClick: () => onEditProduct?.(r.productId),
+                              onClick: () => onEditProduct(r.productId),
                             },
                             canTransfer && {
                               label: "Stock Transfer",

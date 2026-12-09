@@ -70,7 +70,7 @@ export function HomeScreen({
   onGoStock: () => void;
 }) {
   const { saleLocs, label: locLabel } = useLocations();
-  const { session, viewerAuth, isAdmin } = useAuth();
+  const { session, viewerAuth, isAdmin, can } = useAuth();
   const { t, lang } = useLang();
   const [range, setRange] = useState<DateRange>(() => presetRangeMs("today"));
   const [locFilter, setLocFilter] = useState<"all" | SaleLocation>("all");
@@ -114,6 +114,10 @@ export function HomeScreen({
   });
   const d = q.data;
   const showProfit = (d?.canViewProfit ?? false) && d?.netProfit !== null;
+  const quickCount =
+    (can("sell.add") ? 1 : 0) +
+    (can("purchase.view") ? 1 : 0) +
+    (can("stock.view") ? 1 : 0);
 
   const chartData = (d?.chart ?? []).map((b) => {
     const dt = new Date(chartFromMs + b.offset * 86400000);
@@ -270,8 +274,15 @@ export function HomeScreen({
             ))}
           </div>
 
-          {/* Quick buttons */}
-          <div className="mt-3 grid grid-cols-3 gap-2">
+          {/* Quick buttons — each only when its section tab is visible
+              to this login (no Purchase button without purchase.view). */}
+          <div
+            className="mt-3 grid gap-2"
+            style={{
+              gridTemplateColumns: `repeat(${quickCount}, minmax(0, 1fr))`,
+            }}
+          >
+            {can("sell.add") && (
             <button
               type="button"
               onClick={onGoSell}
@@ -284,6 +295,8 @@ export function HomeScreen({
               </svg>
               {t("home.goSell")}
             </button>
+            )}
+            {can("purchase.view") && (
             <button
               type="button"
               onClick={onGoPurchase}
@@ -298,6 +311,8 @@ export function HomeScreen({
               </svg>
               {t("home.goPurchase")}
             </button>
+            )}
+            {can("stock.view") && (
             <button
               type="button"
               onClick={onGoStock}
@@ -310,6 +325,7 @@ export function HomeScreen({
               </svg>
               {t("home.goStock")}
             </button>
+            )}
           </div>
 
           {/* ONE chart: Sales Last 30 Days — Retail vs Wholesale. */}

@@ -843,27 +843,11 @@ async function ensureSeedRoles(ctx: Ctx): Promise<void> {
     await setRoleFlag(ctx, REPORT_PERMISSIONS_FLAG);
     return;
   }
-  // Backfill (2026-12-02): roles stored before the Expense section
-  // existed — Pyae's rule is that Admin + Manager hold expense.manage
-  // (Admin is covered dynamically; the stored Manager role predates the
-  // key), so grant it to the stored Manager role once if missing.
-  const [mgr] = await db
-    .select()
-    .from(schema.roles)
-    .where(eq(schema.roles.name, "Manager"))
-    .limit(1);
-  if (mgr) {
-    const perms = parsePermissions(mgr.permissions);
-    if (!perms.includes("expense.manage")) {
-      await db
-        .update(schema.roles)
-        .set({
-          permissions: JSON.stringify([...perms, "expense.manage"]),
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.roles.id, mgr.id));
-    }
-  }
+  // No expense.manage backfill for the stored Manager role: the
+  // unflagged 2026-12-02 grant ran on every call and re-imposed the
+  // permission after Pyae unticked it in the Roles editor (reported
+  // 2026-12-09). Removed outright, not flag-gated — whether Manager
+  // holds expense.manage is now purely a Roles-editor decision.
   // One-time Admin-only trim (Pyae, 2026-12-09): the stored Manager
   // role still carried Purchase + Settings (he trimmed it by hand to
   // the 10 in MANAGER_PERMISSIONS) and Stock Keeper still carried

@@ -199,11 +199,16 @@ function Shell({
   setupMode: boolean;
 }) {
   const { session, viewerAuth, isAdmin, can, logout } = useAuth();
-  // Settings is Admin-only (Pyae, 2026-12-02): the tab exists only for
-  // logins holding settings.access (the Admin role always does); the
-  // server enforces the same gate on every settings write.
+  // Settings + Users are Admin-only (Pyae, 2026-12-02 / 2026-12-09):
+  // the tabs exist only for logins holding settings.access /
+  // users.view / roles.view (only the Admin role carries them by
+  // default); the server enforces the same gates on every write.
   const canSettings = can("settings.access");
-  const visibleTabs = TABS.filter((tb) => tb.id !== "settings" || canSettings);
+  const canUsers = can("users.view") || can("roles.view");
+  const visibleTabs = TABS.filter(
+    (tb) =>
+      (tb.id !== "settings" || canSettings) && (tb.id !== "users" || canUsers),
+  );
   const { t, lang } = useLang();
   // "ဘောင်ချာ ၂ စောင်" in Burmese, "2 vouchers" in English — the word
   // order differs, so the count phrase is composed per language.
@@ -416,7 +421,7 @@ function Shell({
             }}
           />
         )}
-        {tab === "users" && <UsersScreen />}
+        {tab === "users" && canUsers && <UsersScreen />}
         {tab === "settings" && canSettings && <SettingsScreen />}
       </main>
 

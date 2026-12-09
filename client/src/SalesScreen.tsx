@@ -79,9 +79,12 @@ export function SalesScreen() {
       }),
   });
 
+  // Voucher void is Admin-only (Pyae, 2026-12-09): the Void action
+  // only renders for an Admin login and the server re-verifies
+  // viewerAuth as Admin — no Roles toggle can grant it away.
   const voidMut = useMutation({
     mutationFn: async (saleId: number) =>
-      await api.voidSale({ saleId, byWhom: loadTransferBy() }),
+      await api.voidSale({ saleId, byWhom: loadTransferBy(), viewerAuth }),
     onSuccess: () => {
       setConfirmVoid(null);
       setVoidError("");
@@ -393,12 +396,13 @@ export function SalesScreen() {
                                 accent: true,
                                 onClick: () => setEditSaleId(s.id),
                               },
-                            s.status === "completed" && {
-                              label: t("sales.void"),
-                              ariaLabel: `${s.voucherNo} ပယ်ဖျက်မယ်`,
-                              danger: true,
-                              onClick: () => setConfirmVoid(s.id),
-                            },
+                            isAdmin &&
+                              s.status === "completed" && {
+                                label: t("sales.void"),
+                                ariaLabel: `${s.voucherNo} ပယ်ဖျက်မယ်`,
+                                danger: true,
+                                onClick: () => setConfirmVoid(s.id),
+                              },
                           ]}
                         />
                       )}

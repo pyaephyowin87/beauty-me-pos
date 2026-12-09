@@ -486,7 +486,9 @@ const PERMISSION_SECTIONS: {
       { key: "sell.add", label: "ရောင်းရန် (POS)" },
       { key: "sell.edit", label: "ဘောင်ချာ ပြင်ရန် (Voucher Edit)" },
       { key: "sell.payment", label: "Payment ထည့်/ပြင်/ဖျက် (Sale Payment)" },
-      { key: "sell.void", label: "ဘောင်ချာ ပယ်ဖျက်ရန်" },
+      // No sell.void toggle (Pyae, 2026-12-09): voiding a voucher is
+      // Admin-login only, hard-gated in voidSale like transfer
+      // approval — a role toggle would let it be granted away.
     ],
   },
   {
@@ -601,14 +603,63 @@ const ALL_PERMISSION_KEYS = new Set(
 
 const BUILTIN_ADMIN_NAME = "Admin";
 
-function permsExcept(...excluded: string[]): string[] {
-  const ex = new Set(excluded);
-  return [...ALL_PERMISSION_KEYS].filter((k) => !ex.has(k));
-}
+/** Manager's exact permission set (Pyae, 2026-12-09 — "ဒါပဲရတော့မယ်
+ * manager က", confirmed against his screenshot of the role he had just
+ * trimmed himself: 10 permissions). Everything else is Admin-only in
+ * practice: no cost/profit view, no Purchase, no voucher void, no
+ * transfer approval, no user/role management, no Settings. */
+const MANAGER_PERMISSIONS = [
+  "sell.view",
+  "sell.add",
+  "stock.view",
+  "stock.transfer",
+  "stock.report",
+  "expense.manage",
+  "reports.view",
+  "customers.view",
+  "customers.add",
+  "customers.edit",
+];
+const MANAGER_DESCRIPTION =
+  "ရောင်း / stock / expense / report / customer ပဲ ရတယ် (ခွင့်ပြုချက် ၁၀ ခု) — အရင်းဈေး·အမြတ် မမြင်ရ၊ Purchase လုပ်မရ၊ ဘောင်ချာ ပယ်ဖျက်မရ၊ Transfer approve လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ (အဲ့ဒါတွေ Admin ပဲ)";
+const STOCK_KEEPER_DESCRIPTION =
+  "ဂိုဒေါင်/stock တာဝန်ခံ — stock ကြည့်/ရွှေ့/လက်ခံ နဲ့ stock report ပဲ၊ Purchase လုပ်မရ (Admin ပဲ)";
 
-/** Starter roles, seeded once when the roles table is empty. Permission sets
- * follow the Admin2 pattern from Pyae's current POS: operational access is
- * broad, but user/role management and profit reports stay restricted. */
+/** Account's exact permission set (Pyae, 2026-12-09 — "account အတွက်
+ * role တခု … payment, stationary, expense တွေ လုပ်ဖို့", corrected
+ * same day: "အရောင်း payment ပဲ အဝယ် မလိုဝူး အဝယ် payment က admin
+ * ပဲ လုပ်တာ"): the accounts person records SALE payments only, runs
+ * Stationery (issue / purchase / count-adjust / manage items) and
+ * Expenses, and can view sales, customers and reports. Deliberately
+ * NOT included: purchase.view / purchase.payment / suppliers.pay
+ * (purchase payments and supplier Pay Due are Admin's job — Account
+ * does not even view purchases), sell.add (cannot sell), sell.edit
+ * (cannot edit vouchers; void stays Admin-login only),
+ * purchase.add / purchase.edit, products.view_cost / reports.profit
+ * (cost prices and profit stay masked for every non-Admin login
+ * anyway), stock.* (no transfer create / receive; approval is
+ * Admin-only), users.* / roles.* / settings.access. */
+const ACCOUNT_PERMISSIONS = [
+  "sell.view",
+  "sell.payment",
+  "stationery.issue",
+  "stationery.purchase",
+  "stationery.adjust",
+  "stationery.manage",
+  "expense.manage",
+  "reports.view",
+  "customers.view",
+];
+const ACCOUNT_DESCRIPTION =
+  "စာရင်းကိုင် — အရောင်း Payment၊ Stationery (ထုတ်/ဝယ်/ရေတွက်/ပစ္စည်း စီမံ) နဲ့ Expense ပဲ ရတယ် (ခွင့်ပြုချက် ၉ ခု) — အဝယ် Payment က Admin ပဲ၊ Purchase ကြည့်မရ၊ ရောင်းမရ၊ ဘောင်ချာ ပြင်/ပယ်ဖျက်မရ၊ အရင်းဈေး·အမြတ် မမြင်ရ၊ Transfer လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ";
+
+/** Starter roles, seeded once when the roles table is empty. Admin-only
+ * rule (Pyae, 2026-12-09): except for Admin, nobody sees cost prices /
+ * profit, does Purchase (create, edit, payment or Pay Due — Account
+ * included: sale payments only), voids a voucher, approves a transfer,
+ * manages users, or enters Settings — so no seeded non-Admin role
+ * carries purchase.* / suppliers.pay / users.* / roles.* /
+ * settings.access / cost-profit keys. */
 const SEED_ROLES: { name: string; description: string; permissions: string[] }[] = [
   {
     name: BUILTIN_ADMIN_NAME,
@@ -617,25 +668,8 @@ const SEED_ROLES: { name: string; description: string; permissions: string[] }[]
   },
   {
     name: "Manager",
-    description: "Admin2 ပုံစံ — ရောင်း/ဝယ်/stock အကုန် ရတယ်၊ user/role စီမံလို့ မရ၊ Profit & Loss မမြင်ရ၊ ဘောင်ချာ ပြင်ခွင့် (sell.edit) နဲ့ Purchase ပြင်ခွင့် (purchase.edit) နဲ့ Payment ထည့်/ပြင်/ဖျက်ခွင့် (sell.payment / purchase.payment) နဲ့ Stock Adjustment ခွင့် (stock.adjustment) နဲ့ Transfer လက်ခံခွင့် (stock.transfer_receive — လက်ခံရင် လျော့တာကို Adjustment အလိုအလျောက် ဝင်လို့) နဲ့ Customer Import ခွင့် (customers.import — အစုလိုက် data ပြောင်းတာမို့) က default ပိတ်ထားတယ် — Role editor မှာ ဖွင့်မှ ရမယ်",
-    permissions: permsExcept(
-      "users.view",
-      "users.add",
-      "users.edit",
-      "users.delete",
-      "roles.view",
-      "roles.add",
-      "roles.edit",
-      "roles.delete",
-      "reports.profit",
-      "sell.edit",
-      "sell.payment",
-      "purchase.edit",
-      "purchase.payment",
-      "stock.adjustment",
-      "stock.transfer_receive",
-      "customers.import",
-    ),
+    description: MANAGER_DESCRIPTION,
+    permissions: [...MANAGER_PERMISSIONS],
   },
   {
     name: "Cashier",
@@ -644,14 +678,12 @@ const SEED_ROLES: { name: string; description: string; permissions: string[] }[]
   },
   {
     name: "Stock Keeper",
-    description: "ဂိုဒေါင်/stock တာဝန်ခံ — stock, ဝယ်ယူမှု နဲ့ stock report",
+    description: STOCK_KEEPER_DESCRIPTION,
     permissions: [
       "stock.view",
       "stock.transfer",
       "stock.transfer_receive",
       "stock.report",
-      "purchase.view",
-      "purchase.add",
       "products.view",
       "suppliers.view",
     ],
@@ -661,12 +693,22 @@ const SEED_ROLES: { name: string; description: string; permissions: string[] }[]
     description: "လက်ကားအရောင်း — wholesale ရောင်းရန် နဲ့ stock ကြည့်ရန်",
     permissions: ["sell.view", "sell.add", "products.view", "stock.view", "customers.view", "customers.add"],
   },
+  {
+    name: "Account",
+    description: ACCOUNT_DESCRIPTION,
+    permissions: [...ACCOUNT_PERMISSIONS],
+  },
 ];
 
 function parsePermissions(raw: string): string[] {
   try {
     const v = JSON.parse(raw) as unknown;
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+    // "sell.void" is retired (2026-12-09, voucher void is Admin-login
+    // only) — drop it from stored roles so counts/summaries stay true
+    // and re-saving an old role never sends the dead key back.
+    return Array.isArray(v)
+      ? v.filter((x): x is string => typeof x === "string" && x !== "sell.void")
+      : [];
   } catch {
     return [];
   }
@@ -685,6 +727,30 @@ function parseLocations(raw: string): StockLocationT[] {
   }
 }
 
+/** One-time reconciliation flag (app_settings): stored roles predating
+ * the 2026-12-09 Admin-only rule are trimmed ONCE — Manager to its
+ * exact 10 permissions, Stock Keeper's purchase.* removed — then the
+ * flag stops this from ever overriding a later Roles-editor change. */
+const ADMIN_ONLY_ROLES_FLAG = "roles_admin_only_2026_12_09";
+
+/** One-time flag for the Account role (Pyae, 2026-12-09): databases
+ * seeded before Account existed (including the live production one)
+ * get the role inserted ONCE by ensureSeedRoles; the flag then stops
+ * it from ever resurrecting after Pyae edits or deletes it in the
+ * Roles editor. */
+const ACCOUNT_ROLE_FLAG = "role_account_added_2026_12_09";
+
+async function setRoleFlag(ctx: Ctx, key: string): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db
+    .insert(schema.appSettings)
+    .values({ key, value: "1" })
+    .onConflictDoUpdate({
+      target: schema.appSettings.key,
+      set: { value: "1" },
+    });
+}
+
 async function ensureSeedRoles(ctx: Ctx): Promise<void> {
   const db = ctx.db<typeof schema>();
   const existing = await db
@@ -700,6 +766,11 @@ async function ensureSeedRoles(ctx: Ctx): Promise<void> {
     );
     const [first, ...rest] = statements;
     if (first) await db.batch([first, ...rest]);
+    // Fresh seeds already follow the Admin-only rule and already
+    // include Account — mark both one-time reconciliations done so
+    // they never run against later Roles-editor edits/deletes.
+    await setRoleFlag(ctx, ADMIN_ONLY_ROLES_FLAG);
+    await setRoleFlag(ctx, ACCOUNT_ROLE_FLAG);
     return;
   }
   // Backfill (2026-12-02): roles stored before the Expense section
@@ -722,6 +793,64 @@ async function ensureSeedRoles(ctx: Ctx): Promise<void> {
         })
         .where(eq(schema.roles.id, mgr.id));
     }
+  }
+  // One-time Admin-only trim (Pyae, 2026-12-09): the stored Manager
+  // role still carried Purchase + Settings (he trimmed it by hand to
+  // the 10 in MANAGER_PERMISSIONS) and Stock Keeper still carried
+  // purchase.* — close both in the stored rows, once. Admin's stored
+  // list is refreshed to the current keys (drops retired sell.void).
+  const [flag] = await db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, ADMIN_ONLY_ROLES_FLAG))
+    .limit(1);
+  if (!flag) {
+    const rows = await db.select().from(schema.roles);
+    for (const r of rows) {
+      let perms = parsePermissions(r.permissions);
+      let description = r.description;
+      if (r.name === "Manager") {
+        perms = [...MANAGER_PERMISSIONS];
+        description = MANAGER_DESCRIPTION;
+      } else if (r.name === "Stock Keeper") {
+        perms = perms.filter((k) => !k.startsWith("purchase."));
+        description = STOCK_KEEPER_DESCRIPTION;
+      } else if (r.name === BUILTIN_ADMIN_NAME) {
+        perms = [...ALL_PERMISSION_KEYS];
+      }
+      await db
+        .update(schema.roles)
+        .set({
+          permissions: JSON.stringify(perms),
+          description,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.roles.id, r.id));
+    }
+    await setRoleFlag(ctx, ADMIN_ONLY_ROLES_FLAG);
+  }
+  // One-time Account role insert (Pyae, 2026-12-09): a database seeded
+  // before Account existed — the live production one included — gets
+  // the role on the first gated/Users call after deploy, so it shows
+  // in the Roles list without a manual create. If an "Account" role
+  // already exists (created by hand before the deploy) its checkboxes
+  // are left exactly as they are. The flag is set either way, so a
+  // later edit or delete in the Roles editor is never overridden.
+  const [accountFlag] = await db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, ACCOUNT_ROLE_FLAG))
+    .limit(1);
+  if (!accountFlag) {
+    await db
+      .insert(schema.roles)
+      .values({
+        name: "Account",
+        description: ACCOUNT_DESCRIPTION,
+        permissions: JSON.stringify(ACCOUNT_PERMISSIONS),
+      })
+      .onConflictDoNothing({ target: schema.roles.name });
+    await setRoleFlag(ctx, ACCOUNT_ROLE_FLAG);
   }
 }
 
@@ -1039,6 +1168,10 @@ async function viewerHasPermission(
     .select({ c: sql<number>`count(*)` })
     .from(schema.staffUsers);
   if ((count[0]?.c ?? 0) === 0) return true; // setup mode — no users yet
+  // Run the one-time Admin-only role trim before judging the login's
+  // role, so a stored Manager/Stock Keeper purchase grant closes on
+  // the first gated call after deploy — not only when Users is opened.
+  await ensureSeedRoles(ctx);
   if (!auth) return false;
   const [u] = await db
     .select()
@@ -5391,7 +5524,7 @@ export const Actions = {
 
   completeSale: defineAction({
     description:
-      "Completes a sale from one location (retail or wholesale): deducts stock FIFO from batches in that location only (earliest-expiry batch first — or, when a line names batchId, from that expiry batch staff picked in the cart's Exp dropdown, with any remainder continuing to the next batches in expiry order), snapshots real batch costs, computes change, and returns the finished voucher. Every voucher carries a customer: a picked/typed customer is linked (reused by phone, else created), and when no customer is chosen the sale attaches to the ONE shared Walk-In customer record. The customer's Facebook name is snapshotted onto the voucher at sale time (customerFacebookName overrides the record's name for this voucher and fills the record when it is blank; Walk-In vouchers carry none), so staff can find Messenger customers from the voucher even if the record changes later. Optional sellNote / staffNote are stored on the voucher. Shipping Details (which deli / collection — COLLECTION by default, ROYAL / KKL / SAFE / AWAY / DEF / Other free text) and the delivery fee (ပို့ခ) are stored on the voucher; the fee is NEVER part of the total / due / profit — it is shown separately and paid on delivery, and COLLECTION always carries fee 0. Source records where the order came from: sourceChannel counter (default) / website / messenger, with sourcePage naming the Page for Messenger orders (required then, cleared otherwise; the Page list is Settings-editable) — the same fields the website / Messenger bot will fill automatically when connected. Discounts carry how they were entered — discountType/discountValue for the voucher and lineDiscountType/lineDiscountValue per line ('percent' + entered %, or 'fixed' + Ks) — stored as display metadata only (the Ks amounts stay the money truth) so a % discount prints with its % and a fixed one without. The returned profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login.",
+      "Completes a sale from one location (retail or wholesale): deducts stock FIFO from batches in that location only (earliest-expiry batch first — or, when a line names batchId, from that expiry batch staff picked in the cart's Exp dropdown, with any remainder continuing to the next batches in expiry order), snapshots real batch costs, computes change, and returns the finished voucher. Every voucher carries a customer: a picked/typed customer is linked (reused by phone, else created), and when no customer is chosen the sale attaches to the ONE shared Walk-In customer record. The customer's Facebook name is snapshotted onto the voucher at sale time (customerFacebookName overrides the record's name for this voucher and fills the record when it is blank; Walk-In vouchers carry none), so staff can find Messenger customers from the voucher even if the record changes later. Optional sellNote / staffNote are stored on the voucher. Shipping Details (which deli / collection — COLLECTION by default, ROYAL / KKL / SAFE / AWAY / DEF / Other free text) and the delivery fee (ပို့ခ) are stored on the voucher; the fee is NEVER part of the total / due / profit — it is shown separately and paid on delivery, and COLLECTION always carries fee 0. Source records where the order came from: sourceChannel counter (default) / website / messenger, with sourcePage naming the Page for Messenger orders (required then, cleared otherwise; the Page list is Settings-editable) — the same fields the website / Messenger bot will fill automatically when connected. Discounts carry how they were entered — discountType/discountValue for the voucher and lineDiscountType/lineDiscountValue per line ('percent' + entered %, or 'fixed' + Ks) — stored as display metadata only (the Ks amounts stay the money truth) so a % discount prints with its % and a fixed one without. The returned profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login. Permission-gated (Pyae, 2026-12-09 — the Account role must not sell): the login in viewerAuth must hold the sell.add permission (the Admin role always does; setup mode open).",
     request: z.object({
       location: saleLocation.default("retail"),
       customerId: z.number().int().positive().optional(),
@@ -5453,6 +5586,10 @@ export const Actions = {
       profit: z.number().nullable(),
     }),
     async handler(ctx, args) {
+      // Selling needs the sell.add role permission (Pyae, 2026-12-09):
+      // roles without it (Account, Stock Keeper) cannot complete a
+      // sale even though the Sell tab is visible — Admin always can.
+      await requirePermission(ctx, args.viewerAuth, "sell.add", "ရောင်းခွင့်");
       const db = ctx.db<typeof schema>();
       await requireSaleLocation(ctx, args.location);
       // Validate discount display metadata before anything is written.
@@ -5760,13 +5897,19 @@ export const Actions = {
 
   voidSale: defineAction({
     description:
-      "Voids a completed sale and returns its quantities to the exact batches (and therefore the exact location) they were deducted from. The void is recorded in the voucher's activity log.",
+      "Voids a completed sale and returns its quantities to the exact batches (and therefore the exact location) they were deducted from. The void is recorded in the voucher's activity log. Admin-only (Pyae, 2026-12-09): the login in viewerAuth must hold the Admin role — managers/staff cannot void, and there is no Roles toggle for it (the old sell.void key is retired).",
     request: z.object({
       saleId: z.number().int().positive(),
       byWhom: z.string().trim().max(100).default(""),
+      viewerAuth,
     }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<z.infer<typeof voidResponse>> {
+      const adminName = await requireAdminLogin(
+        ctx,
+        args.viewerAuth,
+        "ဘောင်ချာ ပယ်ဖျက်တာ",
+      );
       const db = ctx.db<typeof schema>();
       const saleRows = await db
         .select()
@@ -5806,7 +5949,7 @@ export const Actions = {
         ctx,
         args.saleId,
         "voided",
-        args.byWhom,
+        adminName || args.byWhom,
         salePayStatus(sale.total, await salePaidTotal(ctx, sale)),
         null,
       );
@@ -9750,10 +9893,11 @@ export const Actions = {
 
   listRoles: defineAction({
     description:
-      "Lists staff roles with their permission keys. On first use (empty roles table) seeds the starter roles — Admin (all permissions), Manager, Cashier, Stock Keeper, Wholesale Staff — modelled on the shop's current UltimatePOS Admin2 pattern (Admin2-style roles get stock reports but no profit/loss or user/role management).",
-    request: z.object({}),
+      "Lists staff roles with their permission keys. On first use (empty roles table) seeds the starter roles — Admin (all permissions), Manager (only its 10 operational permissions), Cashier, Stock Keeper (no Purchase), Wholesale Staff, Account (sale payments + stationery + expenses only, 9 permissions — no selling, no purchase view/payment, no cost/profit). A database seeded before Account existed gets that role inserted once on the first call after deploy (one-time flag, so later Roles-editor edits/deletes stick). Permission-gated (Pyae, 2026-12-09 — user/role management is Admin-only in practice): the login in viewerAuth must hold roles.view, which only the Admin role carries by default; setup mode (no users yet) is open so the first Admin can be created.",
+    request: z.object({ viewerAuth }),
     response: z.object({ roles: z.array(roleOut) }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "roles.view", "Role ကြည့်ခွင့်");
       await ensureSeedRoles(ctx);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.roles).orderBy(asc(schema.roles.id));
@@ -9783,18 +9927,25 @@ export const Actions = {
 
   saveRole: defineAction({
     description:
-      "Creates a role or updates an existing one (name, description and the permission-key checklist). Role names must be unique; unknown permission keys are rejected.",
+      "Creates a role or updates an existing one (name, description and the permission-key checklist). Role names must be unique; unknown permission keys are rejected (the retired sell.void key is silently dropped). Permission-gated: roles.add to create, roles.edit to update — only the Admin role carries them by default.",
     request: z.object({
       id: z.number().int().positive().optional(),
       name: z.string().trim().min(1).max(100),
       description: z.string().trim().max(500).default(""),
       permissions: z.array(z.string().max(60)).max(200).default([]),
+      viewerAuth,
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        args.id ? "roles.edit" : "roles.add",
+        args.id ? "Role ပြင်ခွင့်" : "Role ထည့်ခွင့်",
+      );
       const db = ctx.db<typeof schema>();
       await ensureSeedRoles(ctx);
-      const perms = [...new Set(args.permissions)];
+      const perms = [...new Set(args.permissions)].filter((k) => k !== "sell.void");
       for (const p of perms)
         if (!ALL_PERMISSION_KEYS.has(p)) throw new Error(`Permission မရှိပါ: ${p}`);
       const dup = await db
@@ -9842,10 +9993,11 @@ export const Actions = {
 
   deleteRole: defineAction({
     description:
-      "Deletes a role. Refused for the built-in Admin role and for any role that still has staff users assigned — reassign those users first.",
-    request: z.object({ id: z.number().int().positive() }),
+      "Deletes a role. Refused for the built-in Admin role and for any role that still has staff users assigned — reassign those users first. Permission-gated: roles.delete (Admin role only by default).",
+    request: z.object({ id: z.number().int().positive(), viewerAuth }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<z.infer<typeof voidResponse>> {
+      await requirePermission(ctx, args.viewerAuth, "roles.delete", "Role ဖျက်ခွင့်");
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -9872,10 +10024,11 @@ export const Actions = {
 
   listUsers: defineAction({
     description:
-      "Lists staff users (name, phone login ID, optional email, role, access locations, primary location, login/active flags, whether a password/PIN is set, salary and payment details). Password and PIN hashes are never returned.",
-    request: z.object({}),
+      "Lists staff users (name, phone login ID, optional email, role, access locations, primary location, login/active flags, whether a password/PIN is set, salary and payment details). Password and PIN hashes are never returned. Permission-gated (Pyae, 2026-12-09 — user management is Admin-only in practice): users.view, which only the Admin role carries by default; setup mode (no users yet) is open.",
+    request: z.object({ viewerAuth }),
     response: z.object({ users: z.array(staffUserOut) }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "users.view", "User ကြည့်ခွင့်");
       await ensureSeedRoles(ctx);
       const db = ctx.db<typeof schema>();
       const rows = await db
@@ -9915,7 +10068,7 @@ export const Actions = {
 
   saveUser: defineAction({
     description:
-      "Creates a staff user or updates an existing one. Phone is the unique login ID; email is optional. Password and PIN are optional when editing (blank keeps the existing one); a PIN must be exactly 4 digits. Password and PIN are stored only as PBKDF2-SHA256 salted hashes. No sales section (max discount / commission) — deferred by request.",
+      "Creates a staff user or updates an existing one. Phone is the unique login ID; email is optional. Password and PIN are optional when editing (blank keeps the existing one); a PIN must be exactly 4 digits. Password and PIN are stored only as PBKDF2-SHA256 salted hashes. No sales section (max discount / commission) — deferred by request. Permission-gated: users.add to create, users.edit to update — only the Admin role carries them by default; setup mode (no users yet) is open for the first Admin.",
     request: z.object({
       id: z.number().int().positive().optional(),
       name: z.string().trim().min(1).max(200),
@@ -9943,9 +10096,16 @@ export const Actions = {
       kbzpayPhone: z.string().trim().max(30).default(""),
       cbpayPhone: z.string().trim().max(30).default(""),
       ayapayPhone: z.string().trim().max(30).default(""),
+      viewerAuth,
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        args.id ? "users.edit" : "users.add",
+        args.id ? "User ပြင်ခွင့်" : "User ထည့်ခွင့်",
+      );
       const db = ctx.db<typeof schema>();
       await ensureSeedRoles(ctx);
       const role = await db
@@ -10024,13 +10184,15 @@ export const Actions = {
 
   setUserActive: defineAction({
     description:
-      "Activates or deactivates a staff user. Deactivating also blocks login and PIN entry; the record (and its salary/payment details) is kept.",
+      "Activates or deactivates a staff user. Deactivating also blocks login and PIN entry; the record (and its salary/payment details) is kept. Permission-gated: users.delete (Admin role only by default).",
     request: z.object({
       id: z.number().int().positive(),
       isActive: z.boolean(),
+      viewerAuth,
     }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<z.infer<typeof voidResponse>> {
+      await requirePermission(ctx, args.viewerAuth, "users.delete", "User ပိတ်ခွင့်");
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -10049,10 +10211,11 @@ export const Actions = {
 
   deleteUser: defineAction({
     description:
-      "Removes a staff user by deactivating them (soft delete): isActive off and login blocked, record kept so history and salary records stay intact.",
-    request: z.object({ id: z.number().int().positive() }),
+      "Removes a staff user by deactivating them (soft delete): isActive off and login blocked, record kept so history and salary records stay intact. Permission-gated: users.delete (Admin role only by default).",
+    request: z.object({ id: z.number().int().positive(), viewerAuth }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<z.infer<typeof voidResponse>> {
+      await requirePermission(ctx, args.viewerAuth, "users.delete", "User ဖျက်/ပိတ်ခွင့်");
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -10096,6 +10259,10 @@ export const Actions = {
       if (!u.pinHash) return fail("ဒီ user အတွက် PIN မသတ်မှတ်ရသေးပါ");
       const okPin = await verifySecret(args.pin, u.pinHash);
       if (!okPin) return fail("PIN မှားနေပါတယ် — ပြန်စစ်ပြီး ထပ်ရိုက်ပါ");
+      // One-time Admin-only role trim runs before permissions are
+      // handed to the client, so a trimmed Manager/Stock Keeper
+      // login immediately loses its Purchase/Settings controls.
+      await ensureSeedRoles(ctx);
       const role = u.roleId
         ? (await db.select().from(schema.roles).where(eq(schema.roles.id, u.roleId)).limit(1))[0]
         : undefined;
@@ -10149,6 +10316,7 @@ export const Actions = {
       if (!u.passwordHash) return fail("ဒီ user အတွက် password မသတ်မှတ်ရသေးပါ");
       const okPw = await verifySecret(args.password, u.passwordHash);
       if (!okPw) return fail("Password မှားနေပါတယ် — ပြန်စစ်ပြီး ထပ်ရိုက်ပါ");
+      await ensureSeedRoles(ctx);
       const role = u.roleId
         ? (await db.select().from(schema.roles).where(eq(schema.roles.id, u.roleId)).limit(1))[0]
         : undefined;

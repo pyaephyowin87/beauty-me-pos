@@ -9,6 +9,7 @@ ks,
 type StockLocation,
 } from "./lib";
 import { useLocations } from "./locations";
+import { useAuth } from "./auth";
 import { DataTable, Td, Th } from "./DataTable";
 
 const FIELDS = actionFields<typeof Actions>();
@@ -207,10 +208,11 @@ export function UsersScreen() {
 // ---------- users ----------
 
 function UsersView() {
+  const { viewerAuth } = useAuth();
   const { stockLocs, labelMM: locLabelMM } = useLocations();
   const queryClient = useQueryClient();
-  const usersQ = useQuery({ queryKey: ["staffUsers"], queryFn: () => api.listUsers({}) });
-  const rolesQ = useQuery({ queryKey: ["roles"], queryFn: () => api.listRoles({}) });
+  const usersQ = useQuery({ queryKey: ["staffUsers"], queryFn: () => api.listUsers({ viewerAuth }) });
+  const rolesQ = useQuery({ queryKey: ["roles"], queryFn: () => api.listRoles({ viewerAuth }) });
   const sectionsQ = useQuery({
     queryKey: ["permissionSections"],
     queryFn: () => api.listPermissionSections({}),
@@ -247,6 +249,7 @@ function UsersView() {
         kbzpayPhone: d.kbzpayPhone.trim(),
         cbpayPhone: d.cbpayPhone.trim(),
         ayapayPhone: d.ayapayPhone.trim(),
+        viewerAuth,
       }),
     onSuccess: () => {
       setDraft(null);
@@ -258,13 +261,13 @@ function UsersView() {
 
   const toggleActive = useMutation({
     mutationFn: async (v: { id: number; isActive: boolean }) =>
-      await api.setUserActive(v),
+      await api.setUserActive({ ...v, viewerAuth }),
     onSuccess: invalidate,
     onError: (e) => setFormError(e instanceof Error ? e.message : "ပြောင်းလို့ မရပါ"),
   });
 
   const blockUser = useMutation({
-    mutationFn: async (id: number) => await api.deleteUser({ id }),
+    mutationFn: async (id: number) => await api.deleteUser({ id, viewerAuth }),
     onSuccess: () => {
       setConfirmBlockId(null);
       setDraft(null);
@@ -927,8 +930,9 @@ function PinLoginPanel({
 // ---------- roles ----------
 
 function RolesView() {
+  const { viewerAuth } = useAuth();
   const queryClient = useQueryClient();
-  const rolesQ = useQuery({ queryKey: ["roles"], queryFn: () => api.listRoles({}) });
+  const rolesQ = useQuery({ queryKey: ["roles"], queryFn: () => api.listRoles({ viewerAuth }) });
   const sectionsQ = useQuery({
     queryKey: ["permissionSections"],
     queryFn: () => api.listPermissionSections({}),
@@ -949,6 +953,7 @@ function RolesView() {
         name: d.name.trim(),
         description: d.description.trim(),
         permissions: d.permissions,
+        viewerAuth,
       }),
     onSuccess: () => {
       setDraft(null);
@@ -959,7 +964,7 @@ function RolesView() {
   });
 
   const remove = useMutation({
-    mutationFn: async (id: number) => await api.deleteRole({ id }),
+    mutationFn: async (id: number) => await api.deleteRole({ id, viewerAuth }),
     onSuccess: () => {
       setConfirmDeleteId(null);
       invalidate();

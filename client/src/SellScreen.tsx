@@ -136,7 +136,11 @@ function CartExpPicker({
 
 export function SellScreen() {
   const queryClient = useQueryClient();
-  const { viewerAuth } = useAuth();
+  const { viewerAuth, can } = useAuth();
+  // Selling needs the sell.add role permission (Pyae, 2026-12-09 —
+  // Account / Stock Keeper logins cannot sell): the checkout button
+  // disables with a note, and completeSale enforces the same gate.
+  const canSell = can("sell.add");
   const { saleLocs, label: locLabel, shippingMethods, messengerPages } = useLocations();
   const catalog = useQuery({ queryKey: ["catalog"], queryFn: () => api.getCatalog({}) });
   const [location, setLocation] = useState<SaleLocation>(() => loadSaleLocation());
@@ -558,6 +562,7 @@ export function SellScreen() {
         paymentMethod: payment,
         amountPaid: payment === "credit" ? 0 : paid,
         createdBy: loadTransferBy(),
+        viewerAuth,
       });
     },
     onSuccess: (res) => {
@@ -582,6 +587,10 @@ export function SellScreen() {
   });
 
   function checkout() {
+    if (!canSell) {
+      setError("ရောင်းခွင့် မရှိပါ — sell.add permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ်");
+      return;
+    }
     if (cart.length === 0) {
       setError("Cart ထဲမှာ ပစ္စည်း မရှိသေးပါ");
       return;
@@ -958,7 +967,7 @@ export function SellScreen() {
           <button
             type="button"
             onClick={checkout}
-            disabled={sale.isPending}
+            disabled={sale.isPending || !canSell}
             className="w-full rounded-lg bg-[var(--accent)] py-3 text-base font-bold text-[var(--on-accent)] disabled:opacity-50"
           >
             {sale.isPending ? "ရောင်းနေပါတယ်…" : `ရောင်းမယ် · ${ks(total)}`}
@@ -970,6 +979,12 @@ export function SellScreen() {
 
   return (
     <div className="mx-auto max-w-[1800px] px-3 pb-28 pt-3 sm:px-4 lg:px-6 lg:pb-8">
+      {!canSell && (
+        <p className="mb-3 rounded-lg bg-[var(--warn-bg)] px-3 py-2 text-sm font-semibold text-[var(--warn)]">
+          ဒီ login က ရောင်းခွင့် မရှိပါ — အရောင်း ကြည့်ရန်နဲ့ Payment
+          ထည့်ရန်ပဲ ရပါတယ် (sell.add permission လိုပါတယ်)
+        </p>
+      )}
       {/* Stacked full-width layout (Pyae, 2026-12-09): product search
           on top, cart below — same on phone and computer. */}
       {/* Till toolbar — one clean card: location dropdown, customer, search */}

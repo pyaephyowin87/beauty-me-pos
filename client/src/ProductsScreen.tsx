@@ -110,11 +110,14 @@ type ImportResult = {
   importedOptions: number;
 };
 
+// Sample rows: sku = barcode (the shop's rule, Pyae 2026-12-10) so
+// staff copying the template fill both columns with the real barcode
+// number instead of inventing a code.
 const TEMPLATE_CSV = [
   "name,brand,category,option,sku,barcode,price,wholesale_price,description",
-  'Anua Heartleaf 77 Soothing Toner 250ml,Anua,Toner,,ANUA-TONER-250,8809640731433,45000,39000,"Soothing toner with 77% heartleaf extract — for sensitive skin"',
-  "Kundal Honey & Macadamia Shampoo 500ml,Kundal,Shampoo,White Musk,KUNDAL-SHP-WM,8809560230011,32000,27000,Nature shampoo with honey and macadamia",
-  "Kundal Honey & Macadamia Shampoo 500ml,Kundal,Shampoo,Cherry Blossom,KUNDAL-SHP-CB,8809560230028,32000,27000,Nature shampoo with honey and macadamia",
+  'Anua Heartleaf 77 Soothing Toner 250ml,Anua,Toner,,8809640731433,8809640731433,45000,39000,"Soothing toner with 77% heartleaf extract — for sensitive skin"',
+  "Kundal Honey & Macadamia Shampoo 500ml,Kundal,Shampoo,White Musk,8809560230011,8809560230011,32000,27000,Nature shampoo with honey and macadamia",
+  "Kundal Honey & Macadamia Shampoo 500ml,Kundal,Shampoo,Cherry Blossom,8809560230028,8809560230028,32000,27000,Nature shampoo with honey and macadamia",
 ].join("\n");
 
 const COLUMN_ALIASES: Record<string, string[]> = {

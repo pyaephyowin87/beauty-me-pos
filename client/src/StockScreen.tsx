@@ -430,6 +430,11 @@ type ProductStockRow = {
   productId: number;
   productName: string;
   optionName: string;
+  // The option's product brand/category — the Brand/Category filters
+  // match on these (one row per option, brand/category live on the
+  // product).
+  brand: string;
+  category: string;
   sku: string;
   price: number;
   imageUrl: string | null;
@@ -733,6 +738,11 @@ export function StockScreen({
   // within 90 days (same window as the alerts above the table),
   // သက်တမ်းကုန်ပြီးသား = a batch already past expiry.
   const [expiryFilter, setExpiryFilter] = useState<"all" | "soon" | "expired">("all");
+  // Brand + Category filters (Pyae, 2026-12-10) — same plain
+  // dropdowns as the Products screen, combined with the search,
+  // location tabs and Expiry filter above.
+  const [brandFilter, setBrandFilter] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("");
   // Stock list expansion: one row open at a time, showing either its
   // batch detail (View) or its recent movement history (မှတ်တမ်း).
   const [expandedStock, setExpandedStock] = useState<{
@@ -1378,6 +1388,8 @@ export function StockScreen({
           productId: g.productId,
           productName: g.productName,
           optionName: g.optionName,
+          brand: f?.product.brand ?? "",
+          category: f?.product.category ?? "",
           sku: f?.option.sku ?? "",
           price: f?.option.price ?? 0,
           imageUrl: f?.product.imageUrl ?? null,
@@ -1408,6 +1420,8 @@ export function StockScreen({
       // this they only switched the stock-value figure): a row shows
       // under a location only when that location holds some of it.
       if (locFilter !== "all" && (r.perLoc[locFilter] ?? 0) <= 0) return false;
+      if (brandFilter && r.brand !== brandFilter) return false;
+      if (categoryFilter && r.category !== categoryFilter) return false;
       if (expiryFilter !== "all") {
         // Judge expiry on the batches in scope: the selected
         // location's batches, or every location's under အားလုံး. Any
@@ -1431,7 +1445,16 @@ export function StockScreen({
         r.sku.toLowerCase().includes(q)
       );
     });
-  }, [stock.data, flat, filter, stockLocs, locFilter, expiryFilter]);
+  }, [stock.data, flat, filter, stockLocs, locFilter, expiryFilter, brandFilter, categoryFilter]);
+
+  // Brand / Category dropdown choices — the existing brands and
+  // categories from the catalog, same derivation as Products.
+  const stockBrands = Array.from(
+    new Set((catalog.data?.products ?? []).map((p) => p.brand).filter(Boolean)),
+  ).sort((a, b) => a.localeCompare(b));
+  const stockCategories = Array.from(
+    new Set((catalog.data?.products ?? []).map((p) => p.category).filter(Boolean)),
+  ).sort((a, b) => a.localeCompare(b));
 
   function toggleStockExpand(optionId: number, mode: "batches" | "history") {
     setExpandedStock((prev) =>
@@ -1624,6 +1647,35 @@ export function StockScreen({
           <option value="soon">သက်တမ်းနီးနေတာ</option>
           <option value="expired">သက်တမ်းကုန်ပြီးသား</option>
         </select>
+        {/* Brand / Category filters — plain dropdowns above the
+            table, same style as the Products screen (Pyae,
+            2026-12-10). */}
+        <select
+          value={brandFilter}
+          onChange={(e) => setBrandFilter(e.target.value)}
+          aria-label="Brand filter"
+          className="min-w-[104px] flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
+        >
+          <option value="">Brand အားလုံး</option>
+          {stockBrands.map((b) => (
+            <option key={b} value={b}>
+              {b}
+            </option>
+          ))}
+        </select>
+        <select
+          value={categoryFilter}
+          onChange={(e) => setCategoryFilter(e.target.value)}
+          aria-label="Category filter"
+          className="min-w-[104px] flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
+        >
+          <option value="">Category အားလုံး</option>
+          {stockCategories.map((c) => (
+            <option key={c} value={c}>
+              {c}
+            </option>
+          ))}
+        </select>
       </div>
 
       {/* Stock list — table (Pyae, 2026-12-09), ONE row per product
@@ -1637,7 +1689,7 @@ export function StockScreen({
         <p className="py-10 text-center text-[var(--dim)]">
           {filter.trim()
             ? `«${filter.trim()}» နဲ့ ကိုက်တဲ့ ပစ္စည်း မတွေ့ပါ`
-            : locFilter !== "all" || expiryFilter !== "all"
+            : locFilter !== "all" || expiryFilter !== "all" || brandFilter !== "" || categoryFilter !== ""
               ? "ဒီ filter နဲ့ ကိုက်တဲ့ ပစ္စည်း မတွေ့ပါ"
               : "Stock မရှိသေးပါ — Purchase tab မှာ «Add Purchase» နဲ့ စသွင်းပါ"}
         </p>

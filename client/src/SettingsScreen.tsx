@@ -826,14 +826,18 @@ function InvoiceSection() {
   const { viewerAuth } = useAuth();
   const { t } = useLang();
   const qc = useQueryClient();
-  const [footer, setFooter] = useState<string | null>(null);
+  const [wholesaleRemark, setWholesaleRemark] = useState<string | null>(null);
+  const [retailRemark, setRetailRemark] = useState<string | null>(null);
   const [layouts, setLayouts] = useState<Record<number, "retail" | "wholesale"> | null>(null);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
-    if (settings && footer === null) setFooter(settings.receiptFooter);
-  }, [settings, footer]);
+    if (settings && wholesaleRemark === null)
+      setWholesaleRemark(settings.wholesaleRemark);
+    if (settings && retailRemark === null)
+      setRetailRemark(settings.retailRemark);
+  }, [settings, wholesaleRemark, retailRemark]);
   useEffect(() => {
     if (layouts === null && allLocations.length > 0) {
       const init: Record<number, "retail" | "wholesale"> = {};
@@ -846,7 +850,8 @@ function InvoiceSection() {
   const save = useMutation({
     mutationFn: async () =>
       await api.updateInvoiceSettings({
-        receiptFooter: footer ?? "",
+        wholesaleRemark: wholesaleRemark ?? "",
+        retailRemark: retailRemark ?? "",
         layouts: Object.entries(layouts ?? {}).map(([id, invoiceLayout]) => ({
           locationId: Number(id),
           invoiceLayout,
@@ -861,7 +866,7 @@ function InvoiceSection() {
     onError: (e) => setError(e instanceof Error ? e.message : "Error"),
   });
 
-  if (!settings || footer === null || layouts === null) return null;
+  if (!settings || wholesaleRemark === null || retailRemark === null || layouts === null) return null;
 
   return (
     <section className={cardCls} aria-label={t("set.invoice")}>
@@ -883,13 +888,28 @@ function InvoiceSection() {
         ))}
         </tbody>
       </DataTable>
+      {/* Per-layout voucher remarks (Pyae, 2026-12-10): each voucher
+          automatically prints its own layout's remark — Wholesale on
+          the A5 voucher, Retail on the thermal voucher. */}
       <div className="mt-3">
-        <label htmlFor="set-footer" className={labelCls}>{t("set.footer")}</label>
-        <input
-          {...FIELDS.updateInvoiceSettings.receiptFooter}
-          id="set-footer"
-          value={footer}
-          onChange={(e) => { setFooter(e.target.value); setSaved(false); }}
+        <label htmlFor="set-wholesale-remark" className={labelCls}>{t("set.wholesaleRemark")}</label>
+        <textarea
+          {...FIELDS.updateInvoiceSettings.wholesaleRemark}
+          id="set-wholesale-remark"
+          rows={5}
+          value={wholesaleRemark}
+          onChange={(e) => { setWholesaleRemark(e.target.value); setSaved(false); }}
+          className={`mt-0.5 ${inputCls}`}
+        />
+      </div>
+      <div className="mt-3">
+        <label htmlFor="set-retail-remark" className={labelCls}>{t("set.retailRemark")}</label>
+        <textarea
+          {...FIELDS.updateInvoiceSettings.retailRemark}
+          id="set-retail-remark"
+          rows={2}
+          value={retailRemark}
+          onChange={(e) => { setRetailRemark(e.target.value); setSaved(false); }}
           className={`mt-0.5 ${inputCls}`}
         />
       </div>
@@ -1027,7 +1047,7 @@ function TestPrintModal({ onClose }: { onClose: () => void }) {
                 </div>
               </div>
               <div className="my-2 border-t border-dashed border-black/50" />
-              <p className="text-center text-xs">{settings.receiptFooter}</p>
+              <p className="whitespace-pre-wrap break-words text-center text-xs">{settings.retailRemark}</p>
             </div>
           </div>
         </div>

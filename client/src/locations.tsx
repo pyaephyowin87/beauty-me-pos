@@ -37,6 +37,12 @@ export const DEFAULT_SHIPPING_METHODS = [
 ];
 /** Messenger Page defaults (Pyae, 2026-12-09) — stand in until the
  * Settings list loads; the server holds the same defaults. */
+/** Per-layout voucher remark defaults (Pyae, 2026-12-10) — stand in
+ * until Settings load; the server holds the same defaults and the
+ * Admin edits both in Settings → Invoice Settings. */
+export const DEFAULT_WHOLESALE_REMARK =
+  "Thanks for shopping with Beauty & Me. No refund or exchange with all sold items\n** ငွေချေး အတက်အကျများသောကြောင့် Voucher ထွက်ပြီး 24 hours အတွင်း ငွေလွှဲပေးပါရန် **\n** သတ်မှတ်ထားသောအချိန်အတွင်းမလွှဲပါက Auto Cancel မည် ဖြစ်ကြောင်း အသိပေးအပ်ပါသည် **";
+export const DEFAULT_RETAIL_REMARK = "ကျေးဇူးတင်ပါတယ် — Thank you!";
 export const DEFAULT_MESSENGER_PAGES = [
   "BeBreeze",
   "P.Calm",

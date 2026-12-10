@@ -8,7 +8,11 @@ loadTransferBy,
 num,
 saveTransferBy,
 } from "./lib";
-import { useLocations } from "./locations";
+import {
+  DEFAULT_RETAIL_REMARK,
+  DEFAULT_WHOLESALE_REMARK,
+  useLocations,
+} from "./locations";
 import { discountPctLabel, VoucherInfoLines } from "./Receipt";
 import {
 PaymentFormModal,
@@ -333,7 +337,7 @@ export function SellDetailsModal({
                     )}
                     {s.addedBy && (
                       <span className="text-xs text-[var(--dim)]">
-                        · Added By: {s.addedBy}
+                        · Sales Person: {s.addedBy}
                       </span>
                     )}
                   </p>
@@ -773,9 +777,20 @@ export function SellDetailsModal({
             )}
           </div>
           <div className="my-3 border-t border-black/40" />
-          <p className="text-center text-xs">
-            {settings?.receiptFooter ?? "ကျေးဇူးတင်ပါတယ် — Thank you!"}
-          </p>
+          {/* The invoice sheet carries its layout's remark, same as
+              the voucher (Wholesale remark on A5, Retail on thermal). */}
+          {(wholesaleLayout
+            ? (settings?.wholesaleRemark ?? DEFAULT_WHOLESALE_REMARK)
+            : (settings?.retailRemark ?? DEFAULT_RETAIL_REMARK)
+          ).trim() && (
+            <p
+              className={`whitespace-pre-wrap break-words text-xs ${wholesaleLayout ? "" : "text-center"}`}
+            >
+              {wholesaleLayout
+                ? (settings?.wholesaleRemark ?? DEFAULT_WHOLESALE_REMARK)
+                : (settings?.retailRemark ?? DEFAULT_RETAIL_REMARK)}
+            </p>
+          )}
         </div>
       )}
       {s && printMode === "packing" && (

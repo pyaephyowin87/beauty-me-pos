@@ -905,13 +905,17 @@ export function ProductsScreen({
 
   return (
     <div className="mx-auto max-w-[1800px] px-3 pb-28 pt-3 sm:px-4 lg:px-6 lg:pb-8">
-      <div className="flex items-center gap-2">
+      {/* Search + action buttons: on phone/small screens the search
+          takes its own line and the buttons wrap below it, so
+          "+ ပစ္စည်းအသစ်" never runs off the right edge (Pyae,
+          2026-12-10); desktop (lg) keeps the single row. */}
+      <div className="flex flex-wrap items-center gap-2 lg:flex-nowrap">
         <input
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="ပစ္စည်း / SKU / barcode ရှာပါ…"
           aria-label="ပစ္စည်းရှာရန်"
-          className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)] outline-none focus:border-[var(--accent)]"
+          className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)] outline-none focus:border-[var(--accent)] lg:w-auto lg:flex-1"
         />
         <button
           type="button"

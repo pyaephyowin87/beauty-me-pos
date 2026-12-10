@@ -1,7 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
 import { fmtDateTime, ks, num } from "./lib";
-import { useLocations } from "./locations";
+import {
+  DEFAULT_RETAIL_REMARK,
+  DEFAULT_WHOLESALE_REMARK,
+  useLocations,
+} from "./locations";
 import { sourceLabel } from "./SourceFields";
 
 /** Percent display back-computed from a Ks amount: whole numbers
@@ -96,7 +100,9 @@ export function VoucherInfoLines({
       "Shipping status",
       info.shippingStatus === "delivered" ? "Delivered" : "Ordered",
     ]);
-  if (info.addedBy.trim()) lines.push(["Added by", info.addedBy.trim()]);
+  // Sales Person (Pyae, 2026-12-10): who cut the voucher, stamped
+  // from the login name at sale time — prints on Retail + Wholesale.
+  if (info.addedBy.trim()) lines.push(["Sales Person", info.addedBy.trim()]);
   return (
     <>
       {lines.map(([label, value]) => (
@@ -113,7 +119,7 @@ type SaleData = ApiResponse<typeof api, "getSale">["sale"];
 /** The A5 wholesale voucher sheet (148mm wide on screen; the print
  * CSS in theme.css puts it on an A5 page). Carries everything the
  * thermal voucher carries — customer phone / address / ACN, Source,
- * Sell note / Staff note, Shipping status, Added by, Due — laid out
+ * Sell note / Staff note, Shipping status, Sales Person, Due — laid out
  * as a proper invoice table. Discounts print per their stored type:
  * percent shows the entered %, fixed shows no % (legacy vouchers
  * keep the back-computed % they always showed here). */
@@ -254,9 +260,13 @@ function A5VoucherSheet({ sale: s }: { sale: SaleData }) {
         </div>
       </div>
       <div className="my-4 border-t border-black/40" />
-      <p className="text-center text-[13px]">
-        {settings?.receiptFooter ?? "ကျေးဇူးတင်ပါတယ် — Thank you!"}
-      </p>
+      {/* Wholesale remark (Settings → Invoice Settings): the A5
+          voucher always carries the Wholesale layout's remark. */}
+      {(settings?.wholesaleRemark ?? DEFAULT_WHOLESALE_REMARK).trim() && (
+        <p className="whitespace-pre-wrap break-words text-[13px]">
+          {settings?.wholesaleRemark ?? DEFAULT_WHOLESALE_REMARK}
+        </p>
+      )}
     </div>
   );
 }
@@ -410,9 +420,13 @@ export function ReceiptView({ saleId }: { saleId: number }) {
         )}
       </div>
       <div className="my-2 border-t border-dashed border-black/50" />
-      <p className="text-center text-xs">
-        {settings?.receiptFooter ?? "ကျေးဇူးတင်ပါတယ် — Thank you!"}
-      </p>
+      {/* Retail remark (Settings → Invoice Settings): the thermal
+          voucher always carries the Retail layout's remark. */}
+      {(settings?.retailRemark ?? DEFAULT_RETAIL_REMARK).trim() && (
+        <p className="whitespace-pre-wrap break-words text-center text-xs">
+          {settings?.retailRemark ?? DEFAULT_RETAIL_REMARK}
+        </p>
+      )}
     </div>
   );
 }

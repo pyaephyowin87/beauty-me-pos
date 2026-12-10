@@ -1308,6 +1308,29 @@ async function viewerIsAdmin(
   return (await adminLoginName(ctx, auth)) !== null;
 }
 
+/** The verified logged-in staff user's name (any role), or "" when
+ * viewerAuth does not verify / setup mode. Used to stamp the Sales
+ * Person on a new voucher (Pyae, 2026-12-10): the name comes from the
+ * LOGIN account re-verified here, never from a name typed/remembered
+ * on the device, so it shows whichever device cut the voucher. */
+async function verifiedLoginName(
+  ctx: Ctx,
+  auth: ViewerAuth,
+): Promise<string> {
+  if (!auth) return "";
+  const db = ctx.db<typeof schema>();
+  const [u] = await db
+    .select()
+    .from(schema.staffUsers)
+    .where(eq(schema.staffUsers.phone, auth.phone))
+    .limit(1);
+  if (!u || !u.isActive || !u.allowLogin) return "";
+  const stored = auth.kind === "pin" ? u.pinHash : u.passwordHash;
+  if (!stored) return "";
+  if (!(await verifySecret(auth.secret, stored))) return "";
+  return u.name;
+}
+
 /** Gate for approving / rejecting a Pending transfer's send (Pyae,
  * 2026-12-09): the LOGIN must hold the Admin role — managers do not
  * count and there is no Roles toggle. No phone+PIN re-entry: the
@@ -1731,6 +1754,15 @@ const SETTING_DEFAULTS: Record<string, string> = {
   business_phone: "09765117366",
   business_hours: "9 AM – 6 PM",
   receipt_footer: "ကျေးဇူးတင်ပါတယ် — Thank you!",
+  // Per-layout voucher remarks (Pyae, 2026-12-10): the Wholesale (A5)
+  // voucher and the Retail (thermal) voucher each print their OWN
+  // remark, edited in Settings → Invoice Settings. Wholesale is
+  // pre-filled with the old POS wholesale voucher's terms; Retail
+  // defaults to the short thank-you (and inherits a previously saved
+  // receipt_footer when retail_remark was never set — see getSettings).
+  wholesale_remark:
+    "Thanks for shopping with Beauty & Me. No refund or exchange with all sold items\n** ငွေချေး အတက်အကျများသောကြောင့် Voucher ထွက်ပြီး 24 hours အတွင်း ငွေလွှဲပေးပါရန် **\n** သတ်မှတ်ထားသောအချိန်အတွင်းမလွှဲပါက Auto Cancel မည် ဖြစ်ကြောင်း အသိပေးအပ်ပါသည် **",
+  retail_remark: "ကျေးဇူးတင်ပါတယ် — Thank you!",
   receipt_paper: "80mm",
   // Website↔POS master switch (Pyae, 2026-12-09): OFF by default —
   // migration 0029 seeds 'false' so a fresh database starts OFF, and
@@ -6439,7 +6471,7 @@ export const Actions = {
 
   completeSale: defineAction({
     description:
-      "Completes a sale from one location (retail or wholesale): deducts stock FIFO from batches in that location only (earliest-expiry batch first — or, when a line names batchId, from that expiry batch staff picked in the cart's Exp dropdown, with any remainder continuing to the next batches in expiry order), snapshots real batch costs, computes change, and returns the finished voucher. Every voucher carries a customer: a picked/typed customer is linked (reused by phone, else created), and when no customer is chosen the sale attaches to the ONE shared Walk-In customer record. The customer's Facebook name is snapshotted onto the voucher at sale time (customerFacebookName overrides the record's name for this voucher and fills the record when it is blank; Walk-In vouchers carry none), so staff can find Messenger customers from the voucher even if the record changes later. Optional sellNote / staffNote are stored on the voucher. Shipping Details (which deli / collection — COLLECTION by default, ROYAL / KKL / SAFE / AWAY / DEF / Other free text) and the delivery fee (ပို့ခ) are stored on the voucher; the fee is NEVER part of the total / due / profit — it is shown separately and paid on delivery, and COLLECTION always carries fee 0. Source records where the order came from: sourceChannel counter (default) / website / messenger, with sourcePage naming the Page for Messenger orders (required then, cleared otherwise; the Page list is Settings-editable) — the same fields the website / Messenger bot will fill automatically when connected. Discounts carry how they were entered — discountType/discountValue for the voucher and lineDiscountType/lineDiscountValue per line ('percent' + entered %, or 'fixed' + Ks) — stored as display metadata only (the Ks amounts stay the money truth) so a % discount prints with its % and a fixed one without. The returned profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login. Permission-gated (Pyae, 2026-12-09 — the Account role must not sell): the login in viewerAuth must hold the sell.add permission (the Admin role always does; setup mode open).",
+      "Completes a sale from one location (retail or wholesale): deducts stock FIFO from batches in that location only (earliest-expiry batch first — or, when a line names batchId, from that expiry batch staff picked in the cart's Exp dropdown, with any remainder continuing to the next batches in expiry order), snapshots real batch costs, computes change, and returns the finished voucher. Every voucher carries a customer: a picked/typed customer is linked (reused by phone, else created), and when no customer is chosen the sale attaches to the ONE shared Walk-In customer record. The customer's Facebook name is snapshotted onto the voucher at sale time (customerFacebookName overrides the record's name for this voucher and fills the record when it is blank; Walk-In vouchers carry none), so staff can find Messenger customers from the voucher even if the record changes later. Optional sellNote / staffNote are stored on the voucher. Shipping Details (which deli / collection — COLLECTION by default, ROYAL / KKL / SAFE / AWAY / DEF / Other free text) and the delivery fee (ပို့ခ) are stored on the voucher; the fee is NEVER part of the total / due / profit — it is shown separately and paid on delivery, and COLLECTION always carries fee 0. Source records where the order came from: sourceChannel counter (default) / website / messenger, with sourcePage naming the Page for Messenger orders (required then, cleared otherwise; the Page list is Settings-editable) — the same fields the website / Messenger bot will fill automatically when connected. Discounts carry how they were entered — discountType/discountValue for the voucher and lineDiscountType/lineDiscountValue per line ('percent' + entered %, or 'fixed' + Ks) — stored as display metadata only (the Ks amounts stay the money truth) so a % discount prints with its % and a fixed one without. The voucher's Sales Person is stamped automatically from the verified login name in viewerAuth (never a device-remembered name) and prints as 'Sales Person: <name>' on both the Retail thermal and Wholesale A5 vouchers; vouchers cut before this carry no name and stay blank. The returned profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login. Permission-gated (Pyae, 2026-12-09 — the Account role must not sell): the login in viewerAuth must hold the sell.add permission (the Admin role always does; setup mode open).",
     privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       location: saleLocation.default("retail"),
@@ -6489,8 +6521,10 @@ export const Actions = {
       // Source: channel + Messenger Page (page required for messenger).
       sourceChannel: z.enum(["counter", "website", "messenger"]).default("counter"),
       sourcePage: z.string().trim().max(100).default(""),
-      // Staff name for the voucher's activity log (device-remembered;
-      // Phase 1 has no login session).
+      // Legacy fallback only: the Sales Person stamped on the voucher
+      // is the verified LOGIN name (viewerAuth), resolved server-side
+      // in the handler — this client-sent name is used only when no
+      // login verifies (setup mode).
       createdBy: z.string().trim().max(100).default(""),
       viewerAuth,
     }),
@@ -6506,6 +6540,13 @@ export const Actions = {
       // roles without it (Account, Stock Keeper) cannot complete a
       // sale even though the Sell tab is visible — Admin always can.
       await requirePermission(ctx, args.viewerAuth, "sell.add", "ရောင်းခွင့်");
+      // Sales Person (Pyae, 2026-12-10): the logged-in staff name,
+      // re-verified from viewerAuth here — not the device-remembered
+      // name the client used to send, so the voucher shows who cut it
+      // on any device. Setup mode (no login) falls back to the
+      // client-sent name, usually "".
+      const salesPerson =
+        (await verifiedLoginName(ctx, args.viewerAuth)) || args.createdBy;
       if (args.paymentMethod !== "credit")
         await requirePaymentMethod(ctx, args.paymentMethod);
       const db = ctx.db<typeof schema>();
@@ -6742,7 +6783,7 @@ export const Actions = {
           amountPaid: args.amountPaid,
           changeGiven,
           shippingStatus: "ordered",
-          createdBy: args.createdBy,
+          createdBy: salesPerson,
           sellNote: args.sellNote || args.note,
           staffNote: args.staffNote,
           ...normalizeShipping(args.shippingDetails, args.shippingFee),
@@ -6803,7 +6844,7 @@ export const Actions = {
         ctx,
         saleId,
         "added",
-        args.createdBy,
+        salesPerson,
         null,
         salePayStatus(total, args.amountPaid),
       );
@@ -8506,7 +8547,7 @@ export const Actions = {
 
   getSettings: defineAction({
     description:
-      "Everything the Settings tab and the printouts need (Pyae, 2026-12-02): the business profile (name / address / phone / hours / logo URL — defaults are the values the receipt used to hard-code), the receipt footer text, the receipt paper size, the voucher number format (read-only info), the Shipping Details dropdown list (delivery methods for the Sell screen), the Messenger Page list (voucher Source picker), the Payment Methods registry (code + label + hidden per method — cash / KBZPay / CB Pay / AYA Pay / Bank Transfer built in; every payment picker reads it), the website↔POS master switch state (websiteSyncEnabled, OFF by default), and the Business Locations registry — four seeded locations (retail / wholesale / warehouse / mlm_warehouse; Retail is the Thuwana shop — Tamwe is closed and is not a location; MLM Warehouse is stock-only), plus any Admin added later, each with its kind (sale / stock), its invoice layout, live stock qty and lifetime sale count. canEdit says whether this login may change settings (settings.access permission; Admin always). Open to every login because receipts print the business profile for all staff.",
+      "Everything the Settings tab and the printouts need (Pyae, 2026-12-02): the business profile (name / address / phone / hours / logo URL — defaults are the values the receipt used to hard-code), the per-layout voucher remarks (wholesaleRemark for the A5 voucher — pre-filled with the old wholesale terms; retailRemark for the thermal voucher; receiptFooter is kept as a legacy alias of retailRemark), the receipt paper size, the voucher number format (read-only info), the Shipping Details dropdown list (delivery methods for the Sell screen), the Messenger Page list (voucher Source picker), the Payment Methods registry (code + label + hidden per method — cash / KBZPay / CB Pay / AYA Pay / Bank Transfer built in; every payment picker reads it), the website↔POS master switch state (websiteSyncEnabled, OFF by default), and the Business Locations registry — four seeded locations (retail / wholesale / warehouse / mlm_warehouse; Retail is the Thuwana shop — Tamwe is closed and is not a location; MLM Warehouse is stock-only), plus any Admin added later, each with its kind (sale / stock), its invoice layout, live stock qty and lifetime sale count. canEdit says whether this login may change settings (settings.access permission; Admin always). Open to every login because receipts print the business profile for all staff.",
     privileged: [websiteSyncContracts.websiteSyncEnvInfo],
     request: z.object({ viewerAuth }),
     response: z.object({
@@ -8516,6 +8557,8 @@ export const Actions = {
       businessHours: z.string(),
       logoUrl: z.string().nullable(),
       receiptFooter: z.string(),
+      wholesaleRemark: z.string(),
+      retailRemark: z.string(),
       receiptPaper: z.string(),
       voucherFormat: z.string(),
       shippingMethods: z.array(z.string()),
@@ -8584,7 +8627,13 @@ export const Actions = {
         businessPhone: settingValue(map, "business_phone"),
         businessHours: settingValue(map, "business_hours"),
         logoUrl,
-        receiptFooter: settingValue(map, "receipt_footer"),
+        // Retail remark inherits a previously saved receipt footer
+        // until retail_remark is set explicitly (2026-12-10 split).
+        receiptFooter:
+          map.get("retail_remark") ?? settingValue(map, "receipt_footer"),
+        wholesaleRemark: settingValue(map, "wholesale_remark"),
+        retailRemark:
+          map.get("retail_remark") ?? settingValue(map, "receipt_footer"),
         receiptPaper: settingValue(map, "receipt_paper"),
         voucherFormat: "BM-YYYYMMDD-NNN",
         shippingMethods: shippingMethodsFrom(map),
@@ -8682,9 +8731,13 @@ export const Actions = {
 
   updateInvoiceSettings: defineAction({
     description:
-      "Saves the Invoice Settings (Pyae, 2026-12-02): the receipt footer text, and EACH location's invoice layout (retail | wholesale). A sale's printed voucher follows the layout of the sale's own location: Wholesale layout prints A5, Retail layout prints thermal. Discount % display follows the discount type stored on the voucher (percent shows its %, fixed shows none), not the layout. Permission-gated: settings.access.",
+      "Saves the Invoice Settings (Pyae, 2026-12-02; remarks split 2026-12-10): the Wholesale remark (prints at the foot of the A5 voucher) and the Retail remark (prints at the foot of the thermal voucher) — each voucher automatically carries its own layout's remark, staff pick nothing — and EACH location's invoice layout (retail | wholesale). A sale's printed voucher follows the layout of the sale's own location: Wholesale layout prints A5, Retail layout prints thermal. Discount % display follows the discount type stored on the voucher (percent shows its %, fixed shows none), not the layout. Permission-gated: settings.access.",
     request: z.object({
-      receiptFooter: z.string().trim().max(300),
+      // Legacy alias of retailRemark (older cached clients); when
+      // retailRemark is omitted this still saves as the retail remark.
+      receiptFooter: z.string().trim().max(300).optional(),
+      wholesaleRemark: z.string().trim().max(1000).optional(),
+      retailRemark: z.string().trim().max(1000).optional(),
       layouts: z
         .array(
           z.object({
@@ -8699,9 +8752,16 @@ export const Actions = {
     async handler(ctx, args): Promise<{ ok: true }> {
       await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
       const db = ctx.db<typeof schema>();
-      await writeSettings(ctx, [
-        { key: "receipt_footer", value: args.receiptFooter },
-      ]);
+      const remarkEntries: { key: string; value: string }[] = [];
+      if (args.wholesaleRemark !== undefined)
+        remarkEntries.push({ key: "wholesale_remark", value: args.wholesaleRemark });
+      const retailRemark = args.retailRemark ?? args.receiptFooter;
+      if (retailRemark !== undefined) {
+        remarkEntries.push({ key: "retail_remark", value: retailRemark });
+        // Keep the legacy key in step for any older cached client.
+        remarkEntries.push({ key: "receipt_footer", value: retailRemark });
+      }
+      if (remarkEntries.length > 0) await writeSettings(ctx, remarkEntries);
       const statements: BatchItem<"pg">[] = args.layouts.map((l) =>
         db
           .update(schema.businessLocations)

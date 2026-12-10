@@ -10,7 +10,6 @@ fmtDateTime,
 ks,
 loadDraft,
 loadSaleLocation,
-loadTransferBy,
 normalizePhone,
 num,
 priceAtLoc,
@@ -137,7 +136,7 @@ function CartExpPicker({
 
 export function SellScreen() {
   const queryClient = useQueryClient();
-  const { viewerAuth, can } = useAuth();
+  const { viewerAuth, can, session } = useAuth();
   // Selling needs the sell.add role permission (Pyae, 2026-12-09 —
   // Account / Stock Keeper logins cannot sell): the checkout button
   // disables with a note, and completeSale enforces the same gate.
@@ -572,7 +571,9 @@ export function SellScreen() {
         sourcePage: sourceChannel === "messenger" ? sourcePage : "",
         paymentMethod: payment,
         amountPaid: payment === "credit" ? 0 : paid,
-        createdBy: loadTransferBy(),
+        // Sales Person: the logged-in staff name (the server also
+        // re-verifies it from viewerAuth and stamps that name).
+        createdBy: session?.user.name ?? "",
         viewerAuth,
       });
     },

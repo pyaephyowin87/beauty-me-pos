@@ -305,10 +305,18 @@ const STRINGS: Record<string, Entry> = {
   "set.locErrName": { my: "Location နာမည် ထည့်ပါ", en: "Enter a location name" },
   "set.invoice": { my: "Invoice Settings — ဘောင်ချာ ပုံစံ", en: "Invoice Settings" },
   "set.invoiceNote": {
-    my: "Location တစ်ခုချင်းစီအတွက် invoice ပုံစံ ရွေးထားပါ — ဘောင်ချာ print ထုတ်ရင် အဲ့ဒီ sale ရဲ့ location ပုံစံနဲ့ အလိုအလျောက် ထွက်ပါမယ်။ Wholesale ပုံစံဆို A5 size၊ Retail ပုံစံဆို thermal (80mm) ပါ။ Discount က % နဲ့ လျော့ရင် % နဲ့ ပြပြီး fixed နဲ့ လျော့ရင် % မပြပါ။",
-    en: "Pick an invoice layout per location — a voucher prints automatically with the layout of the sale's own location. Wholesale layout = A5 size; Retail layout = thermal (80mm). A % discount prints with its %, a fixed discount without.",
+    my: "Location တစ်ခုချင်းစီအတွက် invoice ပုံစံ ရွေးထားပါ — ဘောင်ချာ print ထုတ်ရင် အဲ့ဒီ sale ရဲ့ location ပုံစံနဲ့ အလိုအလျောက် ထွက်ပါမယ်။ Wholesale ပုံစံဆို A5 size၊ Retail ပုံစံဆို thermal (80mm) ပါ။ Discount က % နဲ့ လျော့ရင် % နဲ့ ပြပြီး fixed နဲ့ လျော့ရင် % မပြပါ။ Remark က Wholesale / Retail သပ်သပ်စီ ရှိပြီး ဘောင်ချာက သူ့ layout ရဲ့ remark ကို အလိုအလျောက် ပါသွားပါမယ်။",
+    en: "Pick an invoice layout per location — a voucher prints automatically with the layout of the sale's own location. Wholesale layout = A5 size; Retail layout = thermal (80mm). A % discount prints with its %, a fixed discount without. Wholesale and Retail each have their own remark, and a voucher automatically carries its layout's remark.",
   },
   "set.footer": { my: "Receipt အောက်ဆုံး စာသား (Footer)", en: "Receipt footer text" },
+  "set.wholesaleRemark": {
+    my: "Wholesale remark — A5 ဘောင်ချာ အောက်မှာ ပါမယ့်စာ",
+    en: "Wholesale remark — prints at the foot of the A5 voucher",
+  },
+  "set.retailRemark": {
+    my: "Retail remark — thermal ဘောင်ချာ အောက်မှာ ပါမယ့်စာ",
+    en: "Retail remark — prints at the foot of the thermal voucher",
+  },
   "set.voucherFormat": { my: "Voucher နံပါတ် ပုံစံ", en: "Voucher number format" },
   "set.voucherFormatNote": {
     my: "တစ်နေ့ချင်း အစဉ်လိုက် နံပါတ် — တစ်နေ့ ပြည့်ရင် နောက်နေ့ အသစ် ပြန်စပါတယ်။ နံပါတ် ထပ်မသုံးပါ။",

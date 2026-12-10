@@ -1,7 +1,7 @@
 # Beauty & Me POS production image (Render, runtime: docker).
 # Bun runs the TypeScript server directly; the build step typechecks
 # and bundles the client to client/dist.
-FROM oven/bun:1.3.10
+FROM oven/bun:1.4.4
 
 WORKDIR /app
 

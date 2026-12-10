@@ -11911,7 +11911,7 @@ export const Actions = {
 
   createStationeryPurchase: defineAction({
     description:
-      "Records a stationery purchase (stock-in for the Stationery store): supplier free text, note, and lines of item / qty / unit cost. Each line becomes a stationery batch with its own cost, so later issues value at the real batch cost (FIFO). A stationery purchase is ONLY stock — it never creates a supplier due, never touches product COGS, and is not an expense (the expense happens when an item is issued out). Permission-gated: stationery.purchase.",
+      "Records a stationery purchase (stock-in for the Stationery store): supplier free text, note, and lines of item / qty / unit cost. Each line becomes a stationery batch with its own cost, so later issues value at the real batch cost (FIFO). A stationery purchase is ONLY stock — it never creates a supplier due, never touches product COGS, and is not an expense (the expense happens when an item is issued out). The purchase voucher / receipt photos (up to three) attach afterwards via setStationeryPurchaseImage, exactly like the main Purchase invoice photos. Permission-gated: stationery.purchase.",
     request: z.object({
       supplier: z.string().trim().max(200).default(""),
       note: z.string().trim().max(500).default(""),
@@ -11982,9 +11982,83 @@ export const Actions = {
     },
   }),
 
+  setStationeryPurchaseImage: defineAction({
+    description:
+      "Attaches or removes ONE of a stationery purchase's voucher / receipt photos — up to THREE photos per purchase (Pyae, 2026-12-10: a receipt is sometimes 2–3 pages; exactly the main Purchase invoice-photo pattern). The client sends the picked photo as base64 (JPEG/PNG only — snapped with the rear camera or picked from the gallery); the bytes are stored as an owned blob and only its key is kept on the stationery purchase row. With no slot, a sent photo goes into the first empty slot (it never replaces an attached photo; a fourth is refused) and passing no image clears ALL photos. With slot (1–3), the sent photo replaces that exact slot and passing no image clears only that slot — how the UI removes one photo of three. Permission-gated: stationery.purchase (the same gate as Add Purchase — no new permission).",
+    request: z.object({
+      purchaseId: z.number().int().positive(),
+      slot: z.number().int().min(1).max(3).optional(),
+      image: z
+        .object({ dataBase64: z.string().min(1).max(14000000), mimeType: z.string() })
+        .optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      imageUrl: z.string().nullable(),
+      imageUrls: z.array(z.string().nullable()),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "stationery.purchase", "Stationery အဝယ် ဘောင်ချာ ပုံ ထည့်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.stationeryPurchases)
+        .where(eq(schema.stationeryPurchases.id, args.purchaseId))
+        .limit(1);
+      if (!row) throw new Error("Stationery အဝယ် မတွေ့ပါ — ပြန်စစ်ပေးပါ");
+      const keys = purchaseImageKeys(row);
+      // Which slot this call writes: the named slot, else (attaching)
+      // the first empty one — a new pick never replaces a kept photo.
+      let slotIdx: number | null = null;
+      if (args.slot !== undefined) {
+        slotIdx = args.slot - 1;
+      } else if (args.image) {
+        slotIdx = keys.findIndex((k) => k === null);
+        if (slotIdx === -1)
+          throw new Error(
+            "ဘောင်ချာ ပုံ ၃ ပုံအထိပဲ တွဲလို့ရပါတယ် — အသစ် ထည့်ချင်ရင် ရှိပြီးသား ပုံတစ်ပုံ အရင် ဖယ်ပါ",
+          );
+      }
+      if (!args.image) {
+        // No image: clear the named slot, or every slot when unnamed.
+        if (slotIdx === null) keys.fill(null);
+        else keys[slotIdx] = null;
+      } else {
+        if (args.image.mimeType !== "image/jpeg" && args.image.mimeType !== "image/png")
+          throw new Error("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+        const binary = atob(args.image.dataBase64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        const ext = args.image.mimeType === "image/png" ? "png" : "jpg";
+        const key = `stationery-purchase-images/${args.purchaseId}-${Date.now()}.${ext}`;
+        await ctx.blobs.put(key, bytes, { contentType: args.image.mimeType });
+        // slotIdx is set whenever an image is sent (named or first empty).
+        if (slotIdx !== null) keys[slotIdx] = key;
+      }
+      await db
+        .update(schema.stationeryPurchases)
+        .set({
+          imageBlobKey: keys[0] ?? null,
+          imageBlobKey2: keys[1] ?? null,
+          imageBlobKey3: keys[2] ?? null,
+        })
+        .where(eq(schema.stationeryPurchases.id, args.purchaseId));
+      ctx.invalidateQueries();
+      const imageUrls = await purchaseImageUrls(ctx, {
+        imageBlobKey: keys[0] ?? null,
+        imageBlobKey2: keys[1] ?? null,
+        imageBlobKey3: keys[2] ?? null,
+      });
+      return {
+        imageUrl: imageUrls.find((u) => u !== null) ?? null,
+        imageUrls,
+      };
+    },
+  }),
+
   listStationeryPurchases: defineAction({
     description:
-      "Lists stationery purchases (stock-ins to the Stationery store), newest first, with their lines (item name / SKU, qty, unit cost). Unit costs and totals are Admin-view only (null for staff logins), matching how selling purchase costs are gated.",
+      "Lists stationery purchases (stock-ins to the Stationery store), newest first, with their lines (item name / SKU, qty, unit cost). Unit costs and totals are Admin-view only (null for staff logins), matching how selling purchase costs are gated. Each purchase also resolves its voucher / receipt photos (up to three — a receipt is sometimes 2–3 pages): imageUrls carries the three slots in order (null for an empty slot) and imageUrl is the first attached photo (null when none).",
     request: z.object({
       limit: z.number().int().positive().max(500).default(50),
       viewerAuth,
@@ -12000,6 +12074,8 @@ export const Actions = {
           createdAt: z.string(),
           totalCost: z.number().nullable(),
           totalQty: z.number(),
+          imageUrl: z.string().nullable(),
+          imageUrls: z.array(z.string().nullable()),
           items: z.array(
             z.object({
               itemId: z.number(),
@@ -12028,6 +12104,7 @@ export const Actions = {
           .select()
           .from(schema.stationeryPurchaseItems)
           .where(eq(schema.stationeryPurchaseItems.purchaseId, p.id));
+        const imageUrls = await purchaseImageUrls(ctx, p);
         out.push({
           id: p.id,
           supplier: p.supplier,
@@ -12036,6 +12113,8 @@ export const Actions = {
           createdAt: p.createdAt.toISOString(),
           totalCost: canViewCost ? p.totalCost : null,
           totalQty: lines.reduce((s, l) => s + l.qty, 0),
+          imageUrl: imageUrls.find((u) => u !== null) ?? null,
+          imageUrls,
           items: lines.map((l) => ({
             itemId: l.itemId,
             sku: byId.get(l.itemId)?.sku ?? "",

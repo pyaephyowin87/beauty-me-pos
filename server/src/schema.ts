@@ -1006,6 +1006,14 @@ export const stationeryPurchases = pgTable("stationery_purchases", {
   supplier: text("supplier").notNull().default(""), // free text
   note: text("note").notNull().default(""),
   totalCost: integer("total_cost").notNull().default(0),
+  // Purchase voucher / receipt photos (Pyae, 2026-12-10 — same as the
+  // main Purchase invoice photos: up to THREE, a receipt is sometimes
+  // 2–3 pages): bytes live in owned blobs via ctx.blobs, only the
+  // keys are stored here, one per slot; set through the
+  // setStationeryPurchaseImage action.
+  imageBlobKey: text("image_blob_key"),
+  imageBlobKey2: text("image_blob_key_2"),
+  imageBlobKey3: text("image_blob_key_3"),
   createdBy: text("created_by").notNull().default(""),
   createdAt: timestampMs("created_at")
     .notNull()

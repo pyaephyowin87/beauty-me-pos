@@ -197,6 +197,34 @@
       "when": 1796824649469,
       "tag": "0028_seed_mlm_warehouse_location",
       "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1796828438434,
+      "tag": "0029_seed_website_sync_switch_off",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1796829414710,
+      "tag": "0030_website_sync_outbox_and_log",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1796880491360,
+      "tag": "0031_add_payment_screenshot_photos",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1796880688624,
+      "tag": "0032_add_purchase_voucher_photo_slots_2_and_3",
+      "breakpoints": true
     }
   ]
 }

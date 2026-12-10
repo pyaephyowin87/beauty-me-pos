@@ -17,7 +17,6 @@ Td,
 Th,
 } from "./DataTable";
 
-type PayMethod = "cash" | "kbzpay" | "cbpay" | "ayapay" | "bank";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -328,10 +327,14 @@ export function PurchaseScreen({
   // purchase; saving reverses the original batches and re-applies.
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editingRef, setEditingRef] = useState("");
-  // The purchase's existing voucher photo while editing: shown in the
-  // form; picking a new photo replaces it on save, "ဖယ်မယ်" clears it.
-  const [existingPhotoUrl, setExistingPhotoUrl] = useState<string | null>(null);
-  const [photoRemoved, setPhotoRemoved] = useState(false);
+  // The purchase's existing voucher photos while editing (up to three
+  // slots — an invoice is sometimes 2–3 pages, Pyae 2026-12-10): shown
+  // in the form; "ဖယ်မယ်" on one records its slot for clearing on
+  // save, and fresh picks are ADDED alongside the kept ones.
+  const [existingPhotos, setExistingPhotos] = useState<
+    { slot: number; url: string }[]
+  >([]);
+  const [removedPhotoSlots, setRemovedPhotoSlots] = useState<number[]>([]);
   const [note, setNote] = useState("");
 
   // List Purchase filters — text / location / payment, applied within
@@ -351,54 +354,80 @@ export function PurchaseScreen({
   const [lines, setLines] = useState<PurchaseLine[]>([]);
   const [inError, setInError] = useState("");
 
-  // Supplier invoice / voucher photo (Pyae, 2026-12-03 — same pattern
+  // Supplier invoice / voucher photos (Pyae, 2026-12-03; up to THREE
+  // since 2026-12-10 — an invoice is sometimes 2–3 pages; same pattern
   // as the Stationery item photo and the Expense photo): picked locally
   // first, uploaded right after createPurchase returns the new purchase
   // id. The camera input carries capture="environment" so the rear
-  // camera opens and the snapped photo attaches immediately; the
-  // gallery input is a plain pick.
+  // camera opens and the snapped photo attaches immediately (one page
+  // per snap); the gallery input can pick several pages at once. A new
+  // pick is ADDED — it never replaces a photo already attached.
   const photoCameraRef = useRef<HTMLInputElement>(null);
   const photoGalleryRef = useRef<HTMLInputElement>(null);
-  const [pickedPhoto, setPickedPhoto] = useState<{
-    dataBase64: string;
-    mimeType: string;
-    previewUrl: string;
-  } | null>(null);
+  const [pickedPhotos, setPickedPhotos] = useState<
+    { dataBase64: string; mimeType: string; previewUrl: string }[]
+  >([]);
+  const photoCount = existingPhotos.length + pickedPhotos.length;
 
-  useEffect(() => {
-    return () => {
-      if (pickedPhoto) URL.revokeObjectURL(pickedPhoto.previewUrl);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  async function onPickPurchasePhoto(file: File | undefined) {
-    if (!file) return;
-    if (file.type !== "image/jpeg" && file.type !== "image/png") {
-      setInError("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+  async function onPickPurchasePhotos(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    const room = 3 - photoCount;
+    if (room <= 0) {
+      setInError("ဘောင်ချာ ပုံ ၃ ပုံအထိပဲ တွဲလို့ရပါတယ် — အသစ် ထည့်ချင်ရင် ရှိပြီးသား ပုံတစ်ပုံ အရင် ဖယ်ပါ");
       return;
     }
-    if (file.size > 5 * 1024 * 1024) {
-      setInError("ပုံက 5MB ထက် ကြီးနေပါတယ် — ပိုသေးတဲ့ ပုံ ရွေးပါ");
-      return;
+    const chosen = Array.from(files).slice(0, room);
+    for (const file of chosen) {
+      if (file.type !== "image/jpeg" && file.type !== "image/png") {
+        setInError("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+        return;
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        setInError("ပုံက 5MB ထက် ကြီးနေပါတယ် — ပိုသေးတဲ့ ပုံ ရွေးပါ");
+        return;
+      }
     }
     try {
-      const { dataBase64, mimeType } = await fileToBase64(file);
-      if (pickedPhoto) URL.revokeObjectURL(pickedPhoto.previewUrl);
-      setPickedPhoto({
-        dataBase64,
-        mimeType,
-        previewUrl: URL.createObjectURL(file),
-      });
-      setInError("");
+      const picked = await Promise.all(
+        chosen.map(async (file) => {
+          const { dataBase64, mimeType } = await fileToBase64(file);
+          return { dataBase64, mimeType, previewUrl: URL.createObjectURL(file) };
+        }),
+      );
+      setPickedPhotos((prev) => [...prev, ...picked].slice(0, 3));
+      setInError(
+        files.length > room
+          ? "ဘောင်ချာ ပုံ ၃ ပုံအထိပဲ တွဲလို့ရပါတယ် — ပိုတဲ့ ပုံ မထည့်လိုက်ပါ"
+          : "",
+      );
     } catch {
       setInError("ပုံကို ဖတ်လို့ မရပါ — ပြန်စမ်းကြည့်ပါ");
     }
   }
 
-  function removePickedPhoto() {
-    if (pickedPhoto) URL.revokeObjectURL(pickedPhoto.previewUrl);
-    setPickedPhoto(null);
+  function removePickedPhoto(index: number) {
+    setPickedPhotos((prev) => {
+      const target = prev[index];
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((_, i) => i !== index);
+    });
+  }
+
+  function clearPickedPhotos() {
+    for (const ph of pickedPhotos) URL.revokeObjectURL(ph.previewUrl);
+    setPickedPhotos([]);
+  }
+
+  /** Upload every picked voucher photo onto a saved purchase — each
+   * appends into the next empty slot server-side (max three). */
+  async function attachPickedPhotos(purchaseId: number) {
+    for (const ph of pickedPhotos) {
+      await api.setPurchaseImage({
+        purchaseId,
+        image: { dataBase64: ph.dataBase64, mimeType: ph.mimeType },
+        viewerAuth,
+      });
+    }
   }
 
   // Excel / CSV purchase import (inside Add Purchase)
@@ -447,17 +476,9 @@ export function PurchaseScreen({
           weightKg: l.weightKg === "" ? undefined : Number(l.weightKg),
         })),
       });
-      // Attach the picked voucher photo to the just-created purchase.
-      if (pickedPhoto) {
-        await api.setPurchaseImage({
-          purchaseId: res.id,
-          image: {
-            dataBase64: pickedPhoto.dataBase64,
-            mimeType: pickedPhoto.mimeType,
-          },
-          viewerAuth,
-        });
-      }
+      // Attach the picked voucher photos (up to three) to the
+      // just-created purchase.
+      await attachPickedPhotos(res.id);
       return res;
     },
     onSuccess: (res) => {
@@ -465,7 +486,7 @@ export function PurchaseScreen({
       setSupplierId("");
       setLines([]);
       setNote("");
-      removePickedPhoto();
+      clearPickedPhotos();
       setInError("");
       setNotice(
         `✓ ဝယ်ယူမှု သိမ်းပြီးပြီ — ${locLabel(inLocation)} ကို Stock ဝင်ပြီ · စုစုပေါင်း ${ks(res.totalCost)}`,
@@ -484,17 +505,17 @@ export function PurchaseScreen({
     setSupplierId("");
     setLines([]);
     setNote("");
-    removePickedPhoto();
+    clearPickedPhotos();
     setInError("");
     setEditingId(null);
     setEditingRef("");
-    setExistingPhotoUrl(null);
-    setPhotoRemoved(false);
+    setExistingPhotos([]);
+    setRemovedPhotoSlots([]);
   }
 
   /** Open the Edit form pre-filled from one purchase row: supplier,
    * note, lines (each carrying its purchase-item id + batch values)
-   * and the current voucher photo. The location is the purchase's own
+   * and the current voucher photos. The location is the purchase's own
    * and never changes — the form shows it as fixed text. */
   function startEdit(pur: PurchaseRow) {
     setEditingId(pur.id);
@@ -517,9 +538,11 @@ export function PurchaseScreen({
         };
       }),
     );
-    removePickedPhoto();
-    setExistingPhotoUrl(pur.imageUrl);
-    setPhotoRemoved(false);
+    clearPickedPhotos();
+    setExistingPhotos(
+      pur.imageUrls.flatMap((url, i) => (url ? [{ slot: i + 1, url }] : [])),
+    );
+    setRemovedPhotoSlots([]);
     setInError("");
     setNotice("");
     setView("edit");
@@ -545,20 +568,13 @@ export function PurchaseScreen({
         editedBy: session?.user.name ?? "",
         viewerAuth,
       });
-      // The voucher photo follows the same save: a fresh pick replaces
-      // it, "ဖယ်မယ်" clears it, untouched keeps it.
-      if (pickedPhoto) {
-        await api.setPurchaseImage({
-          purchaseId: res.id,
-          image: {
-            dataBase64: pickedPhoto.dataBase64,
-            mimeType: pickedPhoto.mimeType,
-          },
-          viewerAuth,
-        });
-      } else if (photoRemoved) {
-        await api.setPurchaseImage({ purchaseId: res.id, viewerAuth });
+      // The voucher photos follow the same save: each "ဖယ်မယ်" clears
+      // that exact slot first (freeing it), then fresh picks append
+      // alongside the kept photos — untouched photos stay.
+      for (const slot of removedPhotoSlots) {
+        await api.setPurchaseImage({ purchaseId: res.id, slot, viewerAuth });
       }
+      await attachPickedPhotos(res.id);
       return res;
     },
     onSuccess: (res) => {
@@ -671,8 +687,8 @@ export function PurchaseScreen({
   }
 
   const doImportPurchase = useMutation({
-    mutationFn: async (rows: PurchaseImportRow[]) =>
-      await api.importPurchase({
+    mutationFn: async (rows: PurchaseImportRow[]) => {
+      const res = await api.importPurchase({
         supplier: supplier.trim(),
         supplierId: supplierId === "" ? undefined : supplierId,
         location: inLocation,
@@ -684,14 +700,19 @@ export function PurchaseScreen({
           expiryDate: r.expiryDate || undefined,
           sellingPrice: r.sellingPrice ?? undefined,
         })),
-      }),
+      });
+      // Voucher photos picked on the form attach to the imported
+      // purchase too (up to three), same as a manual Add.
+      await attachPickedPhotos(res.id);
+      return res;
+    },
     onSuccess: (res) => {
       setImportOpen(false);
       setImpRows(null);
       setImpFileName("");
       setSupplier("");
       setSupplierId("");
-      removePickedPhoto();
+      clearPickedPhotos();
       setNotice(
         `✓ Excel နဲ့ Purchase သွင်းပြီးပြီ — ${num(res.importedRows)} လိုင်း · ${locLabel(inLocation)} ကို Stock ဝင်ပြီ · စုစုပေါင်း ${ks(res.totalCost)}`,
       );
@@ -993,11 +1014,18 @@ export function PurchaseScreen({
                           <Td className="min-w-40">
                             <span className="flex items-center gap-2">
                               {pur.imageUrl && (
-                                <img
-                                  src={pur.imageUrl}
-                                  alt="Purchase ဘောင်ချာ ပုံ"
-                                  className="h-9 w-9 shrink-0 rounded-md border border-[var(--border)] object-cover"
-                                />
+                                <span className="relative shrink-0">
+                                  <img
+                                    src={pur.imageUrl}
+                                    alt="Purchase ဘောင်ချာ ပုံ"
+                                    className="h-9 w-9 rounded-md border border-[var(--border)] object-cover"
+                                  />
+                                  {pur.imageUrls.filter(Boolean).length > 1 && (
+                                    <span className="absolute -right-1.5 -top-1.5 rounded-full bg-[var(--accent)] px-1 text-[10px] font-bold leading-4 text-[var(--on-accent)]">
+                                      {num(pur.imageUrls.filter(Boolean).length)}
+                                    </span>
+                                  )}
+                                </span>
                               )}
                               <span className="font-semibold">
                                 {pur.supplier || "Supplier မထည့်ထား"}
@@ -1121,7 +1149,7 @@ export function PurchaseScreen({
                               )}
                               <PurchasePhotoEditor
                                 purchaseId={pur.id}
-                                imageUrl={pur.imageUrl}
+                                imageUrls={pur.imageUrls}
                               />
                             </Td>
                           </tr>
@@ -1227,9 +1255,15 @@ export function PurchaseScreen({
               />
             </label>
           </div>
-          {/* Supplier invoice / voucher photo — camera capture or gallery pick. */}
+          {/* Supplier invoice / voucher photos — up to three pages
+              (Pyae, 2026-12-10), camera capture or gallery pick. Each
+              photo removes on its own; a new pick is added, never a
+              replacement. */}
           <div className="mt-3">
-            <span className={labelCls}>Supplier ဘောင်ချာ / Invoice ပုံ</span>
+            <span className={labelCls}>
+              Supplier ဘောင်ချာ / Invoice ပုံ ({num(photoCount)}/3) — invoice
+              ၃ ရွက်အထိ တွဲလို့ရပါတယ်
+            </span>
             <input
               ref={photoCameraRef}
               type="file"
@@ -1238,7 +1272,7 @@ export function PurchaseScreen({
               className="hidden"
               aria-label="Camera နဲ့ ဘောင်ချာ ပုံ ရိုက်မယ်"
               onChange={(e) => {
-                void onPickPurchasePhoto(e.target.files?.[0]);
+                void onPickPurchasePhotos(e.target.files);
                 e.target.value = "";
               }}
             />
@@ -1246,76 +1280,58 @@ export function PurchaseScreen({
               ref={photoGalleryRef}
               type="file"
               accept="image/jpeg,image/png"
+              multiple
               className="hidden"
               aria-label="Gallery က ဘောင်ချာ ပုံ ရွေးမယ်"
               onChange={(e) => {
-                void onPickPurchasePhoto(e.target.files?.[0]);
+                void onPickPurchasePhotos(e.target.files);
                 e.target.value = "";
               }}
             />
-            {view === "edit" && existingPhotoUrl && !photoRemoved && !pickedPhoto ? (
-              <div className="mt-1.5">
-                <img
-                  src={existingPhotoUrl}
-                  alt="Purchase ဘောင်ချာ ပုံ"
-                  className="max-h-56 w-full rounded-xl border border-[var(--border)] object-contain"
-                />
-                <div className="mt-2 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => photoCameraRef.current?.click()}
-                    className="rounded-md bg-[var(--surface-alt)] px-3.5 py-2 text-sm font-bold text-[var(--text)]"
-                  >
-                    Camera နဲ့ ပြန်ရိုက်မယ်
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => photoGalleryRef.current?.click()}
-                    className="rounded-md bg-[var(--surface-alt)] px-3.5 py-2 text-sm font-bold text-[var(--text)]"
-                  >
-                    ပြောင်းမယ်
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPhotoRemoved(true)}
-                    className="rounded-md px-3.5 py-2 text-sm font-bold text-[var(--danger)]"
-                  >
-                    ဖယ်မယ်
-                  </button>
-                </div>
+            {photoCount > 0 && (
+              <div className="mt-1.5 grid grid-cols-3 gap-2">
+                {existingPhotos.map((ph, i) => (
+                  <div key={`existing-${ph.slot}`}>
+                    <img
+                      src={ph.url}
+                      alt={`Purchase ဘောင်ချာ ပုံ ${num(i + 1)}`}
+                      className="h-28 w-full rounded-xl border border-[var(--border)] object-cover sm:h-36"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExistingPhotos((prev) =>
+                          prev.filter((x) => x.slot !== ph.slot),
+                        );
+                        setRemovedPhotoSlots((prev) => [...prev, ph.slot]);
+                      }}
+                      aria-label={`ဘောင်ချာ ပုံ ${num(i + 1)} ဖယ်မယ်`}
+                      className="mt-1 w-full rounded-md px-2 py-1 text-[13px] font-bold text-[var(--danger)]"
+                    >
+                      ဖယ်မယ်
+                    </button>
+                  </div>
+                ))}
+                {pickedPhotos.map((ph, i) => (
+                  <div key={`picked-${i}`}>
+                    <img
+                      src={ph.previewUrl}
+                      alt={`Purchase ဘောင်ချာ ပုံ ${num(existingPhotos.length + i + 1)}`}
+                      className="h-28 w-full rounded-xl border border-[var(--border)] object-cover sm:h-36"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removePickedPhoto(i)}
+                      aria-label={`ဘောင်ချာ ပုံ ${num(existingPhotos.length + i + 1)} ဖယ်မယ်`}
+                      className="mt-1 w-full rounded-md px-2 py-1 text-[13px] font-bold text-[var(--danger)]"
+                    >
+                      ဖယ်မယ်
+                    </button>
+                  </div>
+                ))}
               </div>
-            ) : pickedPhoto ? (
-              <div className="mt-1.5">
-                <img
-                  src={pickedPhoto.previewUrl}
-                  alt="Purchase ဘောင်ချာ ပုံ"
-                  className="max-h-56 w-full rounded-xl border border-[var(--border)] object-contain"
-                />
-                <div className="mt-2 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => photoCameraRef.current?.click()}
-                    className="rounded-md bg-[var(--surface-alt)] px-3.5 py-2 text-sm font-bold text-[var(--text)]"
-                  >
-                    Camera နဲ့ ပြန်ရိုက်မယ်
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => photoGalleryRef.current?.click()}
-                    className="rounded-md bg-[var(--surface-alt)] px-3.5 py-2 text-sm font-bold text-[var(--text)]"
-                  >
-                    ပြောင်းမယ်
-                  </button>
-                  <button
-                    type="button"
-                    onClick={removePickedPhoto}
-                    className="rounded-md px-3.5 py-2 text-sm font-bold text-[var(--danger)]"
-                  >
-                    ဖယ်မယ်
-                  </button>
-                </div>
-              </div>
-            ) : (
+            )}
+            {photoCount < 3 && (
               <div className="mt-1.5 grid grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -1326,7 +1342,9 @@ export function PurchaseScreen({
                     <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
                     <circle cx="12" cy="13" r="3" />
                   </svg>
-                  <span className="text-sm font-semibold">Camera နဲ့ ရိုက်မယ်</span>
+                  <span className="text-sm font-semibold">
+                    {photoCount > 0 ? "Camera နဲ့ နောက်တစ်ရွက် ရိုက်မယ်" : "Camera နဲ့ ရိုက်မယ်"}
+                  </span>
                   <span className="text-xs">ဘောင်ချာကို တန်းရိုက်ပြီး တွဲမယ်</span>
                 </button>
                 <button
@@ -1339,8 +1357,10 @@ export function PurchaseScreen({
                     <circle cx="9" cy="9" r="2" />
                     <path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" />
                   </svg>
-                  <span className="text-sm font-semibold">Gallery က ရွေးမယ်</span>
-                  <span className="text-xs">ရိုက်ပြီးသား ပုံ ရွေးမယ်</span>
+                  <span className="text-sm font-semibold">
+                    {photoCount > 0 ? "Gallery က နောက်တစ်ရွက် ရွေးမယ်" : "Gallery က ရွေးမယ်"}
+                  </span>
+                  <span className="text-xs">ရိုက်ပြီးသား ပုံ ရွေးမယ် (၃ ပုံအထိ)</span>
                 </button>
               </div>
             )}
@@ -1625,17 +1645,20 @@ export function PurchaseScreen({
   );
 }
 
-/** Supplier invoice / voucher photo in the purchase detail (Pyae,
- * 2026-12-03): shows the attached photo full-size; with purchase.add
- * permission the photo can also be attached / changed / removed here —
- * camera capture (capture="environment", rear camera) or gallery pick,
- * uploaded immediately via setPurchaseImage. */
+/** Supplier invoice / voucher photos in the purchase detail (Pyae,
+ * 2026-12-03; up to THREE pages since 2026-12-10 — an invoice is
+ * sometimes 2–3 pages): shows every attached photo; with purchase.add
+ * permission photos can also be added (camera capture with
+ * capture="environment", rear camera, or gallery pick — several at
+ * once) and each one removed on its own, uploaded immediately via
+ * setPurchaseImage. A new photo is added alongside, never a
+ * replacement. */
 function PurchasePhotoEditor({
   purchaseId,
-  imageUrl,
+  imageUrls,
 }: {
   purchaseId: number;
-  imageUrl: string | null;
+  imageUrls: (string | null)[];
 }) {
   const { viewerAuth, can } = useAuth();
   const queryClient = useQueryClient();
@@ -1644,27 +1667,42 @@ function PurchasePhotoEditor({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const canEdit = can("purchase.add");
+  const photos = imageUrls.flatMap((url, i) =>
+    url ? [{ slot: i + 1, url }] : [],
+  );
 
-  async function upload(file: File | undefined) {
-    if (!file) return;
-    if (file.type !== "image/jpeg" && file.type !== "image/png") {
-      setError("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+  async function upload(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    const room = 3 - photos.length;
+    if (room <= 0) {
+      setError("ဘောင်ချာ ပုံ ၃ ပုံအထိပဲ တွဲလို့ရပါတယ် — အသစ် ထည့်ချင်ရင် ရှိပြီးသား ပုံတစ်ပုံ အရင် ဖယ်ပါ");
       return;
     }
-    if (file.size > 5 * 1024 * 1024) {
-      setError("ပုံက 5MB ထက် ကြီးနေပါတယ် — ပိုသေးတဲ့ ပုံ ရွေးပါ");
-      return;
+    const chosen = Array.from(files).slice(0, room);
+    for (const file of chosen) {
+      if (file.type !== "image/jpeg" && file.type !== "image/png") {
+        setError("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+        return;
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        setError("ပုံက 5MB ထက် ကြီးနေပါတယ် — ပိုသေးတဲ့ ပုံ ရွေးပါ");
+        return;
+      }
     }
     setBusy(true);
     setError("");
     try {
-      const { dataBase64, mimeType } = await fileToBase64(file);
-      await api.setPurchaseImage({
-        purchaseId,
-        image: { dataBase64, mimeType },
-        viewerAuth,
-      });
+      for (const file of chosen) {
+        const { dataBase64, mimeType } = await fileToBase64(file);
+        await api.setPurchaseImage({
+          purchaseId,
+          image: { dataBase64, mimeType },
+          viewerAuth,
+        });
+      }
       queryClient.invalidateQueries();
+      if (files.length > room)
+        setError("ဘောင်ချာ ပုံ ၃ ပုံအထိပဲ တွဲလို့ရပါတယ် — ပိုတဲ့ ပုံ မထည့်လိုက်ပါ");
     } catch (e) {
       setError(e instanceof Error ? e.message : "ပုံ တင်လို့ မရပါ");
     } finally {
@@ -1672,11 +1710,11 @@ function PurchasePhotoEditor({
     }
   }
 
-  async function clear() {
+  async function clearSlot(slot: number) {
     setBusy(true);
     setError("");
     try {
-      await api.setPurchaseImage({ purchaseId, viewerAuth });
+      await api.setPurchaseImage({ purchaseId, slot, viewerAuth });
       queryClient.invalidateQueries();
     } catch (e) {
       setError(e instanceof Error ? e.message : "ပုံ ဖယ်လို့ မရပါ");
@@ -1685,11 +1723,13 @@ function PurchasePhotoEditor({
     }
   }
 
-  if (!imageUrl && !canEdit) return null;
+  if (photos.length === 0 && !canEdit) return null;
 
   return (
     <div className="mt-2">
-      <p className={labelCls}>Supplier ဘောင်ချာ / Invoice ပုံ</p>
+      <p className={labelCls}>
+        Supplier ဘောင်ချာ / Invoice ပုံ ({num(photos.length)}/3)
+      </p>
       {canEdit && (
         <>
           <input
@@ -1700,7 +1740,7 @@ function PurchasePhotoEditor({
             className="hidden"
             aria-label="Camera နဲ့ ဘောင်ချာ ပုံ ရိုက်မယ်"
             onChange={(e) => {
-              void upload(e.target.files?.[0]);
+              void upload(e.target.files);
               e.target.value = "";
             }}
           />
@@ -1708,81 +1748,72 @@ function PurchasePhotoEditor({
             ref={galleryRef}
             type="file"
             accept="image/jpeg,image/png"
+            multiple
             className="hidden"
             aria-label="Gallery က ဘောင်ချာ ပုံ ရွေးမယ်"
             onChange={(e) => {
-              void upload(e.target.files?.[0]);
+              void upload(e.target.files);
               e.target.value = "";
             }}
           />
         </>
       )}
-      {imageUrl ? (
-        <div className="mt-1.5">
-          <img
-            src={imageUrl}
-            alt="Purchase ဘောင်ချာ ပုံ"
-            className="max-h-64 w-full rounded-xl border border-[var(--border)] object-contain"
-          />
-          {canEdit && (
-            <div className="mt-2 flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => cameraRef.current?.click()}
-                disabled={busy}
-                className="rounded-md bg-[var(--surface-alt)] px-3.5 py-2 text-sm font-bold text-[var(--text)] disabled:opacity-50"
-              >
-                Camera နဲ့ ပြန်ရိုက်မယ်
-              </button>
-              <button
-                type="button"
-                onClick={() => galleryRef.current?.click()}
-                disabled={busy}
-                className="rounded-md bg-[var(--surface-alt)] px-3.5 py-2 text-sm font-bold text-[var(--text)] disabled:opacity-50"
-              >
-                ပြောင်းမယ်
-              </button>
-              <button
-                type="button"
-                onClick={() => void clear()}
-                disabled={busy}
-                className="rounded-md px-3.5 py-2 text-sm font-bold text-[var(--danger)] disabled:opacity-50"
-              >
-                ဖယ်မယ်
-              </button>
+      {photos.length > 0 && (
+        <div className="mt-1.5 grid gap-2 sm:grid-cols-3">
+          {photos.map((ph, i) => (
+            <div key={ph.slot}>
+              <img
+                src={ph.url}
+                alt={`Purchase ဘောင်ချာ ပုံ ${num(i + 1)}`}
+                className="max-h-64 w-full rounded-xl border border-[var(--border)] object-contain"
+              />
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={() => void clearSlot(ph.slot)}
+                  disabled={busy}
+                  aria-label={`ဘောင်ချာ ပုံ ${num(i + 1)} ဖယ်မယ်`}
+                  className="mt-1 w-full rounded-md px-2 py-1 text-[13px] font-bold text-[var(--danger)] disabled:opacity-50"
+                >
+                  ဖယ်မယ်
+                </button>
+              )}
             </div>
-          )}
+          ))}
         </div>
-      ) : (
-        canEdit && (
-          <div className="mt-1.5 grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => cameraRef.current?.click()}
-              disabled={busy}
-              className="flex flex-col items-center gap-1 rounded-xl border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-4 text-[var(--dim)] disabled:opacity-50"
-            >
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
-                <circle cx="12" cy="13" r="3" />
-              </svg>
-              <span className="text-sm font-semibold">Camera နဲ့ ရိုက်မယ်</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => galleryRef.current?.click()}
-              disabled={busy}
-              className="flex flex-col items-center gap-1 rounded-xl border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-4 text-[var(--dim)] disabled:opacity-50"
-            >
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <rect x="3" y="3" width="18" height="18" rx="2" />
-                <circle cx="9" cy="9" r="2" />
-                <path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" />
-              </svg>
-              <span className="text-sm font-semibold">Gallery က ရွေးမယ်</span>
-            </button>
-          </div>
-        )
+      )}
+      {canEdit && photos.length < 3 && (
+        <div className="mt-1.5 grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => cameraRef.current?.click()}
+            disabled={busy}
+            className="flex flex-col items-center gap-1 rounded-xl border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-4 text-[var(--dim)] disabled:opacity-50"
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+              <circle cx="12" cy="13" r="3" />
+            </svg>
+            <span className="text-sm font-semibold">
+              {photos.length > 0 ? "Camera နဲ့ နောက်တစ်ရွက် ရိုက်မယ်" : "Camera နဲ့ ရိုက်မယ်"}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => galleryRef.current?.click()}
+            disabled={busy}
+            className="flex flex-col items-center gap-1 rounded-xl border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-4 text-[var(--dim)] disabled:opacity-50"
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <circle cx="9" cy="9" r="2" />
+              <path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" />
+            </svg>
+            <span className="text-sm font-semibold">
+              {photos.length > 0 ? "Gallery က နောက်တစ်ရွက် ရွေးမယ်" : "Gallery က ရွေးမယ်"}
+            </span>
+          </button>
+        </div>
       )}
       {error && (
         <p role="alert" className="mt-1.5 text-[13px] font-semibold text-[var(--danger)]">
@@ -2268,8 +2299,9 @@ function PurchaseImportModal({
  * the Add payment form (the sample's second popup) prefilled with the
  * remaining due. The add / edit / delete controls show only when the
  * logged-in role carries the purchase.payment permission (the server
- * enforces the same gate). Skipped per the clean & easy rule: Paid
- * Notification, Payment Account, Attach Document, Print.
+ * enforces the same gate). Each payment can carry a screenshot /
+ * receipt photo (Pyae, 2026-12-10). Skipped per the clean & easy
+ * rule: Paid Notification, Payment Account, Print.
  */
 function PurchasePaymentsModal({
   purchaseId,
@@ -2279,7 +2311,7 @@ function PurchasePaymentsModal({
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
-  const { label: locLabel } = useLocations();
+  const { label: locLabel, visiblePaymentMethods } = useLocations();
   const { can, viewerAuth } = useAuth();
   /** Adding / editing / deleting a payment needs the purchase.payment
    * role permission (like Voucher Edit) — the server enforces it too. */
@@ -2308,9 +2340,19 @@ function PurchasePaymentsModal({
       await api.addPurchasePayment({
         purchaseId,
         amount: v.amount,
-        method: v.method as PayMethod,
+        method: v.method,
         note: v.note,
         paidAt: v.paidAt || undefined,
+        image: v.image,
+        // Split transfer: every entered line in one save (server
+        // checks the lines' total against the remaining due).
+        lines: v.lines?.map((l) => ({
+          amount: l.amount,
+          method: l.method,
+          note: l.note,
+          paidAt: l.paidAt || undefined,
+          image: l.image,
+        })),
         viewerAuth,
       }),
     onSuccess: done,
@@ -2321,9 +2363,11 @@ function PurchasePaymentsModal({
       await api.updatePurchasePayment({
         paymentId: v.paymentId,
         amount: v.amount,
-        method: v.method as PayMethod,
+        method: v.method,
         note: v.note,
         paidAt: v.paidAt || undefined,
+        image: v.image,
+        removeImage: v.removeImage,
         viewerAuth,
       }),
     onSuccess: done,
@@ -2532,7 +2576,7 @@ function PurchasePaymentsModal({
             form.mode === "add"
               ? {
                   amount: pur.dueAmount,
-                  method: "cash",
+                  method: visiblePaymentMethods[0]?.code ?? "cash",
                   note: "",
                   paidAt: todayPaidAt(),
                   byWhom: "",
@@ -2543,6 +2587,7 @@ function PurchasePaymentsModal({
                   note: form.payment.note,
                   paidAt: form.payment.paidAt.slice(0, 10),
                   byWhom: "",
+                  imageUrl: form.payment.imageUrl,
                 }
           }
           maxAmount={
@@ -2551,6 +2596,7 @@ function PurchasePaymentsModal({
               : pur.dueAmount + form.payment.amount
           }
           showBy={false}
+          allowMultiple={form.mode === "add"}
           error={formError}
           pending={addMut.isPending || editMut.isPending}
           onSubmit={(v) =>

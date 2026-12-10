@@ -30,6 +30,7 @@ import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk"
 import { and, asc, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
+import { websiteSyncContracts } from "@space/privileged";
 
 const voidResponse = z.object({ ok: z.literal(true) });
 
@@ -86,6 +87,7 @@ const productOut = z.object({
   imageUrl: z.string().nullable(),
   lowStockThreshold: z.number(),
   active: z.boolean(),
+  paused: z.boolean(),
   totalStock: z.number(),
   options: z.array(optionOut),
 });
@@ -175,6 +177,7 @@ async function loadCatalog(ctx: Ctx): Promise<ProductOut[]> {
       imageUrl: imageUrls.get(p.id) ?? null,
       lowStockThreshold: p.lowStockThreshold,
       active: p.active,
+      paused: p.paused,
       totalStock: options.reduce((s, o) => s + o.stock, 0),
       options,
     };
@@ -267,7 +270,66 @@ function purchaseRefNo(id: number, createdAt: Date): string {
   return `PO${createdAt.getFullYear()}/${String(id).padStart(4, "0")}`;
 }
 
-const paymentMethod = z.enum(["cash", "kbzpay", "cbpay", "ayapay", "bank"]);
+/** A purchase's supplier invoice / voucher photo blob keys in slot
+ * order (Pyae, 2026-12-10 — up to THREE photos, an invoice is
+ * sometimes 2–3 pages; slot 1 is the original single-photo column).
+ * Null = that slot is empty. */
+function purchaseImageKeys(pur: {
+  imageBlobKey: string | null;
+  imageBlobKey2: string | null;
+  imageBlobKey3: string | null;
+}): (string | null)[] {
+  return [pur.imageBlobKey, pur.imageBlobKey2, pur.imageBlobKey3];
+}
+
+/** Resolve a purchase's voucher photo keys to URLs, slot order kept
+ * (null for an empty slot) so the client can remove one exact photo. */
+async function purchaseImageUrls(
+  ctx: Ctx,
+  pur: {
+    imageBlobKey: string | null;
+    imageBlobKey2: string | null;
+    imageBlobKey3: string | null;
+  },
+): Promise<(string | null)[]> {
+  return Promise.all(
+    purchaseImageKeys(pur).map(async (key) =>
+      key ? await ctx.blobs.getUrl(key) : null,
+    ),
+  );
+}
+
+/** A payment method CODE from the Settings → Payment Methods registry
+ * (Pyae, 2026-12-10 — cash / kbzpay / cbpay / ayapay / bank built in,
+ * Admin can add / rename / hide in Settings). The code is validated
+ * against the registry in each handler (requirePaymentMethod); the
+ * label lives only in the registry, so renaming never rewrites the
+ * grouping of old payments. */
+const paymentMethod = z.string().trim().min(1).max(60);
+
+/** Optional payment screenshot / receipt photo sent with an Add / Edit
+ * payment form (JPEG/PNG base64, same limits as the Expense photo). */
+const paymentImage = z
+  .object({ dataBase64: z.string().min(1).max(14000000), mimeType: z.string() })
+  .optional();
+
+/** One line of a multi-line Add payment (Pyae, 2026-12-10 — a split
+ * transfer entered as 2–3 payment lines in ONE dialog save, sell
+ * voucher and purchase alike). Each line becomes its own payment
+ * record with its own reference no; the lines' TOTAL may not exceed
+ * the remaining due (checked in the add handlers). Field limits match
+ * the single-payment fields exactly. */
+const paymentLine = z.object({
+  amount: z.number().int().positive().max(1000000000),
+  method: paymentMethod.default("cash"),
+  note: z.string().trim().max(500).default(""),
+  paidAt: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  image: paymentImage,
+});
+const paymentLines = z.array(paymentLine).min(1).max(10).optional();
 
 const paymentOut = z.object({
   id: z.number(),
@@ -276,6 +338,8 @@ const paymentOut = z.object({
   method: z.string(),
   note: z.string(),
   paidAt: z.string(),
+  // Attached payment screenshot / receipt photo URL, null when none.
+  imageUrl: z.string().nullable(),
 });
 
 /** Total paid toward each purchase from its linked purchase_payments. */
@@ -1668,6 +1732,16 @@ const SETTING_DEFAULTS: Record<string, string> = {
   business_hours: "9 AM – 6 PM",
   receipt_footer: "ကျေးဇူးတင်ပါတယ် — Thank you!",
   receipt_paper: "80mm",
+  // Website↔POS master switch (Pyae, 2026-12-09): OFF by default —
+  // migration 0029 seeds 'false' so a fresh database starts OFF, and
+  // this default keeps a missing row OFF too.
+  website_sync_enabled: "false",
+  // Website sync target base URL (Phase 2): Admin-editable in Settings,
+  // empty = not configured (nothing is sent). The server env
+  // WEBSITE_SYNC_URL overrides this when set. The secret is NEVER a
+  // setting — it comes from the server env WEBSITE_SYNC_SECRET only
+  // (read inside server/src/privileged.ts at send time).
+  website_sync_url: "",
 };
 
 async function loadSettingsMap(ctx: Ctx): Promise<Map<string, string>> {
@@ -1696,6 +1770,452 @@ async function writeSettings(
   );
   const [first, ...rest] = statements;
   if (first) await db.batch([first, ...rest]);
+}
+
+/** Website↔POS connection master switch (Pyae, 2026-12-09 — step 1 of
+ * the connection build; Phase 2 added the POS → website product sync
+ * below). Stored in app_settings as `website_sync_enabled`
+ * ('true' / 'false'), OFF by default (migration 0029 seeds 'false'; a
+ * missing or unreadable value is OFF). Admin flips it in Settings →
+ * Website ချိတ်ဆက်မှု (settings.access — no separate Roles toggle).
+ *
+ * GATE RULE: this helper is the ONE gate every website-sync code path
+ * checks before enqueueing or sending anything. When it returns
+ * false, nothing is enqueued and no HTTP call is made — the website
+ * works standalone exactly as today. Do not read the raw app_settings
+ * key anywhere else; call this. */
+async function isWebsiteSyncEnabled(ctx: Ctx): Promise<boolean> {
+  const map = await loadSettingsMap(ctx);
+  return map.get("website_sync_enabled") === "true";
+}
+
+// ---------- Website sync Phase 2: POS → website product sync ----------
+//
+// Contract (matched exactly with the website side):
+//   POST {WEBSITE_BASE}/api/pos-sync/products
+//   Header: X-POS-Sync-Secret: <secret>
+//   Body: { source: "pos", synced_at: <ISO>, items: [
+//     { sku, price, in_stock, paused } ] }   one item per product-option
+//   Response: { ok: true, updated: [sku], skipped: [sku], errors: [] }
+// price = POS retail price; in_stock = Retail-location qty > 0 ONLY
+// (Wholesale / Warehouse / MLM stock never affects it); paused = the
+// product's paused flag. sale_price is website-managed and is NEVER
+// sent. A SKU the website does not know comes back in "skipped" and
+// is logged as skipped — POS never auto-creates anything from it.
+//
+// Flow: a trigger (product save, Retail purchase/sale/adjustment/
+// transfer, …) queues the affected SKUs into the durable outbox
+// (website_sync_outbox) and kicks a send attempt immediately, but
+// fire-and-forget — the POS action never waits on the network and
+// succeeds even if the website is unreachable. Failed rows stay in
+// the retry queue (status "failed") and are retried on the next
+// enqueue, on manual Sync-now, and on a best-effort 60s timer while
+// the server stays up (the action runtime has no ctx outside an
+// action, so the timer reuses the last action's ctx and fails
+// silently if that ctx is gone). Every attempt is recorded per SKU
+// in website_sync_log. When the master switch is OFF, nothing is
+// enqueued and nothing is sent.
+//
+// Config: base URL from the server env WEBSITE_SYNC_URL, else the
+// Admin-only Settings field website_sync_url (empty = not
+// configured: log "not configured", send nothing). The secret comes
+// from the server env WEBSITE_SYNC_SECRET ONLY — never stored in the
+// database, settings, or code (on Render it is an env var; in the
+// demo sandbox it is supplied via the server env for stub tests).
+// Action code cannot read the env, so the HTTP push itself runs in
+// the privileged host function (server/src/privileged.ts), the only
+// place the secret is read; it never enters action code.
+
+type WebsiteSyncItem = {
+  sku: string;
+  price: number;
+  in_stock: boolean;
+  paused: boolean;
+};
+
+type WebsiteSyncFlushResult = {
+  enabled: boolean;
+  attempted: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+};
+
+/** Build contract items for the given option ids (null = every
+ * option, the manual full re-sync). Options without a SKU cannot be
+ * keyed on the website and are left out. in_stock sums batch
+ * quantities at the Retail location ONLY. */
+async function buildWebsiteSyncItems(
+  ctx: Ctx,
+  optionIds: number[] | null,
+): Promise<WebsiteSyncItem[]> {
+  const db = ctx.db<typeof schema>();
+  const ids = optionIds ? [...new Set(optionIds)] : null;
+  if (ids && ids.length === 0) return [];
+  const rows = await db
+    .select({
+      id: schema.productOptions.id,
+      sku: schema.productOptions.sku,
+      price: schema.productOptions.price,
+      paused: schema.products.paused,
+    })
+    .from(schema.productOptions)
+    .innerJoin(
+      schema.products,
+      eq(schema.productOptions.productId, schema.products.id),
+    )
+    .where(ids ? inArray(schema.productOptions.id, ids) : undefined);
+  const retailRows = await db
+    .select({
+      optionId: schema.batches.optionId,
+      qty: sql<number>`coalesce(sum(${schema.batches.qtyRemaining}), 0)`,
+    })
+    .from(schema.batches)
+    .where(
+      ids
+        ? and(
+            eq(schema.batches.location, "retail"),
+            inArray(schema.batches.optionId, ids),
+          )
+        : eq(schema.batches.location, "retail"),
+    )
+    .groupBy(schema.batches.optionId);
+  const retailQty = new Map(retailRows.map((r) => [r.optionId, r.qty]));
+  const bySku = new Map<string, WebsiteSyncItem>();
+  for (const r of rows) {
+    const sku = r.sku.trim();
+    if (!sku) continue;
+    bySku.set(sku, {
+      sku,
+      price: r.price,
+      in_stock: (retailQty.get(r.id) ?? 0) > 0,
+      paused: r.paused,
+    });
+  }
+  return [...bySku.values()];
+}
+
+/** Queue SKUs into the durable outbox. Gate-checked: switch OFF =
+ * nothing enqueued. A SKU already waiting (pending/failed) has its
+ * payload refreshed in place — latest state wins, no duplicate rows. */
+async function enqueueWebsiteSync(
+  ctx: Ctx,
+  optionIds: number[] | null,
+): Promise<number> {
+  if (!(await isWebsiteSyncEnabled(ctx))) return 0;
+  const items = await buildWebsiteSyncItems(ctx, optionIds);
+  if (items.length === 0) return 0;
+  const db = ctx.db<typeof schema>();
+  const waiting = await db
+    .select()
+    .from(schema.websiteSyncOutbox)
+    .where(inArray(schema.websiteSyncOutbox.status, ["pending", "failed"]));
+  const waitingBySku = new Map(waiting.map((r) => [r.sku, r]));
+  const now = new Date();
+  for (const item of items) {
+    const payload = JSON.stringify(item);
+    const existing = waitingBySku.get(item.sku);
+    if (existing) {
+      await db
+        .update(schema.websiteSyncOutbox)
+        .set({ payload, updatedAt: now })
+        .where(eq(schema.websiteSyncOutbox.id, existing.id));
+    } else {
+      await db.insert(schema.websiteSyncOutbox).values({
+        sku: item.sku,
+        payload,
+        status: "pending",
+        attempts: 0,
+        lastError: "",
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+  }
+  return items.length;
+}
+
+let websiteSyncFlushInFlight: Promise<WebsiteSyncFlushResult> | null = null;
+let websiteSyncFlushAgain = false;
+let websiteSyncRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Best-effort delayed retry after a failed flush. The runtime only
+ * hands out a ctx inside an action, so this reuses the last ctx; if
+ * it is no longer usable the retry fails silently and the rows are
+ * still picked up by the next enqueue / manual Sync-now. */
+function scheduleWebsiteSyncRetry(ctx: Ctx): void {
+  if (websiteSyncRetryTimer !== null) return;
+  websiteSyncRetryTimer = setTimeout(() => {
+    websiteSyncRetryTimer = null;
+    void flushWebsiteSync(ctx).catch(() => {});
+  }, 60000);
+  const timer = websiteSyncRetryTimer as unknown as {
+    unref?: () => void;
+  };
+  timer.unref?.();
+}
+
+async function flushWebsiteSyncOnce(
+  ctx: Ctx,
+): Promise<WebsiteSyncFlushResult> {
+  const empty: WebsiteSyncFlushResult = {
+    enabled: true,
+    attempted: 0,
+    updated: 0,
+    skipped: 0,
+    failed: 0,
+  };
+  if (!(await isWebsiteSyncEnabled(ctx)))
+    return { ...empty, enabled: false };
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.websiteSyncOutbox)
+    .where(inArray(schema.websiteSyncOutbox.status, ["pending", "failed"]))
+    .orderBy(asc(schema.websiteSyncOutbox.id))
+    .limit(500);
+  if (rows.length === 0) return empty;
+
+  const now = new Date();
+  const markFailed = async (message: string): Promise<void> => {
+    for (const row of rows) {
+      await db
+        .update(schema.websiteSyncOutbox)
+        .set({
+          status: "failed",
+          attempts: row.attempts + 1,
+          lastError: message,
+          updatedAt: now,
+        })
+        .where(eq(schema.websiteSyncOutbox.id, row.id));
+      await db.insert(schema.websiteSyncLog).values({
+        sku: row.sku,
+        payload: row.payload,
+        result: "failed",
+        response: message,
+        createdAt: now,
+      });
+    }
+    scheduleWebsiteSyncRetry(ctx);
+  };
+
+  const settingsMap = await loadSettingsMap(ctx);
+  const settingsUrl = (settingsMap.get("website_sync_url") ?? "").trim();
+
+  const items: WebsiteSyncItem[] = [];
+  const seenSku = new Set<string>();
+  for (const row of rows) {
+    if (seenSku.has(row.sku)) continue;
+    seenSku.add(row.sku);
+    try {
+      const parsedItem = JSON.parse(row.payload) as WebsiteSyncItem;
+      items.push({
+        sku: row.sku,
+        price: parsedItem.price,
+        in_stock: parsedItem.in_stock === true,
+        paused: parsedItem.paused === true,
+      });
+    } catch {
+      items.push({ sku: row.sku, price: 0, in_stock: false, paused: false });
+    }
+  }
+
+  // The push runs in the privileged host function — it reads the
+  // secret (and any env URL override) from the server env there.
+  let push: {
+    configured: boolean;
+    missing: "" | "url" | "secret";
+    urlFromEnv: boolean;
+    status: number;
+    body: string;
+  };
+  try {
+    push = await ctx.executePrivileged(
+      websiteSyncContracts.pushWebsiteSync,
+      { settingsUrl, syncedAt: now.toISOString(), items },
+    );
+  } catch (e) {
+    const message =
+      e instanceof Error ? e.message : "website ကို ဆက်သွယ်လို့ မရပါ";
+    await markFailed(message);
+    return { ...empty, attempted: rows.length, failed: rows.length };
+  }
+  if (!push.configured) {
+    const message =
+      push.missing === "url"
+        ? "not configured: website URL မထည့်ရသေးပါ (Settings → Website ချိတ်ဆက်မှု / WEBSITE_SYNC_URL)"
+        : "not configured: WEBSITE_SYNC_SECRET env မရှိသေးပါ";
+    await markFailed(message);
+    return { ...empty, attempted: rows.length, failed: rows.length };
+  }
+  const responseText = push.body;
+  type WebsiteSyncResponse = {
+    ok?: unknown;
+    updated?: unknown;
+    skipped?: unknown;
+    errors?: unknown;
+  };
+  let parsed: WebsiteSyncResponse | null = null;
+  try {
+    parsed = JSON.parse(responseText) as WebsiteSyncResponse;
+  } catch {
+    parsed = null;
+  }
+  if (push.status < 200 || push.status >= 300 || parsed?.ok !== true) {
+    const message =
+      push.status === 0
+        ? responseText || "website ကို ဆက်သွယ်လို့ မရပါ"
+        : `HTTP ${push.status}: ${responseText.slice(0, 500)}`;
+    await markFailed(message);
+    return { ...empty, attempted: rows.length, failed: rows.length };
+  }
+
+  const skuList = (v: unknown): Set<string> =>
+    new Set(
+      Array.isArray(v)
+        ? v.filter((x): x is string => typeof x === "string")
+        : [],
+    );
+  const updatedSkus = skuList(parsed?.updated);
+  const skippedSkus = skuList(parsed?.skipped);
+  const errorBySku = new Map<string, string>();
+  if (Array.isArray(parsed?.errors)) {
+    for (const err of parsed.errors) {
+      if (err && typeof err === "object" && "sku" in err) {
+        const sku = (err as { sku?: unknown }).sku;
+        if (typeof sku === "string")
+          errorBySku.set(sku, JSON.stringify(err).slice(0, 500));
+      }
+    }
+  }
+  const logResponse = responseText.slice(0, 2000);
+  let updated = 0;
+  let skipped = 0;
+  let failed = 0;
+  for (const row of rows) {
+    let result: "updated" | "skipped" | "failed";
+    let lastError = "";
+    if (updatedSkus.has(row.sku)) {
+      result = "updated";
+      updated++;
+    } else if (skippedSkus.has(row.sku)) {
+      // Delivered; the website simply has no such product. Logged as
+      // skipped and marked sent so it is not retried forever — a
+      // later change or manual Sync-now re-queues it.
+      result = "skipped";
+      skipped++;
+    } else {
+      result = "failed";
+      failed++;
+      lastError =
+        errorBySku.get(row.sku) ??
+        "website response မှာ ဒီ SKU အဖြေ မပါပါ";
+    }
+    await db
+      .update(schema.websiteSyncOutbox)
+      .set({
+        status: result === "failed" ? "failed" : "sent",
+        attempts: row.attempts + 1,
+        lastError,
+        updatedAt: now,
+      })
+      .where(eq(schema.websiteSyncOutbox.id, row.id));
+    await db.insert(schema.websiteSyncLog).values({
+      sku: row.sku,
+      payload: row.payload,
+      result,
+      response: logResponse,
+      createdAt: now,
+    });
+  }
+  if (failed > 0) scheduleWebsiteSyncRetry(ctx);
+  return { enabled: true, attempted: rows.length, updated, skipped, failed };
+}
+
+/** Send everything waiting in the outbox (one POST). Concurrent
+ * callers share the in-flight flush; anything queued mid-flush is
+ * picked up by a follow-up pass. */
+async function flushWebsiteSync(
+  ctx: Ctx,
+): Promise<WebsiteSyncFlushResult> {
+  if (websiteSyncFlushInFlight) {
+    websiteSyncFlushAgain = true;
+    return websiteSyncFlushInFlight;
+  }
+  const run = (async (): Promise<WebsiteSyncFlushResult> => {
+    let total: WebsiteSyncFlushResult = {
+      enabled: true,
+      attempted: 0,
+      updated: 0,
+      skipped: 0,
+      failed: 0,
+    };
+    do {
+      websiteSyncFlushAgain = false;
+      const r = await flushWebsiteSyncOnce(ctx);
+      total = {
+        enabled: r.enabled,
+        attempted: total.attempted + r.attempted,
+        updated: total.updated + r.updated,
+        skipped: total.skipped + r.skipped,
+        failed: total.failed + r.failed,
+      };
+    } while (websiteSyncFlushAgain);
+    return total;
+  })();
+  websiteSyncFlushInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (websiteSyncFlushInFlight === run) websiteSyncFlushInFlight = null;
+  }
+}
+
+/** Trigger entry point used by POS mutations: queue the affected
+ * options and kick an immediate send attempt WITHOUT blocking the
+ * POS action on the network (fire-and-forget) and without ever
+ * failing it — a sync problem is recorded in the outbox/log, the
+ * sale/purchase/save stands. Switch OFF = nothing queued, no HTTP. */
+async function queueWebsiteSync(
+  ctx: Ctx,
+  optionIds: number[],
+): Promise<void> {
+  try {
+    await enqueueWebsiteSync(ctx, optionIds);
+    void flushWebsiteSync(ctx).catch(() => {});
+  } catch {
+    // Sync must never break the POS action that triggered it.
+  }
+}
+
+/** Same, for a stock transfer: queue its lines when either end is
+ * Retail (receive into Retail / send out of Retail / reversal). The
+ * payload is built from current Retail stock, so it is correct
+ * whatever transition just happened. */
+async function queueWebsiteSyncForTransfer(
+  ctx: Ctx,
+  transferId: number,
+): Promise<void> {
+  try {
+    const db = ctx.db<typeof schema>();
+    const [t] = await db
+      .select()
+      .from(schema.stockTransfers)
+      .where(eq(schema.stockTransfers.id, transferId))
+      .limit(1);
+    if (!t || (t.fromLocation !== "retail" && t.toLocation !== "retail"))
+      return;
+    const items = await db
+      .select({ optionId: schema.stockTransferItems.optionId })
+      .from(schema.stockTransferItems)
+      .where(eq(schema.stockTransferItems.transferId, transferId));
+    await queueWebsiteSync(
+      ctx,
+      items.map((i) => i.optionId),
+    );
+  } catch {
+    // Sync must never break the POS action that triggered it.
+  }
 }
 
 /** Shipping Details dropdown (Pyae, 2026-12-09): the delivery-method
@@ -1758,6 +2278,100 @@ const DEFAULT_MESSENGER_PAGES = [
 
 function messengerPagesFrom(map: Map<string, string>): string[] {
   return stringListFrom(map, "messenger_pages", DEFAULT_MESSENGER_PAGES);
+}
+
+/** Payment Methods registry (Pyae, 2026-12-10): the methods staff pick
+ * from wherever money is recorded — Sell screen, Add payment (sale +
+ * purchase), supplier Pay Due, Expense. Stored as a JSON array in
+ * app_settings; each entry keeps a stable CODE (what payment rows
+ * store) plus the display label Admin can rename, and a hidden flag
+ * (ဖျောက်ထားတယ် — out of every picker, old records still show the
+ * label). The five built-ins can be renamed / hidden but never
+ * removed, so history always resolves. "credit" (အကြွေး) is NOT a
+ * registry entry — it is the Sell screen's own choice. */
+type PaymentMethodEntry = { code: string; label: string; hidden: boolean };
+const BUILTIN_PAYMENT_METHODS: PaymentMethodEntry[] = [
+  { code: "cash", label: "ငွေသား (Cash)", hidden: false },
+  { code: "kbzpay", label: "KBZPay", hidden: false },
+  { code: "cbpay", label: "CB Pay", hidden: false },
+  { code: "ayapay", label: "AYA Pay", hidden: false },
+  { code: "bank", label: "Bank Transfer", hidden: false },
+];
+
+function paymentMethodsFrom(map: Map<string, string>): PaymentMethodEntry[] {
+  const raw = map.get("payment_methods");
+  if (raw) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const list: PaymentMethodEntry[] = [];
+        const seen = new Set<string>();
+        for (const item of parsed) {
+          if (typeof item !== "object" || item === null) continue;
+          const e = item as Record<string, unknown>;
+          const code = typeof e.code === "string" ? e.code.trim() : "";
+          const label = typeof e.label === "string" ? e.label.trim() : "";
+          if (!code || !label || seen.has(code)) continue;
+          seen.add(code);
+          list.push({ code, label, hidden: e.hidden === true });
+        }
+        // Built-ins always resolve, even if a stored list lost one.
+        for (const b of BUILTIN_PAYMENT_METHODS)
+          if (!seen.has(b.code)) list.push({ ...b });
+        if (list.length > 0) return list;
+      }
+    } catch {
+      // Corrupt value — fall through to the built-ins.
+    }
+  }
+  return BUILTIN_PAYMENT_METHODS.map((b) => ({ ...b }));
+}
+
+async function loadPaymentMethods(ctx: Ctx): Promise<PaymentMethodEntry[]> {
+  return paymentMethodsFrom(await loadSettingsMap(ctx));
+}
+
+/** Write gate: the code must exist in the Payment Methods registry.
+ * A HIDDEN method is still accepted here — editing an old payment
+ * that used it must not force a change; hiding only removes it from
+ * the pickers. */
+async function requirePaymentMethod(ctx: Ctx, code: string): Promise<void> {
+  const methods = await loadPaymentMethods(ctx);
+  if (!methods.some((m) => m.code === code))
+    throw new Error(
+      `Payment method "${code}" မရှိပါ — Settings → Payment Methods မှာ အရင် ထည့်ပါ`,
+    );
+}
+
+/** Stores a payment screenshot blob and returns its key (null when no
+ * image was sent). Same JPEG/PNG rule as the Expense photo. */
+async function storePaymentImage(
+  ctx: Ctx,
+  kind: "purchase" | "sale" | "supplier",
+  image: { dataBase64: string; mimeType: string } | undefined,
+): Promise<string | null> {
+  if (!image) return null;
+  if (image.mimeType !== "image/jpeg" && image.mimeType !== "image/png")
+    throw new Error("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+  const binary = atob(image.dataBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const ext = image.mimeType === "image/png" ? "png" : "jpg";
+  const key = `payment-images/${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+  await ctx.blobs.put(key, bytes, { contentType: image.mimeType });
+  return key;
+}
+
+async function paymentImageUrl(
+  ctx: Ctx,
+  key: string | null,
+): Promise<string | null> {
+  if (!key) return null;
+  try {
+    return await ctx.blobs.getUrl(key);
+  } catch {
+    return null;
+  }
 }
 
 /** Normalize a voucher's Source: the Page only exists on Messenger
@@ -2480,6 +3094,15 @@ async function insertPurchase(
   // Weights typed on purchase lines save back to the product options
   // (same rule as transfer lines: only a positive value overwrites).
   await applyWeightOverrides(ctx, args.items);
+  // Website sync: Retail stock arrived and/or a retail price was set.
+  await queueWebsiteSync(
+    ctx,
+    args.items
+      .filter(
+        (i) => args.location === "retail" || i.sellingPrice !== undefined,
+      )
+      .map((i) => i.optionId),
+  );
   return { id: purchaseId, totalCost };
 }
 
@@ -2723,7 +3346,8 @@ export const Actions = {
 
   saveProduct: defineAction({
     description:
-      "Creates a product (with its options/variations) or updates an existing one, including the website description and each option's SKU, barcode, retail price, wholesale price and unit weight in kg (weightKg — used to allocate transfer shipping into item cost by weight; 0 = not entered yet). The product photo is set separately via setProductImage so the quick-add form stays one simple save.",
+      "Creates a product (with its options/variations) or updates an existing one, including the website description, the website paused flag (paused — pushed to the website by the Phase 2 sync when the master switch is ON), and each option's SKU, barcode, retail price, wholesale price and unit weight in kg (weightKg — used to allocate transfer shipping into item cost by weight; 0 = not entered yet). The product photo is set separately via setProductImage so the quick-add form stays one simple save.",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       id: z.number().int().positive().optional(),
       name: z.string().trim().min(1).max(200),
@@ -2732,6 +3356,7 @@ export const Actions = {
       description: z.string().trim().max(4000).default(""),
       lowStockThreshold: z.number().int().min(0).max(100000).default(5),
       active: z.boolean().default(true),
+      paused: z.boolean().default(false),
       options: z
         .array(
           z.object({
@@ -2761,6 +3386,7 @@ export const Actions = {
             description: args.description,
             lowStockThreshold: args.lowStockThreshold,
             active: args.active,
+            paused: args.paused,
           })
           .where(eq(schema.products.id, productId));
       } else {
@@ -2773,6 +3399,7 @@ export const Actions = {
             description: args.description,
             lowStockThreshold: args.lowStockThreshold,
             active: args.active,
+            paused: args.paused,
           })
           .returning({ id: schema.products.id });
         productId = inserted[0]?.id;
@@ -2830,6 +3457,11 @@ export const Actions = {
           await db.delete(schema.productOptions).where(eq(schema.productOptions.id, e.id));
         }
       }
+      // Website sync: price / paused may have changed.
+      await queueWebsiteSync(ctx, [
+        ...keptIds,
+        ...existing.map((e) => e.id),
+      ]);
       ctx.invalidateQueries();
       return { id: productId };
     },
@@ -2882,6 +3514,7 @@ export const Actions = {
   importProducts: defineAction({
     description:
       "Bulk-imports NEW products from spreadsheet rows (Excel/CSV import): rows are grouped by product name (case-insensitive) into one product with its options, appended to an existing product of the same name when there is one. ALL-OR-NOTHING (Pyae's rule): if ANY row's SKU duplicates another row in the same file or already exists in the catalog, the whole file is refused — nothing is imported — and the error lists every duplicate SKU with its reason. Existing products are never updated by an import. Stock quantities are never imported; stock enters only via purchases. Returns how many products/options were created.",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       rows: z
         .array(
@@ -2977,6 +3610,7 @@ export const Actions = {
 
       let importedProducts = 0;
       let importedOptions = 0;
+      const importedOptionIds: number[] = [];
       for (const g of groups.values()) {
         const existing = productByName.get(g.name.trim().toLowerCase());
         let productId: number;
@@ -3000,17 +3634,24 @@ export const Actions = {
           importedProducts++;
         }
         for (const row of g.rows) {
-          await db.insert(schema.productOptions).values({
-            productId,
-            name: row.option,
-            sku: row.sku,
-            barcode: row.barcode,
-            price: row.price,
-            wholesalePrice: row.wholesalePrice,
-          });
+          const insOpt = await db
+            .insert(schema.productOptions)
+            .values({
+              productId,
+              name: row.option,
+              sku: row.sku,
+              barcode: row.barcode,
+              price: row.price,
+              wholesalePrice: row.wholesalePrice,
+            })
+            .returning({ id: schema.productOptions.id });
+          const newOptionId = insOpt[0]?.id;
+          if (newOptionId) importedOptionIds.push(newOptionId);
           importedOptions++;
         }
       }
+      // Website sync: new product-options appeared.
+      await queueWebsiteSync(ctx, importedOptionIds);
       ctx.invalidateQueries();
       return { importedProducts, importedOptions };
     },
@@ -3019,6 +3660,7 @@ export const Actions = {
   updatePrices: defineAction({
     description:
       "Bulk price update from a re-imported price sheet (the export → edit prices in Excel → re-import flow). SKU is the key: each row is matched to an existing option by SKU (or by option id for options without a SKU) and ONLY its retail price and wholesale price are updated — no products or options are created, and nothing else about the product changes. ALL-OR-NOTHING, no skipping (Pyae's final rule, same as importProducts): if ANY row's SKU is unknown (not in the catalog) or duplicated in the file, the whole file is refused — no price changes at all — and the error lists every problem SKU. Only SKUs present in the list get their price changed; rows whose prices equal the current prices are counted as unchanged.",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       rows: z
         .array(
@@ -3108,6 +3750,7 @@ export const Actions = {
         newWholesalePrice: number;
       }[] = [];
       let unchanged = 0;
+      const priceChangedOptionIds: number[] = [];
       for (const { row, opt } of resolved) {
         if (opt.price === row.price && opt.wholesalePrice === row.wholesalePrice) {
           unchanged++;
@@ -3117,6 +3760,7 @@ export const Actions = {
           .update(schema.productOptions)
           .set({ price: row.price, wholesalePrice: row.wholesalePrice })
           .where(eq(schema.productOptions.id, opt.id));
+        if (opt.price !== row.price) priceChangedOptionIds.push(opt.id);
         const productName = nameById.get(opt.productId) ?? "";
         changes.push({
           sku: opt.sku,
@@ -3127,6 +3771,8 @@ export const Actions = {
           newWholesalePrice: row.wholesalePrice,
         });
       }
+      // Website sync: retail prices changed.
+      await queueWebsiteSync(ctx, priceChangedOptionIds);
       ctx.invalidateQueries();
       return { updated: changes.length, unchanged, changes };
     },
@@ -3135,6 +3781,7 @@ export const Actions = {
   createPurchase: defineAction({
     description:
       "Records a stock-in purchase into one location (retail / wholesale / warehouse): each line becomes its own batch in that location with its own cost price and expiry date, ready for FIFO selling. When a registered supplier is chosen (supplierId), the purchase links to that supplier and counts toward their purchase due; the supplier's business name is snapshotted into the free-text supplier field. A line may also carry a sellingPrice: when present it replaces that option's RETAIL selling price in the same save (the form prefills it with the current price, so an unchanged value is a no-op; the wholesale price is never touched). A line may also carry a weightKg (the option's unit weight in kg, prefilled from the product): a positive value saves back to the product option, so the weight is recorded once at purchase time and later stock transfers allocate shipping by it automatically. The weight is optional — a line without one still saves. Permission-gated: the login in viewerAuth must hold the purchase.add permission (the Admin role always does) — the same gate setPurchaseImage already enforces.",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       supplier: z.string().trim().max(200).default(""),
       supplierId: z.number().int().positive().optional(),
@@ -3156,7 +3803,7 @@ export const Actions = {
           }),
         )
         .min(1)
-        .max(200),
+        .max(1000),
     }),
     response: z.object({ id: z.number(), totalCost: z.number() }),
     async handler(ctx, args) {
@@ -3170,6 +3817,7 @@ export const Actions = {
   importPurchase: defineAction({
     description:
       "Imports ONE purchase from spreadsheet rows (the Add Purchase Excel/CSV import): every row names an existing product option by SKU (matched case-insensitively) with a quantity, unit cost price, optional EXP date (YYYY-MM-DD) and optional new retail selling price. ALL-OR-NOTHING (Pyae's standing rule, same as importProducts / updatePrices): if ANY row's SKU is unknown (not in the catalog) or duplicated in the file, the whole file is refused — no purchase is recorded and no price changes — and the error lists every problem SKU. A clean file creates exactly one purchase (same supplier / location header as the manual form) with one batch per row, and applies each row's sellingPrice to that option's retail price when present. Permission-gated like createPurchase: the login in viewerAuth must hold the purchase.add permission (the Admin role always does).",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       supplier: z.string().trim().max(200).default(""),
       supplierId: z.number().int().positive().optional(),
@@ -3259,7 +3907,7 @@ export const Actions = {
 
   listPurchases: defineAction({
     description:
-      "Lists recent stock-in purchases with their destination location, line items and batch details, plus each purchase's payment state: reference no, amount paid from its linked purchase payments, remaining due, and payment status (paid when the payments reach the total, due otherwise). Optional fromMs/toMs bound the list by creation date (the POS Date Range filter). Permission-gated (Pyae, 2026-12-09 — Manager has no purchase.* and must not see List Purchase at all): the login in viewerAuth must hold the purchase.view permission (the Admin role always does; setup mode open), otherwise the list is refused. Per-line unit cost prices are Admin-view only: null (with canViewCost false) unless viewerAuth verifies as an Admin-role login. Each purchase also resolves imageUrl from its supplier invoice / voucher photo blob key (null when no photo is attached).",
+      "Lists recent stock-in purchases with their destination location, line items and batch details, plus each purchase's payment state: reference no, amount paid from its linked purchase payments, remaining due, and payment status (paid when the payments reach the total, due otherwise). Optional fromMs/toMs bound the list by creation date (the POS Date Range filter). Permission-gated (Pyae, 2026-12-09 — Manager has no purchase.* and must not see List Purchase at all): the login in viewerAuth must hold the purchase.view permission (the Admin role always does; setup mode open), otherwise the list is refused. Per-line unit cost prices are Admin-view only: null (with canViewCost false) unless viewerAuth verifies as an Admin-role login. Each purchase also resolves its supplier invoice / voucher photos (up to three — an invoice can be 2–3 pages): imageUrls carries the three slots in order (null for an empty slot) and imageUrl is the first attached photo (null when none).",
     request: z.object({
       limit: z.number().int().positive().max(500).default(30),
       fromMs: z.number().int().min(0).optional(),
@@ -3281,6 +3929,7 @@ export const Actions = {
           dueAmount: z.number(),
           paymentStatus: z.enum(["paid", "due"]),
           imageUrl: z.string().nullable(),
+          imageUrls: z.array(z.string().nullable()),
           createdAt: z.string(),
           editedBy: z.string(),
           editedAt: z.string().nullable(),
@@ -3335,6 +3984,7 @@ export const Actions = {
           .where(eq(schema.purchaseItems.purchaseId, pur.id));
         const paidAmount = paidMap.get(pur.id) ?? 0;
         const dueAmount = Math.max(0, pur.totalCost - paidAmount);
+        const imageUrls = await purchaseImageUrls(ctx, pur);
         out.push({
           id: pur.id,
           referenceNo: purchaseRefNo(pur.id, pur.createdAt),
@@ -3346,9 +3996,8 @@ export const Actions = {
           paidAmount,
           dueAmount,
           paymentStatus: (dueAmount <= 0 ? "paid" : "due") as "paid" | "due",
-          imageUrl: pur.imageBlobKey
-            ? await ctx.blobs.getUrl(pur.imageBlobKey)
-            : null,
+          imageUrl: imageUrls.find((u) => u !== null) ?? null,
+          imageUrls,
           createdAt: pur.createdAt.toISOString(),
           editedBy: pur.editedBy,
           editedAt: pur.editedAt ? pur.editedAt.toISOString() : null,
@@ -3369,7 +4018,8 @@ export const Actions = {
 
   updatePurchase: defineAction({
     description:
-      "Edits an existing purchase (the Edit action in the Purchase list — both the general Yangon list and the MLM tab's list): replaces its lines (products, qty, cost price, expiry), supplier, note, and stamps editedBy / editedAt on the purchase. The original batch effect is reversed first, then the new lines are re-applied to the SAME batches (the restore-then-reapply pattern of updateSale): each kept line's batch keeps the units that already left it (sold at a Yangon location, or transferred out of MLM) and takes the new qty / cost / expiry around them. SAFETY BLOCK: when a line's new qty would leave fewer units than already left the batch (or a removed line's units already left, or a line's batch is held by a Pending transfer pick or referenced by a transfer / adjustment record), the edit is refused with a Burmese message naming the product and nothing is changed. The purchase total is recomputed, so the supplier Due (total − recorded payments) follows automatically; payments are never touched. A kept line may omit costPrice to keep its existing batch cost (staff without cost view edit blind on price); a new line must carry one. A line's sellingPrice, when present, replaces the option's RETAIL price exactly like createPurchase. A line's weightKg (unit weight in kg, prefilled from the product) saves back to the product option on a positive value, exactly like createPurchase. Permission-gated: the login in viewerAuth must hold the purchase.edit permission (the Admin role always does). The voucher photo is NOT handled here — it stays on setPurchaseImage, which the edit form calls after saving.",
+      "Edits an existing purchase (the Edit action in the Purchase list — both the general Yangon list and the MLM tab's list): replaces its lines (products, qty, cost price, expiry), supplier, note, and stamps editedBy / editedAt on the purchase. The original batch effect is reversed first, then the new lines are re-applied to the SAME batches (the restore-then-reapply pattern of updateSale): each kept line's batch keeps the units that already left it (sold at a Yangon location, or transferred out of MLM) and takes the new qty / cost / expiry around them. SAFETY BLOCK: when a line's new qty would leave fewer units than already left the batch (or a removed line's units already left, or a line's batch is held by a Pending transfer pick or referenced by a transfer / adjustment record), the edit is refused with a Burmese message naming the product and nothing is changed. The purchase total is recomputed, so the supplier Due (total − recorded payments) follows automatically; payments are never touched. A kept line may omit costPrice to keep its existing batch cost (staff without cost view edit blind on price); a new line must carry one. A line's sellingPrice, when present, replaces the option's RETAIL price exactly like createPurchase. A line's weightKg (unit weight in kg, prefilled from the product) saves back to the product option on a positive value, exactly like createPurchase. Permission-gated: the login in viewerAuth must hold the purchase.edit permission (the Admin role always does). The voucher photos (up to three) are NOT handled here — they stay on setPurchaseImage, which the edit form calls after saving.",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       purchaseId: z.number().int().positive(),
       supplier: z.string().trim().max(200).default(""),
@@ -3391,7 +4041,7 @@ export const Actions = {
           }),
         )
         .min(1)
-        .max(200),
+        .max(1000),
       editedBy: z.string().trim().max(100).default(""),
       viewerAuth,
     }),
@@ -3659,6 +4309,16 @@ export const Actions = {
       // Weights typed on the edit form's lines save back to the product
       // options, exactly like createPurchase (positive values only).
       await applyWeightOverrides(ctx, args.items);
+      // Website sync: Retail stock and/or a retail price may have moved
+      // (removed lines included via the original items).
+      if (
+        purchase.location === "retail" ||
+        args.items.some((i) => i.sellingPrice !== undefined)
+      )
+        await queueWebsiteSync(ctx, [
+          ...args.items.map((i) => i.optionId),
+          ...origItems.map((i) => i.optionId),
+        ]);
       ctx.invalidateQueries();
       return { ok: true as const, id: purchase.id, totalCost };
     },
@@ -3666,15 +4326,19 @@ export const Actions = {
 
   setPurchaseImage: defineAction({
     description:
-      "Sets or clears the supplier invoice / voucher photo attached to one purchase (Pyae, 2026-12-03 — the same camera/gallery attach as the Stationery item photo and the Expense photo). The client sends the picked photo as base64 (JPEG/PNG only — snapped with the rear camera or picked from the gallery); the bytes are stored as an owned blob and only its key is kept on the purchase row. Passing no image clears the photo. Permission-gated: purchase.add.",
+      "Attaches or removes ONE of a purchase's supplier invoice / voucher photos — up to THREE photos per purchase (Pyae, 2026-12-10: an invoice is sometimes 2–3 pages; the same camera/gallery attach as the Stationery item photo and the Expense photo). The client sends the picked photo as base64 (JPEG/PNG only — snapped with the rear camera or picked from the gallery); the bytes are stored as an owned blob and only its key is kept on the purchase row. With no slot, a sent photo goes into the first empty slot (it never replaces an attached photo; a fourth is refused) and passing no image clears ALL photos. With slot (1–3), the sent photo replaces that exact slot and passing no image clears only that slot — how the UI removes one photo of three. Permission-gated: purchase.add.",
     request: z.object({
       purchaseId: z.number().int().positive(),
+      slot: z.number().int().min(1).max(3).optional(),
       image: z
         .object({ dataBase64: z.string().min(1).max(14000000), mimeType: z.string() })
         .optional(),
       viewerAuth,
     }),
-    response: z.object({ imageUrl: z.string().nullable() }),
+    response: z.object({
+      imageUrl: z.string().nullable(),
+      imageUrls: z.array(z.string().nullable()),
+    }),
     async handler(ctx, args) {
       await requirePermission(ctx, args.viewerAuth, "purchase.add", "Purchase ဘောင်ချာ ပုံ ထည့်ခွင့်");
       const db = ctx.db<typeof schema>();
@@ -3684,28 +4348,53 @@ export const Actions = {
         .where(eq(schema.purchases.id, args.purchaseId))
         .limit(1);
       if (!row) throw new Error("Purchase မတွေ့ပါ — ပြန်စစ်ပေးပါ");
-      if (!args.image) {
-        await db
-          .update(schema.purchases)
-          .set({ imageBlobKey: null })
-          .where(eq(schema.purchases.id, args.purchaseId));
-        ctx.invalidateQueries();
-        return { imageUrl: null };
+      const keys = purchaseImageKeys(row);
+      // Which slot this call writes: the named slot, else (attaching)
+      // the first empty one — a new pick never replaces a kept photo.
+      let slotIdx: number | null = null;
+      if (args.slot !== undefined) {
+        slotIdx = args.slot - 1;
+      } else if (args.image) {
+        slotIdx = keys.findIndex((k) => k === null);
+        if (slotIdx === -1)
+          throw new Error(
+            "ဘောင်ချာ ပုံ ၃ ပုံအထိပဲ တွဲလို့ရပါတယ် — အသစ် ထည့်ချင်ရင် ရှိပြီးသား ပုံတစ်ပုံ အရင် ဖယ်ပါ",
+          );
       }
-      if (args.image.mimeType !== "image/jpeg" && args.image.mimeType !== "image/png")
-        throw new Error("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
-      const binary = atob(args.image.dataBase64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      const ext = args.image.mimeType === "image/png" ? "png" : "jpg";
-      const key = `purchase-images/${args.purchaseId}-${Date.now()}.${ext}`;
-      await ctx.blobs.put(key, bytes, { contentType: args.image.mimeType });
+      if (!args.image) {
+        // No image: clear the named slot, or every slot when unnamed.
+        if (slotIdx === null) keys.fill(null);
+        else keys[slotIdx] = null;
+      } else {
+        if (args.image.mimeType !== "image/jpeg" && args.image.mimeType !== "image/png")
+          throw new Error("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+        const binary = atob(args.image.dataBase64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        const ext = args.image.mimeType === "image/png" ? "png" : "jpg";
+        const key = `purchase-images/${args.purchaseId}-${Date.now()}.${ext}`;
+        await ctx.blobs.put(key, bytes, { contentType: args.image.mimeType });
+        // slotIdx is set whenever an image is sent (named or first empty).
+        if (slotIdx !== null) keys[slotIdx] = key;
+      }
       await db
         .update(schema.purchases)
-        .set({ imageBlobKey: key })
+        .set({
+          imageBlobKey: keys[0] ?? null,
+          imageBlobKey2: keys[1] ?? null,
+          imageBlobKey3: keys[2] ?? null,
+        })
         .where(eq(schema.purchases.id, args.purchaseId));
       ctx.invalidateQueries();
-      return { imageUrl: await ctx.blobs.getUrl(key) };
+      const imageUrls = await purchaseImageUrls(ctx, {
+        imageBlobKey: keys[0] ?? null,
+        imageBlobKey2: keys[1] ?? null,
+        imageBlobKey3: keys[2] ?? null,
+      });
+      return {
+        imageUrl: imageUrls.find((u) => u !== null) ?? null,
+        imageUrls,
+      };
     },
   }),
 
@@ -3778,21 +4467,24 @@ export const Actions = {
           advanceBalance,
           createdAt: pur.createdAt.toISOString(),
         },
-        payments: payRows.map((p) => ({
-          id: p.id,
-          referenceNo: p.referenceNo,
-          amount: p.amount,
-          method: p.method,
-          note: p.note,
-          paidAt: p.paidAt.toISOString(),
-        })),
+        payments: await Promise.all(
+          payRows.map(async (p) => ({
+            id: p.id,
+            referenceNo: p.referenceNo,
+            amount: p.amount,
+            method: p.method,
+            note: p.note,
+            paidAt: p.paidAt.toISOString(),
+            imageUrl: await paymentImageUrl(ctx, p.imageBlobKey),
+          })),
+        ),
       };
     },
   }),
 
   addPurchasePayment: defineAction({
     description:
-      "Records a payment against ONE purchase (the Add payment form in View Payments): amount (prefilled client-side with the remaining due), method, paid-on date and note. Payments are partial-friendly: any amount up to the remaining due is accepted, so a purchase's due can be paid down in 2, 3 or more separate payments. The payment gets an auto reference no (PP-YYYYMMDD-NNNN) and also counts toward the supplier's total paid when the purchase is linked to a supplier. Permission-gated like voucher Edit: the login in viewerAuth must hold the purchase.payment permission (the Admin role always does).",
+      "Records a payment against ONE purchase (the Add payment form in View Payments): amount (prefilled client-side with the remaining due), method (a code from the Settings → Payment Methods registry), paid-on date, note and an optional payment screenshot / receipt photo (image, JPEG/PNG — stored as an owned blob). Split transfers (Pyae, 2026-12-10): pass `lines` (2–10 entries, each with its own amount/method/paid-on/note/screenshot) to record several payment lines in ONE save — each line becomes its own payment record with its own reference no, and the lines' total may not exceed the remaining due; without `lines` the single amount/method/note/paidAt/image fields are used. Payments are partial-friendly: any total up to the remaining due is accepted. Each payment gets an auto reference no (PP-YYYYMMDD-NNNN) and also counts toward the supplier's total paid when the purchase is linked to a supplier. Permission-gated like voucher Edit: the login in viewerAuth must hold the purchase.payment permission (the Admin role always does).",
     request: z.object({
       purchaseId: z.number().int().positive(),
       amount: z.number().int().positive().max(1000000000),
@@ -3802,17 +4494,34 @@ export const Actions = {
         .string()
         .regex(/^\d{4}-\d{2}-\d{2}$/)
         .optional(),
+      image: paymentImage,
+      lines: paymentLines,
       viewerAuth,
     }),
     response: z.object({
       id: z.number(),
       referenceNo: z.string(),
+      ids: z.array(z.number()),
+      referenceNos: z.array(z.string()),
       paidAmount: z.number(),
       dueAmount: z.number(),
       paymentStatus: z.enum(["paid", "due"]),
     }),
     async handler(ctx, args) {
       await requirePermission(ctx, args.viewerAuth, "purchase.payment", "Payment ထည့်ခွင့်");
+      const lines =
+        args.lines && args.lines.length > 0
+          ? args.lines
+          : [
+              {
+                amount: args.amount,
+                method: args.method,
+                note: args.note,
+                paidAt: args.paidAt,
+                image: args.image,
+              },
+            ];
+      for (const line of lines) await requirePaymentMethod(ctx, line.method);
       const db = ctx.db<typeof schema>();
       const [pur] = await db
         .select()
@@ -3825,31 +4534,52 @@ export const Actions = {
       const dueBefore = Math.max(0, pur.totalCost - paidBefore);
       if (dueBefore <= 0)
         throw new Error("ဒီ purchase က ငွေ အကုန် ပေးပြီးသားပါ — ကျန်ငွေ မရှိပါ");
-      if (args.amount > dueBefore)
+      const linesTotal = lines.reduce((s, l) => s + l.amount, 0);
+      if (linesTotal > dueBefore)
         throw new Error(
-          `ပေးငွေ က ကျန်ငွေ ${dueBefore.toLocaleString("en-US")} Ks ထက် များနေပါတယ် — ကျန်ငွေ အတိအကျ ပဲ ထည့်ပါ`,
+          lines.length > 1
+            ? `ပေးငွေ စုစုပေါင်း ${linesTotal.toLocaleString("en-US")} Ks က ကျန်ငွေ ${dueBefore.toLocaleString("en-US")} Ks ထက် များနေပါတယ် — လိုင်းတွေ ပြန်စစ်ပေးပါ`
+            : `ပေးငွေ က ကျန်ငွေ ${dueBefore.toLocaleString("en-US")} Ks ထက် များနေပါတယ် — ကျန်ငွေ အတိအကျ ပဲ ထည့်ပါ`,
         );
-      const referenceNo = await nextPaymentRef(ctx, "purchase");
-      const paidAt = args.paidAt ? new Date(`${args.paidAt}T12:00:00`) : new Date();
-      const ins = await db
-        .insert(schema.purchasePayments)
-        .values({
-          purchaseId: pur.id,
-          amount: args.amount,
-          method: args.method,
-          note: args.note,
-          referenceNo,
-          paidAt,
-        })
-        .returning({ id: schema.purchasePayments.id });
-      const id = ins[0]?.id;
-      if (!id) throw new Error("ငွေပေးချေမှု သိမ်းလို့ မရပါ");
-      const paidAmount = paidBefore + args.amount;
+      // Validate + store every line's screenshot BEFORE inserting any
+      // line, so a bad image can't leave a half-entered split behind.
+      const imageBlobKeys: (string | null)[] = [];
+      for (const line of lines)
+        imageBlobKeys.push(await storePaymentImage(ctx, "purchase", line.image));
+      const ids: number[] = [];
+      const referenceNos: string[] = [];
+      for (const [i, line] of lines.entries()) {
+        // Counted from today's rows, so generating each ref right
+        // before its insert keeps the sequence unique across lines.
+        const referenceNo = await nextPaymentRef(ctx, "purchase");
+        const paidAt = line.paidAt
+          ? new Date(`${line.paidAt}T12:00:00`)
+          : new Date();
+        const ins = await db
+          .insert(schema.purchasePayments)
+          .values({
+            purchaseId: pur.id,
+            amount: line.amount,
+            method: line.method,
+            note: line.note,
+            imageBlobKey: imageBlobKeys[i] ?? null,
+            referenceNo,
+            paidAt,
+          })
+          .returning({ id: schema.purchasePayments.id });
+        const id = ins[0]?.id;
+        if (!id) throw new Error("ငွေပေးချေမှု သိမ်းလို့ မရပါ");
+        ids.push(id);
+        referenceNos.push(referenceNo);
+      }
+      const paidAmount = paidBefore + linesTotal;
       const dueAmount = Math.max(0, pur.totalCost - paidAmount);
       ctx.invalidateQueries();
       return {
-        id,
-        referenceNo,
+        id: ids[0] ?? 0,
+        referenceNo: referenceNos[0] ?? "",
+        ids,
+        referenceNos,
         paidAmount,
         dueAmount,
         paymentStatus: (dueAmount <= 0 ? "paid" : "due") as "paid" | "due",
@@ -3859,7 +4589,7 @@ export const Actions = {
 
   updatePurchasePayment: defineAction({
     description:
-      "Edits one purchase payment (amount, method, paid-on date, note) from the View Payments list. The new amount may not push the purchase's total paid above its total cost. Permission-gated: the login in viewerAuth must hold the purchase.payment permission (the Admin role always does).",
+      "Edits one purchase payment (amount, method, paid-on date, note, screenshot photo — a sent image replaces it, removeImage clears it) from the View Payments list. The new amount may not push the purchase's total paid above its total cost. Permission-gated: the login in viewerAuth must hold the purchase.payment permission (the Admin role always does).",
     request: z.object({
       paymentId: z.number().int().positive(),
       amount: z.number().int().positive().max(1000000000),
@@ -3869,11 +4599,14 @@ export const Actions = {
         .string()
         .regex(/^\d{4}-\d{2}-\d{2}$/)
         .optional(),
+      image: paymentImage,
+      removeImage: z.boolean().default(false),
       viewerAuth,
     }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
       await requirePermission(ctx, args.viewerAuth, "purchase.payment", "Payment ပြင်ခွင့်");
+      await requirePaymentMethod(ctx, args.method);
       const db = ctx.db<typeof schema>();
       const [pay] = await db
         .select()
@@ -3893,12 +4626,18 @@ export const Actions = {
         throw new Error(
           `ပေးငွေ ပြင်လိုက်ရင် စုစုပေါင်း ပေးပြီးငွေ က purchase စုစုပေါင်း ${pur.totalCost.toLocaleString("en-US")} Ks ထက် ကျော်သွားပါမယ်`,
         );
+      const newImageKey = await storePaymentImage(ctx, "purchase", args.image);
       await db
         .update(schema.purchasePayments)
         .set({
           amount: args.amount,
           method: args.method,
           note: args.note,
+          ...(newImageKey
+            ? { imageBlobKey: newImageKey }
+            : args.removeImage
+              ? { imageBlobKey: null }
+              : {}),
           ...(args.paidAt ? { paidAt: new Date(`${args.paidAt}T12:00:00`) } : {}),
         })
         .where(eq(schema.purchasePayments.id, args.paymentId));
@@ -4192,6 +4931,7 @@ export const Actions = {
   updateTransferStatus: defineAction({
     description:
       "Changes a stock transfer's status (the List view's quick control). → pending returns everything to the source (out of the destination first when completed, taking back exactly the received units) and clears the send-approval stamps, so sending again needs a fresh approval. Pending → In Transit / Completed is REFUSED here (owner-approval gate, 2026-12-09): a Pending transfer is sent only by approveTransfer, pressed by a logged-in Admin account. In Transit → Completed is REFUSED here: receipt must be confirmed with receiveTransfer so the destination counts what arrived. Moving OUT of Completed (back to Pending or In Transit) is Admin-only: the request must carry adminApproval (phone + PIN of a staff user holding the Admin role), verified server-side — that approval is the authorization for the backward move, so no role permission is asked of the caller there. Every other status change is permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does). A backward move out of Completed is also blocked when the destination no longer holds all the received units (e.g. some were already sold there), and it deletes the receipt's auto shortfall adjustment.",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       transferId: z.number().int().positive(),
       status: z.enum(schema.TRANSFER_STATUSES),
@@ -4223,6 +4963,8 @@ export const Actions = {
       const statements = await transitionStatements(ctx, t, args.status, args.actorName);
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
+      // Website sync: Retail stock may have moved.
+      await queueWebsiteSyncForTransfer(ctx, args.transferId);
       ctx.invalidateQueries();
       return { ok: true as const, status: args.status };
     },
@@ -4231,6 +4973,7 @@ export const Actions = {
   approveTransfer: defineAction({
     description:
       "Approves a Pending stock transfer's send (owner-approval gate, Pyae, 2026-12-09): the transfer moves Pending → In Transit and the picked batches are deducted at the source — this is the ONLY way stock leaves on a transfer. The login in viewerAuth must hold the Admin role (managers do not count, no Roles toggle); no phone+PIN re-entry — the logged-in Admin account pressing Approve is the identity check, re-verified server-side from viewerAuth. Stamps approved_by / approved_at (clearing any earlier rejection stamp), stamps the sender (actorName, falling back to the approver, then the creator), and writes the decision to the approval log. Receiving afterwards needs no second approval. Applies to all transfers, MLM included.",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       transferId: z.number().int().positive(),
       actorName: z.string().trim().max(100).default(""),
@@ -4284,6 +5027,8 @@ export const Actions = {
       );
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
+      // Website sync: stock left the source (Retail in_stock may drop).
+      await queueWebsiteSyncForTransfer(ctx, t.id);
       ctx.invalidateQueries();
       return { ok: true as const, referenceNo: t.referenceNo };
     },
@@ -4341,6 +5086,7 @@ export const Actions = {
   receiveTransfer: defineAction({
     description:
       "Confirms receipt of an In Transit stock transfer at its destination (the receive-confirm step): the receiver counts every picked batch — each line carries the RECEIVED qty for one pick (prefilled with the sent qty in the UI, editable down to 0; more than sent is refused). Destination batches are created with exactly the received quantities (expiry preserved), each pick records its received_qty, and the header is stamped received_by / received_at and moves to Completed. On an MLM transfer the trip's company-paid shipping is settled HERE, by kg (Pyae, 2026-12-03): the rate is the total shipping ÷ total kg shipped, each RECEIVED unit's destination batch cost = source batch cost + its per-unit share, and each pick records transport_per_unit. On a NORMAL transfer there is no kg settlement — destination batches land at the plain source batch cost and the shipping stays in the transfer's auto Delivery expense row. Any shortfall (received < sent across the transfer) is auto-recorded in the same write as a Stock Adjustment document: reason transfer_shortfall, located at the destination, created by the receiver, lines carrying sent as system qty and received as counted qty against the source batch at the LANDED cost (batch cost + transport per unit on an MLM transfer), so on an MLM trip the transport paid for lost units sits in the adjustment loss — never silently swallowed (no batch qty changes — the source was already deducted at send). Only an In Transit transfer can be received. Returns the shortfall total and the adjustment's Reference No when one was written. Permission-gated: the login in viewerAuth must hold the stock.transfer_receive permission (the Admin role always does) — receiving confirms stock in and writes the shortfall adjustment, so it is its own Roles toggle, separate from stock.transfer.",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       transferId: z.number().int().positive(),
       receivedBy: z.string().trim().max(100).default(""),
@@ -4568,6 +5314,8 @@ export const Actions = {
       );
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
+      // Website sync: stock landed at the destination.
+      await queueWebsiteSyncForTransfer(ctx, t.id);
       ctx.invalidateQueries();
       return {
         ok: true as const,
@@ -4581,6 +5329,7 @@ export const Actions = {
   updateTransfer: defineAction({
     description:
       "Edits a stock transfer from its edit form. While the transfer is Pending, its lines (products + picked batches, each optionally carrying a weightKg that saves back to the product), from/to locations, shipping, created-by and note can be edited freely (a NORMAL transfer's edited shipping re-syncs its auto Delivery expense row) — but the save may NOT move it forward: Pending → In Transit happens only through approveTransfer (owner-approval gate, 2026-12-09), and editing a rejected transfer clears its rejection stamp (resubmitted; the decision stays in the approval log). While In Transit / Completed the document is locked — only the note and a status change are accepted; staff move it back to Pending first to edit the lines again. In Transit → Completed is refused here: receipt is confirmed via receiveTransfer. Moving OUT of Completed (to Pending or In Transit) is Admin-only: the request must carry adminApproval (phone + PIN of a staff user holding the Admin role), verified server-side — that approval is the authorization for that move. Every other edit is permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does).",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       transferId: z.number().int().positive(),
       note: z.string().trim().max(500).optional(),
@@ -4868,6 +5617,9 @@ export const Actions = {
           shippingPaidBy,
         });
       }
+      // Website sync: a status move inside the edit may have moved
+      // Retail stock (payload is built from current Retail qty).
+      await queueWebsiteSyncForTransfer(ctx, t.id);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -5186,6 +5938,7 @@ export const Actions = {
   createStockAdjustment: defineAction({
     description:
       "Creates a stock adjustment document from a physical stock count (monthly count): auto Reference No (SA-YYYYMMDD-NNNN), ONE location, a REQUIRED reason (count_error / damaged / expired / lost / other — 'other' also requires the note), created-by, and one or more lines. Each line names ONE exact batch and the PHYSICAL counted qty; the server reads the batch's live qty as the system qty and computes the difference (counted − system) itself — the +/− is never typed by hand. The change applies to that batch in the same write (increase also grows the batch's qty_in; a decrease is blocked when the counted qty would take the batch below zero, i.e. counted < 0, and when the batch no longer matches). Lines with zero difference are refused — there is nothing to adjust. Cost impact per line is the batch cost × qty change, snapshotted on the record. Permission-gated like voucher Edit: the login in viewerAuth must hold the stock.adjustment permission (the Admin role always does).",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       location: stockLocation,
       reason: z.enum(schema.ADJUSTMENT_REASONS),
@@ -5335,6 +6088,12 @@ export const Actions = {
       }
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
+      // Website sync: Retail counted qty changed.
+      if (args.location === "retail")
+        await queueWebsiteSync(
+          ctx,
+          lines.map((l) => l.optionId),
+        );
       ctx.invalidateQueries();
       return { ok: true as const, adjustmentId, referenceNo };
     },
@@ -5681,6 +6440,7 @@ export const Actions = {
   completeSale: defineAction({
     description:
       "Completes a sale from one location (retail or wholesale): deducts stock FIFO from batches in that location only (earliest-expiry batch first — or, when a line names batchId, from that expiry batch staff picked in the cart's Exp dropdown, with any remainder continuing to the next batches in expiry order), snapshots real batch costs, computes change, and returns the finished voucher. Every voucher carries a customer: a picked/typed customer is linked (reused by phone, else created), and when no customer is chosen the sale attaches to the ONE shared Walk-In customer record. The customer's Facebook name is snapshotted onto the voucher at sale time (customerFacebookName overrides the record's name for this voucher and fills the record when it is blank; Walk-In vouchers carry none), so staff can find Messenger customers from the voucher even if the record changes later. Optional sellNote / staffNote are stored on the voucher. Shipping Details (which deli / collection — COLLECTION by default, ROYAL / KKL / SAFE / AWAY / DEF / Other free text) and the delivery fee (ပို့ခ) are stored on the voucher; the fee is NEVER part of the total / due / profit — it is shown separately and paid on delivery, and COLLECTION always carries fee 0. Source records where the order came from: sourceChannel counter (default) / website / messenger, with sourcePage naming the Page for Messenger orders (required then, cleared otherwise; the Page list is Settings-editable) — the same fields the website / Messenger bot will fill automatically when connected. Discounts carry how they were entered — discountType/discountValue for the voucher and lineDiscountType/lineDiscountValue per line ('percent' + entered %, or 'fixed' + Ks) — stored as display metadata only (the Ks amounts stay the money truth) so a % discount prints with its % and a fixed one without. The returned profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login. Permission-gated (Pyae, 2026-12-09 — the Account role must not sell): the login in viewerAuth must hold the sell.add permission (the Admin role always does; setup mode open).",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       location: saleLocation.default("retail"),
       customerId: z.number().int().positive().optional(),
@@ -5716,7 +6476,7 @@ export const Actions = {
       // in discountValue, or "fixed" + Ks) — display metadata only.
       discountType,
       discountValue,
-      paymentMethod: z.enum(["cash", "kbzpay", "cbpay", "ayapay", "bank", "credit"]),
+      paymentMethod: paymentMethod, // registry code, or "credit" (အကြွေး)
       amountPaid: z.number().int().min(0).max(1000000000),
       // Sell note + Staff note (both optional; `note` is the legacy
       // alias for the sell note, still accepted).
@@ -5746,6 +6506,8 @@ export const Actions = {
       // roles without it (Account, Stock Keeper) cannot complete a
       // sale even though the Sell tab is visible — Admin always can.
       await requirePermission(ctx, args.viewerAuth, "sell.add", "ရောင်းခွင့်");
+      if (args.paymentMethod !== "credit")
+        await requirePaymentMethod(ctx, args.paymentMethod);
       const db = ctx.db<typeof schema>();
       await requireSaleLocation(ctx, args.location);
       // Validate discount display metadata before anything is written.
@@ -6045,6 +6807,12 @@ export const Actions = {
         null,
         salePayStatus(total, args.amountPaid),
       );
+      // Website sync: Retail stock was deducted.
+      if (args.location === "retail")
+        await queueWebsiteSync(
+          ctx,
+          args.items.map((i) => i.optionId),
+        );
       ctx.invalidateQueries();
       const canViewProfit = await viewerIsAdmin(ctx, args.viewerAuth);
       return { saleId, voucherNo, total, changeGiven, profit: canViewProfit ? profit : null };
@@ -6054,6 +6822,7 @@ export const Actions = {
   voidSale: defineAction({
     description:
       "Voids a completed sale and returns its quantities to the exact batches (and therefore the exact location) they were deducted from. The void is recorded in the voucher's activity log. Admin-only (Pyae, 2026-12-09): the login in viewerAuth must hold the Admin role — managers/staff cannot void, and there is no Roles toggle for it (the old sell.void key is retired).",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       saleId: z.number().int().positive(),
       byWhom: z.string().trim().max(100).default(""),
@@ -6109,6 +6878,12 @@ export const Actions = {
         salePayStatus(sale.total, await salePaidTotal(ctx, sale)),
         null,
       );
+      // Website sync: voided quantities returned to Retail.
+      if (sale.location === "retail")
+        await queueWebsiteSync(
+          ctx,
+          items.map((i) => i.optionId),
+        );
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -6117,6 +6892,7 @@ export const Actions = {
   updateSale: defineAction({
     description:
       "Edits a completed voucher (the Edit action in the Sales list / Sell Details): replaces its lines (products, qty, per-voucher unit price, item discount), customer, the voucher's Facebook name snapshot (customerFacebookName — omitted keeps the snapshot, or re-snapshots from the newly picked customer; clearing the customer to Walk-In clears it; a non-empty value also fills the customer record when it has none), voucher discount, sell note, staff note, Shipping Details and delivery fee (ပို့ခ, never part of the total; omitted shipping fields keep the voucher's current values; Source channel + Messenger Page (omitted keeps the voucher's current Source, so a legacy voucher stays unset unless staff picks one); clearing the customer attaches the voucher to the shared Walk-In customer). The original stock deductions are restored to their exact batches first, then the new lines are re-deducted FIFO at the SAME sale location, and totals / COGS / profit are recomputed from the real batch costs. Permission-gated: the login in viewerAuth must hold the sell.edit permission (the Admin role always does). Voided vouchers cannot be edited. Payments are never touched — the counter payment and every recorded sale payment stay exactly as they are, so Paid / Due / payment status simply follow the new total against the same recorded payments. Discount type/value (voucher + per line) are stored as display metadata exactly as entered; sending an empty type keeps a legacy voucher's legacy discount display.",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       saleId: z.number().int().positive(),
       customerId: z.number().int().positive().optional(),
@@ -6515,6 +7291,12 @@ export const Actions = {
         salePayStatus(total, paidBefore),
         `Total ${sale.total.toLocaleString("en-US")} Ks → ${total.toLocaleString("en-US")} Ks`,
       );
+      // Website sync: Retail deductions were restored + re-deducted.
+      if (sale.location === "retail")
+        await queueWebsiteSync(ctx, [
+          ...oldItems.map((i) => i.optionId),
+          ...plans.map((pl) => pl.line.optionId),
+        ]);
       ctx.invalidateQueries();
       const canViewProfit = await viewerIsAdmin(ctx, args.viewerAuth);
       return {
@@ -6986,14 +7768,17 @@ export const Actions = {
             lineTotal: it.lineTotal,
           })),
         },
-        payments: payRows.map((p) => ({
-          id: p.id,
-          referenceNo: p.referenceNo,
-          amount: p.amount,
-          method: p.method,
-          note: p.note,
-          paidAt: p.paidAt.toISOString(),
-        })),
+        payments: await Promise.all(
+          payRows.map(async (p) => ({
+            id: p.id,
+            referenceNo: p.referenceNo,
+            amount: p.amount,
+            method: p.method,
+            note: p.note,
+            paidAt: p.paidAt.toISOString(),
+            imageUrl: await paymentImageUrl(ctx, p.imageBlobKey),
+          })),
+        ),
         activities,
       };
     },
@@ -7001,7 +7786,7 @@ export const Actions = {
 
   addSalePayment: defineAction({
     description:
-      "Records a payment against ONE voucher (the Add payment form in Sell Details / View Payments — how a credit sale's due gets paid down): amount (prefilled client-side with the remaining due), method, paid-on date, note and the staff name for the activity log. Payments are partial-friendly: any amount up to the remaining due is accepted, so a due can be paid down in 2, 3 or more separate payments; each is logged with its Due → Partial → Paid transition. Gets an auto reference no (SP-YYYYMMDD-NNNN). Permission-gated like voucher Edit: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
+      "Records a payment against ONE voucher (the Add payment form in Sell Details / View Payments — how a credit sale's due gets paid down): amount (prefilled client-side with the remaining due), method (a code from the Settings → Payment Methods registry), paid-on date, note, an optional payment screenshot / receipt photo (image, JPEG/PNG — stored as an owned blob) and the staff name for the activity log. Split transfers (Pyae, 2026-12-10): pass `lines` (2–10 entries, each with its own amount/method/paid-on/note/screenshot) to record several payment lines in ONE save — each line becomes its own payment record with its own reference no, and the lines' total may not exceed the remaining due; without `lines` the single amount/method/note/paidAt/image fields are used. Payments are partial-friendly: any total up to the remaining due is accepted; the save is logged once with its Due → Partial → Paid transition. Each payment gets an auto reference no (SP-YYYYMMDD-NNNN). Permission-gated like voucher Edit: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
     request: z.object({
       saleId: z.number().int().positive(),
       amount: z.number().int().positive().max(1000000000),
@@ -7011,18 +7796,35 @@ export const Actions = {
         .string()
         .regex(/^\d{4}-\d{2}-\d{2}$/)
         .optional(),
+      image: paymentImage,
+      lines: paymentLines,
       byWhom: z.string().trim().max(100).default(""),
       viewerAuth,
     }),
     response: z.object({
       id: z.number(),
       referenceNo: z.string(),
+      ids: z.array(z.number()),
+      referenceNos: z.array(z.string()),
       paidTotal: z.number(),
       dueAmount: z.number(),
       paymentStatus: z.enum(["paid", "due"]),
     }),
     async handler(ctx, args) {
       await requirePermission(ctx, args.viewerAuth, "sell.payment", "Payment ထည့်ခွင့်");
+      const lines =
+        args.lines && args.lines.length > 0
+          ? args.lines
+          : [
+              {
+                amount: args.amount,
+                method: args.method,
+                note: args.note,
+                paidAt: args.paidAt,
+                image: args.image,
+              },
+            ];
+      for (const line of lines) await requirePaymentMethod(ctx, line.method);
       const db = ctx.db<typeof schema>();
       const [s] = await db
         .select()
@@ -7036,26 +7838,45 @@ export const Actions = {
       const dueBefore = Math.max(0, s.total - paidBefore);
       if (dueBefore <= 0)
         throw new Error("ဒီ ဘောင်ချာက ငွေ အကုန် ရပြီးသားပါ — ကျန်ငွေ မရှိပါ");
-      if (args.amount > dueBefore)
+      const linesTotal = lines.reduce((sum, l) => sum + l.amount, 0);
+      if (linesTotal > dueBefore)
         throw new Error(
-          `ရငွေ က ကျန်ငွေ ${dueBefore.toLocaleString("en-US")} Ks ထက် များနေပါတယ် — ကျန်ငွေ အတိအကျ ပဲ ထည့်ပါ`,
+          lines.length > 1
+            ? `ရငွေ စုစုပေါင်း ${linesTotal.toLocaleString("en-US")} Ks က ကျန်ငွေ ${dueBefore.toLocaleString("en-US")} Ks ထက် များနေပါတယ် — လိုင်းတွေ ပြန်စစ်ပေးပါ`
+            : `ရငွေ က ကျန်ငွေ ${dueBefore.toLocaleString("en-US")} Ks ထက် များနေပါတယ် — ကျန်ငွေ အတိအကျ ပဲ ထည့်ပါ`,
         );
-      const referenceNo = await nextPaymentRef(ctx, "sale");
-      const paidAt = args.paidAt ? new Date(`${args.paidAt}T12:00:00`) : new Date();
-      const ins = await db
-        .insert(schema.salePayments)
-        .values({
-          saleId: s.id,
-          amount: args.amount,
-          method: args.method,
-          note: args.note,
-          referenceNo,
-          paidAt,
-        })
-        .returning({ id: schema.salePayments.id });
-      const id = ins[0]?.id;
-      if (!id) throw new Error("ငွေပေးချေမှု သိမ်းလို့ မရပါ");
-      const paidTotal = paidBefore + args.amount;
+      // Validate + store every line's screenshot BEFORE inserting any
+      // line, so a bad image can't leave a half-entered split behind.
+      const imageBlobKeys: (string | null)[] = [];
+      for (const line of lines)
+        imageBlobKeys.push(await storePaymentImage(ctx, "sale", line.image));
+      const ids: number[] = [];
+      const referenceNos: string[] = [];
+      for (const [i, line] of lines.entries()) {
+        // Counted from today's rows, so generating each ref right
+        // before its insert keeps the sequence unique across lines.
+        const referenceNo = await nextPaymentRef(ctx, "sale");
+        const paidAt = line.paidAt
+          ? new Date(`${line.paidAt}T12:00:00`)
+          : new Date();
+        const ins = await db
+          .insert(schema.salePayments)
+          .values({
+            saleId: s.id,
+            amount: line.amount,
+            method: line.method,
+            note: line.note,
+            imageBlobKey: imageBlobKeys[i] ?? null,
+            referenceNo,
+            paidAt,
+          })
+          .returning({ id: schema.salePayments.id });
+        const id = ins[0]?.id;
+        if (!id) throw new Error("ငွေပေးချေမှု သိမ်းလို့ မရပါ");
+        ids.push(id);
+        referenceNos.push(referenceNo);
+      }
+      const paidTotal = paidBefore + linesTotal;
       const dueAmount = Math.max(0, s.total - paidTotal);
       await logSaleActivity(
         ctx,
@@ -7064,11 +7885,14 @@ export const Actions = {
         args.byWhom,
         salePayStatus(s.total, paidBefore),
         salePayStatus(s.total, paidTotal),
+        lines.length > 1 ? `Payment ${lines.length} ကြောင်း` : "",
       );
       ctx.invalidateQueries();
       return {
-        id,
-        referenceNo,
+        id: ids[0] ?? 0,
+        referenceNo: referenceNos[0] ?? "",
+        ids,
+        referenceNos,
         paidTotal,
         dueAmount,
         paymentStatus: (dueAmount <= 0 ? "paid" : "due") as "paid" | "due",
@@ -7078,7 +7902,7 @@ export const Actions = {
 
   updateSalePayment: defineAction({
     description:
-      "Edits one sale payment (amount, method, paid-on date, note) from Sell Details. The new amount may not push the voucher's total paid above its total payable. The edit is recorded in the activity log with the payment-status transition it caused. Permission-gated: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
+      "Edits one sale payment (amount, method, paid-on date, note, screenshot photo — a sent image replaces it, removeImage clears it) from Sell Details. The new amount may not push the voucher's total paid above its total payable. The edit is recorded in the activity log with the payment-status transition it caused. Permission-gated: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
     request: z.object({
       paymentId: z.number().int().positive(),
       amount: z.number().int().positive().max(1000000000),
@@ -7088,12 +7912,15 @@ export const Actions = {
         .string()
         .regex(/^\d{4}-\d{2}-\d{2}$/)
         .optional(),
+      image: paymentImage,
+      removeImage: z.boolean().default(false),
       byWhom: z.string().trim().max(100).default(""),
       viewerAuth,
     }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
       await requirePermission(ctx, args.viewerAuth, "sell.payment", "Payment ပြင်ခွင့်");
+      await requirePaymentMethod(ctx, args.method);
       const db = ctx.db<typeof schema>();
       const [pay] = await db
         .select()
@@ -7113,12 +7940,18 @@ export const Actions = {
         throw new Error(
           `ရငွေ ပြင်လိုက်ရင် စုစုပေါင်း ရပြီးငွေ က ဘောင်ချာ စုစုပေါင်း ${s.total.toLocaleString("en-US")} Ks ထက် ကျော်သွားပါမယ်`,
         );
+      const newImageKey = await storePaymentImage(ctx, "sale", args.image);
       await db
         .update(schema.salePayments)
         .set({
           amount: args.amount,
           method: args.method,
           note: args.note,
+          ...(newImageKey
+            ? { imageBlobKey: newImageKey }
+            : args.removeImage
+              ? { imageBlobKey: null }
+              : {}),
           ...(args.paidAt ? { paidAt: new Date(`${args.paidAt}T12:00:00`) } : {}),
         })
         .where(eq(schema.salePayments.id, args.paymentId));
@@ -7452,7 +8285,7 @@ export const Actions = {
       date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       category: z.string().trim().min(1).max(60),
       amount: z.number().int().min(1).max(1000000000),
-      method: z.enum(["cash", "kbzpay", "cbpay", "ayapay", "bank"]),
+      method: paymentMethod,
       note: z.string().trim().max(300).default(""),
       repeatMonthly: z.boolean().default(false),
       viewerAuth,
@@ -7463,6 +8296,7 @@ export const Actions = {
       args,
     ): Promise<{ ok: true; expenseId: number }> {
       await requirePermission(ctx, args.viewerAuth, "expense.manage", "အသုံးစရိတ် ထည့်ခွင့်");
+      await requirePaymentMethod(ctx, args.method);
       await ensureExpenseCategories(ctx);
       const db = ctx.db<typeof schema>();
       // A category name not in the list yet joins the list (staff can
@@ -7509,7 +8343,7 @@ export const Actions = {
       date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       category: z.string().trim().min(1).max(60),
       amount: z.number().int().min(1).max(1000000000),
-      method: z.enum(["cash", "kbzpay", "cbpay", "ayapay", "bank"]),
+      method: paymentMethod,
       note: z.string().trim().max(300).default(""),
       repeatMonthly: z.boolean().default(false),
       viewerAuth,
@@ -7517,6 +8351,7 @@ export const Actions = {
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
       await requirePermission(ctx, args.viewerAuth, "expense.manage", "အသုံးစရိတ် ပြင်ခွင့်");
+      await requirePaymentMethod(ctx, args.method);
       await ensureExpenseCategories(ctx);
       const db = ctx.db<typeof schema>();
       const [row] = await db
@@ -7671,7 +8506,8 @@ export const Actions = {
 
   getSettings: defineAction({
     description:
-      "Everything the Settings tab and the printouts need (Pyae, 2026-12-02): the business profile (name / address / phone / hours / logo URL — defaults are the values the receipt used to hard-code), the receipt footer text, the receipt paper size, the voucher number format (read-only info), the Shipping Details dropdown list (delivery methods for the Sell screen), the Messenger Page list (voucher Source picker), and the Business Locations registry — four seeded locations (retail / wholesale / warehouse / mlm_warehouse; Retail is the Thuwana shop — Tamwe is closed and is not a location; MLM Warehouse is stock-only), plus any Admin added later, each with its kind (sale / stock), its invoice layout, live stock qty and lifetime sale count. canEdit says whether this login may change settings (settings.access permission; Admin always). Open to every login because receipts print the business profile for all staff.",
+      "Everything the Settings tab and the printouts need (Pyae, 2026-12-02): the business profile (name / address / phone / hours / logo URL — defaults are the values the receipt used to hard-code), the receipt footer text, the receipt paper size, the voucher number format (read-only info), the Shipping Details dropdown list (delivery methods for the Sell screen), the Messenger Page list (voucher Source picker), the Payment Methods registry (code + label + hidden per method — cash / KBZPay / CB Pay / AYA Pay / Bank Transfer built in; every payment picker reads it), the website↔POS master switch state (websiteSyncEnabled, OFF by default), and the Business Locations registry — four seeded locations (retail / wholesale / warehouse / mlm_warehouse; Retail is the Thuwana shop — Tamwe is closed and is not a location; MLM Warehouse is stock-only), plus any Admin added later, each with its kind (sale / stock), its invoice layout, live stock qty and lifetime sale count. canEdit says whether this login may change settings (settings.access permission; Admin always). Open to every login because receipts print the business profile for all staff.",
+    privileged: [websiteSyncContracts.websiteSyncEnvInfo],
     request: z.object({ viewerAuth }),
     response: z.object({
       businessName: z.string(),
@@ -7684,6 +8520,20 @@ export const Actions = {
       voucherFormat: z.string(),
       shippingMethods: z.array(z.string()),
       messengerPages: z.array(z.string()),
+      paymentMethods: z.array(
+        z.object({
+          code: z.string(),
+          label: z.string(),
+          hidden: z.boolean(),
+        }),
+      ),
+      websiteSyncEnabled: z.boolean(),
+      // Sync target base URL from Settings ("" = not configured).
+      // Only sent to logins that can edit settings; the env override
+      // (WEBSITE_SYNC_URL) is reported as a flag, never its value
+      // mixed into the field. The secret is never returned.
+      websiteSyncUrl: z.string(),
+      websiteSyncUrlFromEnv: z.boolean(),
       canEdit: z.boolean(),
       locations: z.array(
         z.object({
@@ -7739,6 +8589,26 @@ export const Actions = {
         voucherFormat: "BM-YYYYMMDD-NNN",
         shippingMethods: shippingMethodsFrom(map),
         messengerPages: messengerPagesFrom(map),
+        paymentMethods: paymentMethodsFrom(map),
+        websiteSyncEnabled: await isWebsiteSyncEnabled(ctx),
+        websiteSyncUrl: (await viewerHasPermission(
+          ctx,
+          args.viewerAuth,
+          "settings.access",
+        ))
+          ? (map.get("website_sync_url") ?? "")
+          : "",
+        websiteSyncUrlFromEnv: await (async () => {
+          try {
+            const info = await ctx.executePrivileged(
+              websiteSyncContracts.websiteSyncEnvInfo,
+              {},
+            );
+            return info.urlFromEnv;
+          } catch {
+            return false;
+          }
+        })(),
         canEdit: await viewerHasPermission(ctx, args.viewerAuth, "settings.access"),
         locations: registry.map((l) => ({
           id: l.id,
@@ -7910,6 +8780,232 @@ export const Actions = {
       ]);
       ctx.invalidateQueries();
       return { ok: true as const, messengerPages: args.pages };
+    },
+  }),
+
+  updatePaymentMethods: defineAction({
+    description:
+      "Saves the Payment Methods registry (Settings → Payment Methods — Pyae, 2026-12-10): the methods staff pick from wherever money is recorded (Sell screen, Add payment for sale + purchase, supplier Pay Due, Expense). Each entry is {code, label, hidden} — the code is what payment rows store, so renaming a label changes the display everywhere without rewriting history grouping; hidden (ဖျောက်ထားတယ်) removes a method from every picker while old records keep showing its label. The five built-ins (cash / kbzpay / cbpay / ayapay / bank) can be renamed or hidden but never removed; a new entry sent with an empty code gets one generated from its label. At least one method must stay visible. Permission-gated: settings.access.",
+    request: z.object({
+      methods: z
+        .array(
+          z.object({
+            code: z.string().trim().max(60),
+            label: z.string().trim().min(1).max(60),
+            hidden: z.boolean().default(false),
+          }),
+        )
+        .min(1)
+        .max(50),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      paymentMethods: z.array(
+        z.object({
+          code: z.string(),
+          label: z.string(),
+          hidden: z.boolean(),
+        }),
+      ),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; paymentMethods: PaymentMethodEntry[] }> {
+      await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
+      const usedCodes = new Set<string>(["credit"]);
+      const usedLabels = new Set<string>();
+      const list: PaymentMethodEntry[] = [];
+      for (const m of args.methods) {
+        const labelKey = m.label.toLowerCase();
+        if (usedLabels.has(labelKey))
+          throw new Error(`“${m.label}” က list ထဲမှာ ထပ်နေပါတယ်`);
+        usedLabels.add(labelKey);
+        let code = m.code;
+        if (!code) {
+          // New method: generate a stable code from the label
+          // (ASCII slug; Burmese-only labels fall back to "method").
+          const base =
+            m.label
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, "_")
+              .replace(/^_+|_+$/g, "")
+              .slice(0, 40) || "method";
+          code = base;
+          let n = 2;
+          while (usedCodes.has(code)) code = `${base}_${n++}`;
+        }
+        if (!/^[a-z0-9][a-z0-9_]*$/.test(code))
+          throw new Error(`Payment method code "${code}" ပုံစံ မမှန်ပါ`);
+        if (usedCodes.has(code))
+          throw new Error(`“${m.label}” က list ထဲမှာ ထပ်နေပါတယ်`);
+        usedCodes.add(code);
+        list.push({ code, label: m.label, hidden: m.hidden });
+      }
+      for (const b of BUILTIN_PAYMENT_METHODS)
+        if (!usedCodes.has(b.code))
+          throw new Error(
+            `“${b.label}” က အခြေခံ payment method ပါ — ဖျက်လို့ မရပါ (ဖျောက်ထားလို့တော့ ရပါတယ်)`,
+          );
+      if (!list.some((m) => !m.hidden))
+        throw new Error("Payment method အနည်းဆုံး ၁ ခု ပြထားရပါမယ် — အကုန် ဖျောက်လို့ မရပါ");
+      await writeSettings(ctx, [
+        { key: "payment_methods", value: JSON.stringify(list) },
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true as const, paymentMethods: list };
+    },
+  }),
+
+  updateWebsiteSync: defineAction({
+    description:
+      "Flips the website↔POS connection master switch (Settings → Website ချိတ်ဆက်မှု — Pyae, 2026-12-09). Stored in app_settings as website_sync_enabled, OFF by default. OFF = nothing is enqueued or sent and the website works standalone exactly as today; ON = POS product price / Retail in-stock / paused changes are pushed to the website via the sync outbox. Permission-gated: settings.access (Admin-only Settings tab; no separate Roles toggle).",
+    request: z.object({
+      enabled: z.boolean(),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), websiteSyncEnabled: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; websiteSyncEnabled: boolean }> {
+      await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
+      await writeSettings(ctx, [
+        { key: "website_sync_enabled", value: args.enabled ? "true" : "false" },
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true as const, websiteSyncEnabled: await isWebsiteSyncEnabled(ctx) };
+    },
+  }),
+
+  updateWebsiteSyncUrl: defineAction({
+    description:
+      "Saves the website sync target base URL (Settings → Website ချိတ်ဆက်မှု, Phase 2): stored in app_settings as website_sync_url; empty means not configured (sync attempts log 'not configured' and send nothing). the server env WEBSITE_SYNC_URL overrides this field when set. The sync secret is never stored here — it comes from the server env WEBSITE_SYNC_SECRET only. Permission-gated: settings.access.",
+    request: z.object({
+      websiteSyncUrl: z.string().trim().max(500),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), websiteSyncUrl: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; websiteSyncUrl: string }> {
+      await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
+      const url = args.websiteSyncUrl.replace(/\/+$/, "");
+      if (url && !/^https?:\/\//i.test(url))
+        throw new Error("Website URL က http:// သို့မဟုတ် https:// နဲ့ စရပါမယ်");
+      await writeSettings(ctx, [{ key: "website_sync_url", value: url }]);
+      ctx.invalidateQueries();
+      return { ok: true as const, websiteSyncUrl: url };
+    },
+  }),
+
+  syncWebsiteNow: defineAction({
+    description:
+      "Manual full re-sync (Settings → Website ချိတ်ဆက်မှု → Sync now, Phase 2): queues EVERY product-option SKU (retail price, Retail-location in_stock, paused — never sale_price) into the sync outbox and sends immediately, also retrying anything already waiting. When the master switch is OFF nothing is enqueued or sent and enabled comes back false. Permission-gated: settings.access.",
+    privileged: [websiteSyncContracts.pushWebsiteSync],
+    request: z.object({ viewerAuth }),
+    response: z.object({
+      ok: z.literal(true),
+      enabled: z.boolean(),
+      queued: z.number(),
+      attempted: z.number(),
+      updated: z.number(),
+      skipped: z.number(),
+      failed: z.number(),
+      pending: z.number(),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
+      if (!(await isWebsiteSyncEnabled(ctx)))
+        return {
+          ok: true as const,
+          enabled: false,
+          queued: 0,
+          attempted: 0,
+          updated: 0,
+          skipped: 0,
+          failed: 0,
+          pending: 0,
+        };
+      const queued = await enqueueWebsiteSync(ctx, null);
+      const flushed = await flushWebsiteSync(ctx);
+      const db = ctx.db<typeof schema>();
+      const waiting = await db
+        .select({ c: sql<number>`count(*)` })
+        .from(schema.websiteSyncOutbox)
+        .where(inArray(schema.websiteSyncOutbox.status, ["pending", "failed"]));
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        enabled: true,
+        queued,
+        attempted: flushed.attempted,
+        updated: flushed.updated,
+        skipped: flushed.skipped,
+        failed: flushed.failed,
+        pending: waiting[0]?.c ?? 0,
+      };
+    },
+  }),
+
+  listWebsiteSyncLog: defineAction({
+    description:
+      "Latest 50 website sync log entries (Settings → Website ချိတ်ဆက်မှု, Phase 2): per SKU what was sent (price / in_stock / paused), when, and the result — updated, skipped (website has no such SKU; nothing is auto-created in POS), or failed with the website response / error. Also returns how many SKUs are still waiting in the outbox. Permission-gated: settings.access.",
+    request: z.object({ viewerAuth }),
+    response: z.object({
+      pendingCount: z.number(),
+      entries: z.array(
+        z.object({
+          id: z.number(),
+          sku: z.string(),
+          price: z.number().nullable(),
+          inStock: z.boolean().nullable(),
+          paused: z.boolean().nullable(),
+          result: z.string(),
+          response: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.websiteSyncLog)
+        .orderBy(desc(schema.websiteSyncLog.id))
+        .limit(50);
+      const waiting = await db
+        .select({ c: sql<number>`count(*)` })
+        .from(schema.websiteSyncOutbox)
+        .where(inArray(schema.websiteSyncOutbox.status, ["pending", "failed"]));
+      return {
+        pendingCount: waiting[0]?.c ?? 0,
+        entries: rows.map((r) => {
+          let price: number | null = null;
+          let inStock: boolean | null = null;
+          let paused: boolean | null = null;
+          try {
+            const parsed = JSON.parse(r.payload) as {
+              price?: unknown;
+              in_stock?: unknown;
+              paused?: unknown;
+            };
+            if (typeof parsed.price === "number") price = parsed.price;
+            if (typeof parsed.in_stock === "boolean")
+              inStock = parsed.in_stock;
+            if (typeof parsed.paused === "boolean") paused = parsed.paused;
+          } catch {
+            // Corrupt payload — show the row without the figures.
+          }
+          return {
+            id: r.id,
+            sku: r.sku,
+            price,
+            inStock,
+            paused,
+            result: r.result,
+            response: r.response,
+            createdAt: r.createdAt.toISOString(),
+          };
+        }),
+      };
     },
   }),
 
@@ -9862,6 +10958,7 @@ export const Actions = {
           note: z.string(),
           paidAt: z.string(),
           purchaseReference: z.string().nullable(),
+          imageUrl: z.string().nullable(),
         }),
       ),
     }),
@@ -9954,6 +11051,7 @@ export const Actions = {
           paidAt: p.paidAt.toISOString(),
           paidMs: p.paidAt.getTime(),
           purchaseReference: null as string | null,
+          imageBlobKey: p.imageBlobKey,
         })),
         ...purPayRows.map(({ p, pur }) => ({
           id: p.id,
@@ -9963,34 +11061,42 @@ export const Actions = {
           paidAt: p.paidAt.toISOString(),
           paidMs: p.paidAt.getTime(),
           purchaseReference: purchaseRefNo(pur.id, pur.createdAt),
+          imageBlobKey: p.imageBlobKey,
         })),
       ].sort((a, b) => b.paidMs - a.paidMs || b.id - a.id);
       return {
         supplier,
         purchases,
         productsSupplied: [...prodMap.values()].sort((a, b) => b.totalCost - a.totalCost),
-        payments: mergedPayments.map(({ paidMs: _paidMs, ...p }) => p),
+        payments: await Promise.all(
+          mergedPayments.map(async ({ paidMs: _paidMs, imageBlobKey, ...p }) => ({
+            ...p,
+            imageUrl: await paymentImageUrl(ctx, imageBlobKey),
+          })),
+        ),
       };
     },
   }),
 
   recordSupplierPayment: defineAction({
     description:
-      "Records a payment made to a supplier (Pay Due): amount, method (cash / KBZPay / CB Pay / AYA Pay / bank) and the date paid. The payment ALLOCATES oldest-due first: the opening balance's unpaid remainder is covered first (that portion stays a supplier-level payment), then each portion becomes a per-purchase payment on the oldest purchase still due (so that purchase's own Paid/Due status moves too), and any remainder stays supplier-level as advance. Returns the first recorded payment's id plus the supplier's new due / advance. Permission-gated like the other payment actions: the login in viewerAuth must hold the suppliers.pay permission (the Admin role always does).",
+      "Records a payment made to a supplier (Pay Due): amount, method (a code from the Settings → Payment Methods registry), the date paid and an optional payment screenshot / receipt photo (image, JPEG/PNG — the same blob key rides on every allocated row, so it shows in each purchase's View Payments too). The payment ALLOCATES oldest-due first: the opening balance's unpaid remainder is covered first (that portion stays a supplier-level payment), then each portion becomes a per-purchase payment on the oldest purchase still due (so that purchase's own Paid/Due status moves too), and any remainder stays supplier-level as advance. Returns the first recorded payment's id plus the supplier's new due / advance. Permission-gated like the other payment actions: the login in viewerAuth must hold the suppliers.pay permission (the Admin role always does).",
     request: z.object({
       supplierId: z.number().int().positive(),
       amount: z.number().int().positive().max(1000000000),
-      method: z.enum(["cash", "kbzpay", "cbpay", "ayapay", "bank"]).default("cash"),
+      method: paymentMethod.default("cash"),
       note: z.string().trim().max(500).default(""),
       paidAt: z
         .string()
         .regex(/^\d{4}-\d{2}-\d{2}$/)
         .optional(),
+      image: paymentImage,
       viewerAuth,
     }),
     response: z.object({ id: z.number(), due: z.number(), advance: z.number() }),
     async handler(ctx, args) {
       await requirePermission(ctx, args.viewerAuth, "suppliers.pay", "Supplier ငွေပေးခွင့်");
+      await requirePaymentMethod(ctx, args.method);
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -10000,6 +11106,7 @@ export const Actions = {
       const s = rows[0];
       if (!s) throw new Error("Supplier မတွေ့ပါ");
       const paidAt = args.paidAt ? new Date(`${args.paidAt}T12:00:00`) : new Date();
+      const imageBlobKey = await storePaymentImage(ctx, "supplier", args.image);
       let remaining = args.amount;
 
       // 1) Opening balance first — its unpaid part is whatever the
@@ -10049,6 +11156,7 @@ export const Actions = {
             amount: supplierPortion,
             method: args.method,
             note: args.note,
+            imageBlobKey,
             paidAt,
           })
           .returning({ id: schema.supplierPayments.id });
@@ -10063,6 +11171,7 @@ export const Actions = {
             amount: a.amount,
             method: args.method,
             note: args.note,
+            imageBlobKey,
             referenceNo,
             paidAt,
           })

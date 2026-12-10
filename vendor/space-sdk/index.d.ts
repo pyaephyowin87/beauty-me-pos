@@ -48,8 +48,99 @@ export interface BlobClient {
   list(prefix?: string): Promise<BlobMetadata[]>;
 }
 
+// --- Privileged functions (mirrors the real SDK's server-contract) ---
+// Descriptors are the portable contract action code imports (via the
+// generated @space/privileged module) and passes to
+// ctx.executePrivileged(...); the host-capable implementations live in
+// server/src/privileged.ts, which production/server.ts dispatches to
+// directly (in the demo the runtime runs them in a separate bundle).
+export declare const PRIVILEGED_CONTRACT_BRAND: "@hatch/space-sdk/privileged-contract/v1";
+
+export interface PrivilegedContract<
+  Name extends string = string,
+  Req extends z.ZodType = z.ZodType,
+  Res extends z.ZodType = z.ZodType,
+> {
+  readonly __brand: typeof PRIVILEGED_CONTRACT_BRAND;
+  readonly name: Name;
+  readonly request: Req;
+  readonly response: Res;
+  readonly capabilities?: readonly string[];
+  readonly timeoutMs?: number;
+}
+
+export type PrivilegedContractSpec<
+  Req extends z.ZodType = z.ZodType,
+  Res extends z.ZodType = z.ZodType,
+> = {
+  readonly request: Req;
+  readonly response: Res;
+  readonly capabilities?: readonly string[];
+  readonly timeoutMs?: number;
+};
+
+export type PrivilegedContractsFor<
+  Specs extends Record<string, PrivilegedContractSpec>,
+> = {
+  readonly [Name in keyof Specs & string]: PrivilegedContract<
+    Name,
+    Specs[Name]["request"],
+    Specs[Name]["response"]
+  >;
+};
+
+export type PrivilegedRequest<C extends PrivilegedContract> = z.infer<C["request"]>;
+export type PrivilegedResponse<C extends PrivilegedContract> = z.infer<C["response"]>;
+
+export interface PrivilegedExecutor {
+  executePrivileged<C extends PrivilegedContract>(
+    contract: C,
+    args: PrivilegedRequest<C>,
+  ): Promise<PrivilegedResponse<C>>;
+}
+
+export type PrivilegedTransport = <C extends PrivilegedContract>(
+  contract: C,
+  args: PrivilegedRequest<C>,
+) => Promise<unknown>;
+
+export declare const PRIVILEGED_HANDLERS_FORMAT: "hatch-space-privileged-handlers-v1";
+
+export type PrivilegedHandler<C extends PrivilegedContract = PrivilegedContract> = (
+  args: PrivilegedRequest<C>,
+) => Promise<PrivilegedResponse<C>> | PrivilegedResponse<C>;
+
+export type PrivilegedHandlersFor<Contracts extends Record<string, PrivilegedContract>> = {
+  readonly [Name in keyof Contracts]?: PrivilegedHandler<Contracts[Name]>;
+};
+
+export interface PrivilegedHandlerEntry<C extends PrivilegedContract = PrivilegedContract> {
+  readonly contract: C;
+  readonly handler: PrivilegedHandler<C>;
+}
+
+export interface PrivilegedHandlers {
+  readonly format: typeof PRIVILEGED_HANDLERS_FORMAT;
+  readonly entries: readonly PrivilegedHandlerEntry[];
+}
+
+export declare function definePrivilegedContracts<
+  const Specs extends Record<string, PrivilegedContractSpec>,
+>(specs: Specs): PrivilegedContractsFor<Specs>;
+
+export declare function definePrivilegedHandlers<
+  const Contracts extends Record<string, PrivilegedContract>,
+>(contracts: Contracts, handlers: PrivilegedHandlersFor<Contracts>): PrivilegedHandlers;
+
+export declare function isPrivilegedContract(value: unknown): value is PrivilegedContract;
+export declare function isPrivilegedHandlers(value: unknown): value is PrivilegedHandlers;
+export declare function createPrivilegedExecutor(
+  declared: readonly PrivilegedContract[] | undefined,
+  transport: PrivilegedTransport,
+): PrivilegedExecutor;
+
 /** Per-invocation context production/server.ts passes to every handler. */
-export interface Ctx {
+export interface Ctx extends PrivilegedExecutor {
   readonly slug: string;
   readonly invocationId: string;
   readonly spaceDir: string;
@@ -62,7 +153,6 @@ export interface Ctx {
   readonly agent: unknown;
   readonly inference: unknown;
   readonly tool: unknown;
-  executePrivileged(contract: unknown, args: unknown): Promise<unknown>;
 }
 
 export interface ActionDefinition<
@@ -73,6 +163,7 @@ export interface ActionDefinition<
   readonly request: Req;
   readonly response: Res;
   readonly description?: string;
+  readonly privileged?: readonly PrivilegedContract[];
   readonly handler: (ctx: Ctx, args: z.infer<Req>) => Promise<z.infer<Res>>;
 }
 
@@ -80,6 +171,7 @@ export declare function defineAction<Req extends z.ZodType, Res extends z.ZodTyp
   request: Req;
   response: Res;
   description?: string;
+  privileged?: readonly PrivilegedContract[];
   handler: (ctx: Ctx, args: z.infer<Req>) => Promise<z.infer<Res>>;
 }): ActionDefinition<Req, Res>;
 

@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -7,7 +7,7 @@ import { api } from "./api";
 import { useAuth } from "./auth";
 import { useLang } from "./i18n";
 import { useLocations, type BizLocation } from "./locations";
-import { ks, num } from "./lib";
+import { fmtDateTime, ks, num, type PaymentMethodEntry } from "./lib";
 import { DataTable, Td, Th } from "./DataTable";
 
 const FIELDS = actionFields<typeof Actions>();
@@ -21,9 +21,10 @@ const saveBtnCls =
   "rounded-lg bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-[var(--accent-ink)] disabled:opacity-50";
 
 /** Settings (Pyae, 2026-12-02 — Admin-only): Business Settings,
- * Business Locations, Shipping Methods, Messenger Pages (voucher
- * Source), Invoice Settings, Receipt
- * Printers. Tax Rates /
+ * Business Locations, Shipping Methods, Payment Methods, Messenger
+ * Pages (voucher Source), Invoice Settings, Receipt
+ * Printers, Website ချိတ်ဆက်မှု (website↔POS master switch,
+ * 2026-12-09 — OFF by default, switch only, no sync yet). Tax Rates /
  * Barcode Settings / Notification Templates / Payment Accounts are
  * deliberately NOT here (not used by this POS). Locations: four
  * seeded (Retail = Thuwana shop, Wholesale, Warehouse, MLM Warehouse
@@ -55,9 +56,11 @@ export function SettingsScreen() {
       <BusinessSection />
       <LocationsSection />
       <ShippingSection />
+      <PaymentMethodsSection />
       <MessengerPagesSection />
       <InvoiceSection />
       <PrintersSection />
+      <WebsiteSyncSection />
     </div>
   );
 }
@@ -611,6 +614,123 @@ function ShippingSection() {
   );
 }
 
+// ---------------- Payment Methods ----------------
+
+/** Payment Methods registry (Pyae, 2026-12-10): the methods staff pick
+ * from wherever money is recorded — Sell screen, Add payment (sale +
+ * purchase), supplier Pay Due, Expense. Add / rename / hide
+ * (ဖျောက်ထားတယ် — out of every picker, old records keep the
+ * label). The five built-ins (ငွေသား Cash / KBZPay / CB Pay / AYA Pay
+ * / Bank Transfer) can be renamed or hidden but never removed — the
+ * server enforces it; there is deliberately no delete, hiding is the
+ * removal. A new row is sent with an empty code and the server
+ * generates its stable code from the label. */
+function PaymentMethodsSection() {
+  const { paymentMethods } = useLocations();
+  const { viewerAuth } = useAuth();
+  const { t } = useLang();
+  const qc = useQueryClient();
+  const [methods, setMethods] = useState<PaymentMethodEntry[] | null>(null);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    if (methods === null) setMethods(paymentMethods.map((m) => ({ ...m })));
+  }, [paymentMethods, methods]);
+
+  const save = useMutation({
+    mutationFn: async (list: PaymentMethodEntry[]) =>
+      await api.updatePaymentMethods({ methods: list, viewerAuth }),
+    onSuccess: (res) => {
+      setError("");
+      setSaved(true);
+      // Adopt the server list — new rows now carry their generated code.
+      setMethods(res.paymentMethods.map((m) => ({ ...m })));
+      qc.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  if (methods === null) return null;
+
+  const patch = (i: number, next: Partial<PaymentMethodEntry>) => {
+    setMethods(methods.map((m, j) => (j === i ? { ...m, ...next } : m)));
+    setSaved(false);
+  };
+
+  return (
+    <section className={cardCls} aria-label={t("set.paymentMethods")}>
+      <h2 className="text-base font-extrabold text-[var(--text)]">{t("set.paymentMethods")}</h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">{t("set.paymentMethodsNote")}</p>
+      <DataTable ariaLabel={t("set.paymentMethods")} minWidth={520}>
+        <thead><tr><Th>{t("set.paymentMethods")}</Th><Th>Status</Th><Th>Action</Th></tr></thead>
+        <tbody>
+        {methods.map((m, i) => (
+          <tr key={m.code || `new-${i}`}>
+            <Td>
+              <input
+                {...FIELDS.updatePaymentMethods.methods.label}
+                value={m.label}
+                onChange={(e) => patch(i, { label: e.target.value })}
+                aria-label={`${t("set.paymentMethods")} ${i + 1}`}
+                className={inputCls}
+              />
+            </Td>
+            <Td>
+              {m.hidden ? (
+                <span className="whitespace-nowrap rounded-full bg-[var(--warn-bg)] px-2 py-0.5 text-xs font-bold text-[var(--warn)]">{t("set.paymentMethodHidden")}</span>
+              ) : (
+                <span className="text-[var(--dim)]">—</span>
+              )}
+            </Td>
+            <Td>
+              <button
+                type="button"
+                onClick={() => patch(i, { hidden: !m.hidden })}
+                aria-label={`${m.hidden ? t("set.paymentMethodShow") : t("set.paymentMethodHide")} — ${m.label || i + 1}`}
+                className="shrink-0 whitespace-nowrap rounded-lg bg-[var(--surface-alt)] px-3 py-2.5 text-sm font-bold text-[var(--text)]"
+              >
+                {m.hidden ? t("set.paymentMethodShow") : t("set.paymentMethodHide")}
+              </button>
+            </Td>
+          </tr>
+        ))}
+        </tbody>
+      </DataTable>
+      <button
+        type="button"
+        onClick={() => {
+          setMethods([...methods, { code: "", label: "", hidden: false }]);
+          setSaved(false);
+        }}
+        className="mt-3 rounded-lg bg-[var(--surface-alt)] px-4 py-2.5 text-sm font-bold text-[var(--text)]"
+      >
+        {t("set.paymentMethodAdd")}
+      </button>
+      <SectionError error={error} />
+      <div className="mt-4 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            const list = methods.map((m) => ({ ...m, label: m.label.trim() }));
+            if (list.some((m) => !m.label))
+              return setError(t("set.paymentMethodErrEmpty"));
+            if (!list.some((m) => !m.hidden))
+              return setError(t("set.paymentMethodErrVisible"));
+            setError("");
+            save.mutate(list);
+          }}
+          disabled={save.isPending}
+          className={saveBtnCls}
+        >
+          {save.isPending ? t("common.saving") : t("common.save")}
+        </button>
+        <SavedTick show={saved && !save.isPending} />
+      </div>
+    </section>
+  );
+}
+
 // ---------------- Messenger Pages ----------------
 
 /** Messenger Page list (Pyae, 2026-12-09): the Pages staff pick from
@@ -922,5 +1042,229 @@ function TestPrintModal({ onClose }: { onClose: () => void }) {
         </div>
       </div>
     </div>
+  );
+}
+
+// ---------------- Website ချိတ်ဆက်မှု ----------------
+
+/** Website↔POS connection (Pyae, 2026-12-09 — master switch step 1,
+ * Phase 2 product sync): ONE on/off switch, OFF by default, persisted
+ * server-side in app_settings (`website_sync_enabled`). When ON, POS
+ * pushes each product-option's retail price / Retail in-stock /
+ * paused state to the website (durable outbox + log server-side).
+ * Admin-only via the Settings tab itself (settings.access server-side;
+ * no separate Roles toggle). The sync secret is never entered or
+ * shown here — it lives in the server env only. */
+function WebsiteSyncSection() {
+  const { settings, websiteSyncEnabled } = useLocations();
+  const { viewerAuth } = useAuth();
+  const { t } = useLang();
+  const qc = useQueryClient();
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+  const [url, setUrl] = useState<string | null>(null);
+  const [syncResult, setSyncResult] = useState("");
+
+  const log = useQuery({
+    queryKey: ["websiteSyncLog"],
+    queryFn: () => api.listWebsiteSyncLog({ viewerAuth }),
+  });
+
+  const save = useMutation({
+    mutationFn: async (enabled: boolean) =>
+      await api.updateWebsiteSync({ enabled, viewerAuth }),
+    onSuccess: () => {
+      setError("");
+      setSaved(true);
+      qc.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  const saveUrl = useMutation({
+    mutationFn: async (websiteSyncUrl: string) =>
+      await api.updateWebsiteSyncUrl({ websiteSyncUrl, viewerAuth }),
+    onSuccess: () => {
+      setError("");
+      setSaved(true);
+      qc.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  const syncNow = useMutation({
+    mutationFn: async () => await api.syncWebsiteNow({ viewerAuth }),
+    onSuccess: (r) => {
+      setError("");
+      setSyncResult(
+        `${t("set.websiteSyncUpdated")} ${num(r.updated)} · ${t("set.websiteSyncSkipped")} ${num(r.skipped)} · ${t("set.websiteSyncFailed")} ${num(r.failed)} · ${t("set.websiteSyncPending")} ${num(r.pending)}`,
+      );
+      qc.invalidateQueries({ queryKey: ["websiteSyncLog"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  if (!settings) return null;
+  const urlValue = url ?? settings.websiteSyncUrl;
+  const resultLabel = (result: string) =>
+    result === "updated"
+      ? t("set.websiteSyncUpdated")
+      : result === "skipped"
+        ? t("set.websiteSyncSkipped")
+        : t("set.websiteSyncFailed");
+  const resultCls = (result: string) =>
+    result === "updated"
+      ? "bg-[var(--ok-bg)] text-[var(--ok)]"
+      : result === "skipped"
+        ? "bg-[var(--warn-bg)] text-[var(--warn)]"
+        : "bg-[var(--danger-bg)] text-[var(--danger)]";
+
+  return (
+    <section className={cardCls} aria-label={t("set.websiteSync")}>
+      <h2 className="text-base font-extrabold text-[var(--text)]">{t("set.websiteSync")}</h2>
+      <div className="mt-3 flex items-center justify-between gap-3">
+        <span className="text-sm font-semibold text-[var(--text)]">
+          {t("set.websiteSync")}
+          <span className="ml-2 text-[13px] font-bold text-[var(--dim)]">
+            {websiteSyncEnabled ? t("set.websiteSyncOn") : t("set.websiteSyncOff")}
+          </span>
+        </span>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={websiteSyncEnabled}
+          aria-label={t("set.websiteSync")}
+          disabled={save.isPending}
+          onClick={() => {
+            setSaved(false);
+            save.mutate(!websiteSyncEnabled);
+          }}
+          className={`relative h-8 w-14 shrink-0 rounded-full transition-colors disabled:opacity-50 ${
+            websiteSyncEnabled ? "bg-[var(--accent)]" : "bg-[var(--surface-alt)]"
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className={`absolute top-1 h-6 w-6 rounded-full bg-white shadow transition-all ${
+              websiteSyncEnabled ? "left-7" : "left-1"
+            }`}
+          />
+        </button>
+      </div>
+      <p className="mt-2 text-sm text-[var(--dim)]">{t("set.websiteSyncNote")}</p>
+
+      <div className="mt-4">
+        <label htmlFor="website-sync-url" className={labelCls}>
+          {t("set.websiteSyncUrl")}
+        </label>
+        <div className="mt-1 flex flex-wrap gap-2">
+          <input
+            {...FIELDS.updateWebsiteSyncUrl.websiteSyncUrl}
+            id="website-sync-url"
+            type="url"
+            inputMode="url"
+            value={urlValue}
+            onChange={(e) => setUrl(e.target.value)}
+            placeholder="https://www.beautyandmemm.com"
+            className={`${inputCls} min-w-0 flex-1`}
+          />
+          <button
+            type="button"
+            disabled={saveUrl.isPending}
+            onClick={() => {
+              setSaved(false);
+              saveUrl.mutate(urlValue.trim());
+            }}
+            className={saveBtnCls}
+          >
+            {t("common.save")}
+          </button>
+        </div>
+        <p className="mt-1 text-[13px] text-[var(--dim)]">
+          {settings.websiteSyncUrlFromEnv
+            ? t("set.websiteSyncUrlEnv")
+            : t("set.websiteSyncUrlNote")}
+        </p>
+      </div>
+
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          disabled={!websiteSyncEnabled || syncNow.isPending}
+          onClick={() => syncNow.mutate()}
+          className={saveBtnCls}
+        >
+          {t("set.websiteSyncNow")}
+        </button>
+        <span className="text-[13px] text-[var(--dim)]">
+          {t("set.websiteSyncNowNote")}
+        </span>
+      </div>
+      {syncResult && (
+        <p className="mt-2 text-sm font-semibold tabular-nums text-[var(--text)]">
+          {syncResult}
+        </p>
+      )}
+      {(log.data?.pendingCount ?? 0) > 0 && (
+        <p className="mt-2 text-sm font-semibold tabular-nums text-[var(--warn)]">
+          {t("set.websiteSyncPending")}: {num(log.data?.pendingCount ?? 0)}
+        </p>
+      )}
+
+      <h3 className="mt-5 text-sm font-extrabold text-[var(--text)]">
+        {t("set.websiteSyncLog")}
+      </h3>
+      {log.data && log.data.entries.length === 0 && (
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          {t("set.websiteSyncLogEmpty")}
+        </p>
+      )}
+      <ul className="mt-2 divide-y divide-[var(--border)]">
+        {(log.data?.entries ?? []).map((entry) => (
+          <li key={entry.id} className="py-2">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span
+                className={`rounded-full px-2 py-0.5 text-xs font-bold ${resultCls(entry.result)}`}
+              >
+                {resultLabel(entry.result)}
+              </span>
+              <span className="text-sm font-semibold text-[var(--text)]">
+                {entry.sku}
+              </span>
+              {entry.price !== null && (
+                <span className="text-[13px] tabular-nums text-[var(--dim)]">
+                  {ks(entry.price)}
+                </span>
+              )}
+              {entry.inStock !== null && (
+                <span className="text-[13px] text-[var(--dim)]">
+                  {entry.inStock
+                    ? t("set.websiteSyncInStock")
+                    : t("set.websiteSyncOutStock")}
+                </span>
+              )}
+              {entry.paused && (
+                <span className="text-[13px] font-semibold text-[var(--warn)]">
+                  {t("set.websiteSyncPaused")}
+                </span>
+              )}
+              <span className="ml-auto text-[13px] tabular-nums text-[var(--dim)]">
+                {fmtDateTime(entry.createdAt)}
+              </span>
+            </div>
+            {entry.result === "failed" && entry.response && (
+              <p className="mt-0.5 break-words text-[13px] text-[var(--danger)]">
+                {entry.response}
+              </p>
+            )}
+          </li>
+        ))}
+      </ul>
+
+      <SectionError error={error} />
+      <div className="mt-3">
+        <SavedTick show={saved && !save.isPending && !saveUrl.isPending} />
+      </div>
+    </section>
   );
 }

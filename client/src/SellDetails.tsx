@@ -6,7 +6,6 @@ fmtDateTime,
 ks,
 loadTransferBy,
 num,
-PAYMENT_LABELS,
 saveTransferBy,
 } from "./lib";
 import { useLocations } from "./locations";
@@ -22,8 +21,6 @@ type PaymentRecord,
 import { useAuth } from "./auth";
 import { sourceLabel } from "./SourceFields";
 import { DataTable, Td, Th } from "./DataTable";
-
-type PayMethod = "cash" | "kbzpay" | "cbpay" | "ayapay" | "bank";
 
 /** 3-state payment status labels (UltimatePOS-style, as in the sample's
  * Activities log: Due → Partial → Paid). */
@@ -89,7 +86,7 @@ export function SellDetailsModal({
   onEdit?: (saleId: number) => void;
 }) {
   const queryClient = useQueryClient();
-  const { settings, label, layoutFor } = useLocations();
+  const { settings, label, layoutFor, visiblePaymentMethods, paymentLabel } = useLocations();
   const { can, viewerAuth } = useAuth();
   const canEditSale = can("sell.edit");
   /** Adding / editing / deleting a payment needs the sell.payment
@@ -121,9 +118,19 @@ export function SellDetailsModal({
       return await api.addSalePayment({
         saleId,
         amount: v.amount,
-        method: v.method as PayMethod,
+        method: v.method,
         note: v.note,
         paidAt: v.paidAt || undefined,
+        image: v.image,
+        // Split transfer: every entered line in one save (server
+        // checks the lines' total against the remaining due).
+        lines: v.lines?.map((l) => ({
+          amount: l.amount,
+          method: l.method,
+          note: l.note,
+          paidAt: l.paidAt || undefined,
+          image: l.image,
+        })),
         byWhom: v.byWhom,
         viewerAuth,
       });
@@ -137,9 +144,11 @@ export function SellDetailsModal({
       return await api.updateSalePayment({
         paymentId: v.paymentId,
         amount: v.amount,
-        method: v.method as PayMethod,
+        method: v.method,
         note: v.note,
         paidAt: v.paidAt || undefined,
+        image: v.image,
+        removeImage: v.removeImage,
         byWhom: v.byWhom,
         viewerAuth,
       });
@@ -418,7 +427,7 @@ export function SellDetailsModal({
                       </p>
                     </div>
                     <p className="text-[13px] text-[var(--dim)]">
-                      {PAYMENT_LABELS[s.paymentMethod] ?? s.paymentMethod} ·
+                      {paymentLabel(s.paymentMethod)} ·
                       ရောင်းချိန်မှာ ပေးပြီး
                     </p>
                   </div>
@@ -622,7 +631,7 @@ export function SellDetailsModal({
               form.mode === "add"
                 ? {
                     amount: s.dueAmount,
-                    method: "cash",
+                    method: visiblePaymentMethods[0]?.code ?? "cash",
                     note: "",
                     paidAt: todayPaidAt(),
                     byWhom: loadTransferBy(),
@@ -633,12 +642,14 @@ export function SellDetailsModal({
                     note: form.payment.note,
                     paidAt: form.payment.paidAt.slice(0, 10),
                     byWhom: loadTransferBy(),
+                    imageUrl: form.payment.imageUrl,
                   }
             }
             maxAmount={
               form.mode === "add" ? s.dueAmount : s.dueAmount + form.payment.amount
             }
             showBy
+            allowMultiple={form.mode === "add"}
             error={formError}
             pending={addMut.isPending || editMut.isPending}
             onSubmit={(v) =>

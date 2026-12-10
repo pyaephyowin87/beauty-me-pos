@@ -729,6 +729,10 @@ export function StockScreen({
 
   const [locFilter, setLocFilter] = useState<LocFilter>("all");
   const [filter, setFilter] = useState("");
+  // Expiry filter (Pyae, 2026-12-10): သက်တမ်းနီးနေတာ = a batch expiring
+  // within 90 days (same window as the alerts above the table),
+  // သက်တမ်းကုန်ပြီးသား = a batch already past expiry.
+  const [expiryFilter, setExpiryFilter] = useState<"all" | "soon" | "expired">("all");
   // Stock list expansion: one row open at a time, showing either its
   // batch detail (View) or its recent movement history (မှတ်တမ်း).
   const [expandedStock, setExpandedStock] = useState<{
@@ -1399,14 +1403,35 @@ export function StockScreen({
       }
     }
     const q = filter.trim().toLowerCase();
-    return [...byOption.values()].filter(
-      (r) =>
+    return [...byOption.values()].filter((r) => {
+      // Location tabs filter the rows too (Pyae, 2026-12-10 — before
+      // this they only switched the stock-value figure): a row shows
+      // under a location only when that location holds some of it.
+      if (locFilter !== "all" && (r.perLoc[locFilter] ?? 0) <= 0) return false;
+      if (expiryFilter !== "all") {
+        // Judge expiry on the batches in scope: the selected
+        // location's batches, or every location's under အားလုံး. Any
+        // matching batch keeps the row (a row can hold both an
+        // expired batch and a soon-to-expire one).
+        const batches =
+          locFilter === "all"
+            ? r.byLoc.flatMap((g) => g.batches)
+            : (r.byLoc.find((g) => g.location === locFilter)?.batches ?? []);
+        const hit = batches.some((b) =>
+          expiryFilter === "expired"
+            ? b.daysToExpiry !== null && b.daysToExpiry < 0
+            : b.daysToExpiry !== null && b.daysToExpiry >= 0 && b.daysToExpiry <= 90,
+        );
+        if (!hit) return false;
+      }
+      return (
         !q ||
         r.productName.toLowerCase().includes(q) ||
         r.optionName.toLowerCase().includes(q) ||
-        r.sku.toLowerCase().includes(q),
-    );
-  }, [stock.data, flat, filter, stockLocs]);
+        r.sku.toLowerCase().includes(q)
+      );
+    });
+  }, [stock.data, flat, filter, stockLocs, locFilter, expiryFilter]);
 
   function toggleStockExpand(optionId: number, mode: "batches" | "history") {
     setExpandedStock((prev) =>
@@ -1578,14 +1603,27 @@ export function StockScreen({
         </p>
       )}
 
-      <div className="mt-2.5">
+      <div className="mt-2.5 flex flex-wrap gap-2">
         <input
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           placeholder="Stock ရှာပါ…"
           aria-label="Stock ရှာရန်"
-          className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)] outline-none focus:border-[var(--accent)]"
+          className="min-w-[160px] flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)] outline-none focus:border-[var(--accent)]"
         />
+        {/* Expiry filter — plain dropdown above the table, like the
+            Sales date filter (Pyae, 2026-12-10). Location filtering
+            is the tab row above. */}
+        <select
+          value={expiryFilter}
+          onChange={(e) => setExpiryFilter(e.target.value as "all" | "soon" | "expired")}
+          aria-label="Expiry filter"
+          className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
+        >
+          <option value="all">Expiry အားလုံး</option>
+          <option value="soon">သက်တမ်းနီးနေတာ</option>
+          <option value="expired">သက်တမ်းကုန်ပြီးသား</option>
+        </select>
       </div>
 
       {/* Stock list — table (Pyae, 2026-12-09), ONE row per product
@@ -1599,7 +1637,9 @@ export function StockScreen({
         <p className="py-10 text-center text-[var(--dim)]">
           {filter.trim()
             ? `«${filter.trim()}» နဲ့ ကိုက်တဲ့ ပစ္စည်း မတွေ့ပါ`
-            : "Stock မရှိသေးပါ — Purchase tab မှာ «Add Purchase» နဲ့ စသွင်းပါ"}
+            : locFilter !== "all" || expiryFilter !== "all"
+              ? "ဒီ filter နဲ့ ကိုက်တဲ့ ပစ္စည်း မတွေ့ပါ"
+              : "Stock မရှိသေးပါ — Purchase tab မှာ «Add Purchase» နဲ့ စသွင်းပါ"}
         </p>
       )}
       {stockRows.length > 0 && (

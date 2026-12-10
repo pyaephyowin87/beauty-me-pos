@@ -6,11 +6,11 @@ import { api } from "./api";
 import { useAuth } from "./auth";
 import { useLocations } from "./locations";
 import {
-  ShippingFields,
-  SHIPPING_OTHER,
-  isCollection,
-  resolveShippingDetails,
-  seedShippingChoice,
+ShippingFields,
+SHIPPING_OTHER,
+isCollection,
+resolveShippingDetails,
+seedShippingChoice,
 } from "./ShippingFields";
 import { SourceFields, type SourceChannel } from "./SourceFields";
 import { discountPctLabel, type DiscountType } from "./Receipt";

@@ -9,7 +9,6 @@ fmtDateTime,
 fmtDay,
 ks,
 num,
-PAYMENT_LABELS,
 todayStr,
 type SaleLocation,
 } from "./lib";
@@ -765,6 +764,7 @@ function ProfitLossReport({ r }: { r: ReportData }) {
 }
 
 function MethodSummary({ rows }: { rows: { method: string; amount: number; count: number }[] }) {
+  const { paymentLabel } = useLocations();
   if (rows.length === 0) return null;
   return (
     <DataTable ariaLabel="Payment Method Summary" minWidth={420}>
@@ -778,7 +778,7 @@ function MethodSummary({ rows }: { rows: { method: string; amount: number; count
       <tbody>
         {rows.map((m) => (
           <tr key={m.method}>
-            <Td>{PAYMENT_LABELS[m.method] ?? m.method}</Td>
+            <Td>{paymentLabel(m.method)}</Td>
             <Td numeric>{num(m.count)} ကြိမ်</Td>
             <Td numeric className="font-bold">{ks(m.amount)}</Td>
           </tr>
@@ -789,7 +789,7 @@ function MethodSummary({ rows }: { rows: { method: string; amount: number; count
 }
 
 export function ReportsScreen() {
-  const { saleLocs, label: locLabel } = useLocations();
+  const { saleLocs, label: locLabel, paymentLabel } = useLocations();
   const { viewerAuth, isAdmin, can } = useAuth();
   const { t, lang } = useLang();
   // Same standard Date Range filter as every list (default: Today).
@@ -1095,7 +1095,7 @@ export function ReportsScreen() {
                   </DataTable>
                 </>
               )}
-              {r.byPayment.filter((p) => match(PAYMENT_LABELS[p.method] ?? p.method, p.method)).length > 0 && (
+              {r.byPayment.filter((p) => match(paymentLabel(p.method), p.method)).length > 0 && (
                 <>
                   <ExportButtons
                     data={{
@@ -1103,8 +1103,8 @@ export function ReportsScreen() {
                       filename: "sales-by-payment-method",
                       headers: ["Payment Method", "Sales"],
                       rows: r.byPayment
-                        .filter((p) => match(PAYMENT_LABELS[p.method] ?? p.method, p.method))
-                        .map((p) => [PAYMENT_LABELS[p.method] ?? p.method, p.revenue]),
+                        .filter((p) => match(paymentLabel(p.method), p.method))
+                        .map((p) => [paymentLabel(p.method), p.revenue]),
                     }}
                   />
                   <DataTable ariaLabel="Sales by Payment Method" minWidth={460}>
@@ -1116,10 +1116,10 @@ export function ReportsScreen() {
                     </thead>
                     <tbody>
                       {r.byPayment
-                        .filter((p) => match(PAYMENT_LABELS[p.method] ?? p.method, p.method))
+                        .filter((p) => match(paymentLabel(p.method), p.method))
                         .map((p) => (
                           <tr key={p.method}>
-                            <Td>{PAYMENT_LABELS[p.method] ?? p.method}</Td>
+                            <Td>{paymentLabel(p.method)}</Td>
                             <Td numeric className="font-bold">{ks(p.revenue)}</Td>
                           </tr>
                         ))}
@@ -1643,7 +1643,7 @@ export function ReportsScreen() {
                       p.party,
                       p.purchaseRef,
                       p.referenceNo,
-                      PAYMENT_LABELS[p.method] ?? p.method,
+                      paymentLabel(p.method),
                       p.note,
                       fmtDateTime(p.paidAt),
                     ),
@@ -1661,7 +1661,7 @@ export function ReportsScreen() {
                             p.party || "Supplier",
                             p.purchaseRef ?? "",
                             p.referenceNo,
-                            PAYMENT_LABELS[p.method] ?? p.method,
+                            paymentLabel(p.method),
                             p.amount,
                             p.note,
                           ]),
@@ -1687,7 +1687,7 @@ export function ReportsScreen() {
                               <Td className="whitespace-nowrap">{p.purchaseRef || "—"}</Td>
                               <Td className="whitespace-nowrap tabular-nums">{p.referenceNo || "—"}</Td>
                               <Td className="whitespace-nowrap">
-                                {PAYMENT_LABELS[p.method] ?? p.method}
+                                {paymentLabel(p.method)}
                                 {p.kind === "supplier" && (
                                   <span className="block text-xs text-[var(--dim)]">Supplier payment</span>
                                 )}
@@ -1739,7 +1739,7 @@ export function ReportsScreen() {
                       p.voucherNo,
                       p.referenceNo,
                       p.customerName,
-                      PAYMENT_LABELS[p.method] ?? p.method,
+                      paymentLabel(p.method),
                       p.note,
                       fmtDateTime(p.paidAt),
                     ),
@@ -1757,7 +1757,7 @@ export function ReportsScreen() {
                             p.voucherNo,
                             p.customerName,
                             p.referenceNo,
-                            PAYMENT_LABELS[p.method] ?? p.method,
+                            paymentLabel(p.method),
                             p.amount,
                             p.note,
                           ]),
@@ -1782,7 +1782,7 @@ export function ReportsScreen() {
                               <Td className="whitespace-nowrap font-semibold">{p.voucherNo || "—"}</Td>
                               <Td className="min-w-40">{p.customerName || "—"}</Td>
                               <Td className="whitespace-nowrap tabular-nums">{p.referenceNo || "—"}</Td>
-                              <Td className="whitespace-nowrap">{PAYMENT_LABELS[p.method] ?? p.method}</Td>
+                              <Td className="whitespace-nowrap">{paymentLabel(p.method)}</Td>
                               <Td numeric className="font-bold">{ks(p.amount)}</Td>
                               <Td className="min-w-36 text-[13px] text-[var(--dim)]">{p.note || "—"}</Td>
                             </tr>
@@ -2021,7 +2021,7 @@ export function ReportsScreen() {
                     match(
                       EXPENSE_LABELS[e.category] ?? e.category,
                       e.transferRef,
-                      PAYMENT_LABELS[e.method] ?? e.method,
+                      paymentLabel(e.method),
                       e.note,
                       fmtDate(e.date),
                     ),
@@ -2038,7 +2038,7 @@ export function ReportsScreen() {
                             fmtDate(e.date),
                             EXPENSE_LABELS[e.category] ?? e.category,
                             e.transferRef ?? "",
-                            PAYMENT_LABELS[e.method] ?? e.method,
+                            paymentLabel(e.method),
                             e.amount,
                             e.note,
                           ]),
@@ -2063,7 +2063,7 @@ export function ReportsScreen() {
                                 {EXPENSE_LABELS[e.category] ?? e.category}
                               </Td>
                               <Td className="whitespace-nowrap">{e.transferRef || "—"}</Td>
-                              <Td className="whitespace-nowrap">{PAYMENT_LABELS[e.method] ?? e.method}</Td>
+                              <Td className="whitespace-nowrap">{paymentLabel(e.method)}</Td>
                               <Td numeric className="font-bold">{ks(e.amount)}</Td>
                               <Td className="min-w-36 text-[13px] text-[var(--dim)]">{e.note || "—"}</Td>
                             </tr>

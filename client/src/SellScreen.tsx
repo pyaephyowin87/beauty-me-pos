@@ -13,7 +13,6 @@ loadSaleLocation,
 loadTransferBy,
 normalizePhone,
 num,
-PAYMENT_LABELS,
 priceAtLoc,
 saveDraft,
 saveSaleLocation,
@@ -26,16 +25,18 @@ import { discountPctLabel, ReceiptModal } from "./Receipt";
 import { useAuth } from "./auth";
 import { useLocations } from "./locations";
 import {
-  ShippingFields,
-  SHIPPING_OTHER,
-  defaultShippingChoice,
-  isCollection,
-  resolveShippingDetails,
+ShippingFields,
+SHIPPING_OTHER,
+defaultShippingChoice,
+isCollection,
+resolveShippingDetails,
 } from "./ShippingFields";
 import { SourceFields, type SourceChannel } from "./SourceFields";
 
 const FIELDS = actionFields<typeof Actions>();
-const PAYMENTS = ["cash", "kbzpay", "cbpay", "ayapay", "bank", "credit"] as const;
+// Payment choices come from the Settings → Payment Methods registry
+// (visible methods) plus "credit" (အကြွေး), which is never a registry
+// entry.
 
 type DiscType = "fixed" | "percent";
 
@@ -141,7 +142,7 @@ export function SellScreen() {
   // Account / Stock Keeper logins cannot sell): the checkout button
   // disables with a note, and completeSale enforces the same gate.
   const canSell = can("sell.add");
-  const { saleLocs, label: locLabel, shippingMethods, messengerPages } = useLocations();
+  const { saleLocs, label: locLabel, shippingMethods, messengerPages, visiblePaymentMethods, paymentLabel } = useLocations();
   const catalog = useQuery({ queryKey: ["catalog"], queryFn: () => api.getCatalog({}) });
   const [location, setLocation] = useState<SaleLocation>(() => loadSaleLocation());
   const [brand, setBrand] = useState<string>("all");
@@ -218,7 +219,17 @@ export function SellScreen() {
   const shippingDetails = resolveShippingDetails(shippingChoice, shippingOther);
   const shippingFeeMmk =
     isCollection(shippingDetails) || shippingFee === "" ? 0 : shippingFee;
-  const [payment, setPayment] = useState<(typeof PAYMENTS)[number]>("cash");
+  const [payment, setPayment] = useState<string>("cash");
+  // If Settings hid the chosen method, fall back to the first visible
+  // one instead of selling with a vanished value ("credit" stays).
+  useEffect(() => {
+    if (
+      payment !== "credit" &&
+      visiblePaymentMethods.length > 0 &&
+      !visiblePaymentMethods.some((m) => m.code === payment)
+    )
+      setPayment(visiblePaymentMethods[0]?.code ?? "cash");
+  }, [visiblePaymentMethods, payment]);
   const [amountPaid, setAmountPaid] = useState<number | "">("");
   const [error, setError] = useState("");
   const [receiptSaleId, setReceiptSaleId] = useState<number | null>(null);
@@ -890,7 +901,7 @@ export function SellScreen() {
           </div>
 
           <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="ငွေပေးချေနည်း">
-            {PAYMENTS.map((p) => (
+            {[...visiblePaymentMethods.map((m) => m.code), "credit"].map((p) => (
               <button
                 key={p}
                 type="button"
@@ -902,7 +913,7 @@ export function SellScreen() {
                     : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
                 }`}
               >
-                {PAYMENT_LABELS[p]}
+                {paymentLabel(p)}
               </button>
             ))}
           </div>

@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
-import { fmtDateTime, ks, num, PAYMENT_LABELS } from "./lib";
+import { fmtDateTime, ks, num } from "./lib";
 import { useLocations } from "./locations";
 import { sourceLabel } from "./SourceFields";
 
@@ -118,7 +118,7 @@ type SaleData = ApiResponse<typeof api, "getSale">["sale"];
  * percent shows the entered %, fixed shows no % (legacy vouchers
  * keep the back-computed % they always showed here). */
 function A5VoucherSheet({ sale: s }: { sale: SaleData }) {
-  const { settings, label } = useLocations();
+  const { settings, label, paymentLabel } = useLocations();
   return (
     <div className="receipt-sheet paper-a5 mx-auto w-full max-w-[560px] bg-white p-5 text-black shadow-none sm:p-6">
       <div className="flex items-start justify-between gap-4">
@@ -238,7 +238,7 @@ function A5VoucherSheet({ sale: s }: { sale: SaleData }) {
             </div>
           )}
           <div className="flex justify-between">
-            <span>{PAYMENT_LABELS[s.paymentMethod] ?? s.paymentMethod}</span>
+            <span>{paymentLabel(s.paymentMethod)}</span>
             <span className="tabular-nums">{num(s.amountPaid)}</span>
           </div>
           <div className="flex justify-between">
@@ -273,7 +273,7 @@ function A5VoucherSheet({ sale: s }: { sale: SaleData }) {
  * papers (percent shows its %, fixed none, per-line discounts
  * included); legacy vouchers keep their old display. */
 export function ReceiptView({ saleId }: { saleId: number }) {
-  const { settings, label, layoutFor } = useLocations();
+  const { settings, label, layoutFor, paymentLabel } = useLocations();
   const q = useQuery({
     queryKey: ["sale", saleId],
     queryFn: () => api.getSale({ saleId }),
@@ -395,7 +395,7 @@ export function ReceiptView({ saleId }: { saleId: number }) {
           </div>
         )}
         <div className="flex justify-between">
-          <span>{PAYMENT_LABELS[s.paymentMethod] ?? s.paymentMethod}</span>
+          <span>{paymentLabel(s.paymentMethod)}</span>
           <span>{num(s.amountPaid)}</span>
         </div>
         <div className="flex justify-between">

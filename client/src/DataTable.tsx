@@ -10,7 +10,8 @@
 // columns are only built when the server sent them to this login),
 // so it carries no Roles permission toggle of its own.
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { num, todayStr } from "./lib";
 import { useLang } from "./i18n";
 
@@ -199,13 +200,31 @@ export type RowAction = {
   disabled?: boolean;
 };
 
+type MenuPos = {
+  left: number;
+  top: number;
+  width: number;
+  maxHeight: number;
+  /** False until the real menu height is measured and the final
+   * top/maxHeight are set — the menu stays invisible meanwhile so
+   * it never flashes in the wrong place. */
+  ready: boolean;
+};
+
 /** One "Actions ▾" dropdown per table row (Pyae, 2026-12-09 — the
  * UltimatePOS All sales pattern): every action the row used to show
  * as stacked buttons lives in this menu, so rows stay single-height.
- * The menu is fixed-positioned from the button's rect so the table's
- * horizontal scroll box can't clip it, clamped inside the viewport
- * on the phone, and closes on an outside tap, Escape, scroll or
- * resize. */
+ *
+ * Placement (Pyae, 2026-12-10 — List Purchase first row: the top
+ * item "View" was clipped away and untappable): the menu's real
+ * height is measured after it mounts, then it opens downward when
+ * it fits below the button, upward when it only fits above, and
+ * toward whichever side has more room when it fits neither way —
+ * capped to that room with internal scrolling, and always clamped
+ * fully inside the viewport. The menu is portalled to <body> and
+ * fixed-positioned from the button's rect, so the table's scroll
+ * box can never clip it. Closes on an outside tap, Escape, page
+ * scroll (not the menu's own scroll) or resize. */
 export function ActionsMenu({
   ariaLabel,
   items,
@@ -215,15 +234,13 @@ export function ActionsMenu({
 }) {
   const actions = items.filter((i): i is RowAction => Boolean(i));
   const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState<{ left: number; top?: number; bottom?: number }>({
-    left: 8,
-  });
+  const [pos, setPos] = useState<MenuPos | null>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const anchorRef = useRef<DOMRect | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    const close = () => setOpen(false);
     const onPointer = (e: PointerEvent) => {
       const target = e.target as Node;
       if (btnRef.current?.contains(target) || menuRef.current?.contains(target)) return;
@@ -232,17 +249,64 @@ export function ActionsMenu({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
     };
+    const onScroll = (e: Event) => {
+      // Scrolling inside a tall menu is fine; any other scroll
+      // (page, table box) moves the button away from the menu.
+      const target = e.target as Node | null;
+      if (target && menuRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const close = () => setOpen(false);
     document.addEventListener("pointerdown", onPointer);
     document.addEventListener("keydown", onKey);
-    window.addEventListener("scroll", close, true);
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", close);
     return () => {
       document.removeEventListener("pointerdown", onPointer);
       document.removeEventListener("keydown", onKey);
-      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", close);
     };
   }, [open]);
+
+  // Measure the mounted menu and settle its final position before
+  // paint: direction by real available space, height capped to
+  // that space (the menu scrolls internally past it), top clamped
+  // so no item ever sits outside the viewport.
+  useLayoutEffect(() => {
+    if (!open) return;
+    const menu = menuRef.current;
+    const rect = anchorRef.current;
+    if (!menu || !rect) return;
+    const margin = 8;
+    const gap = 4;
+    const vv = window.visualViewport;
+    const viewTop = vv?.offsetTop ?? 0;
+    const viewBottom = viewTop + (vv?.height ?? window.innerHeight);
+    // scrollHeight is the full content height (padding included)
+    // even when maxHeight caps the box; add the border back.
+    const fullHeight = menu.scrollHeight + (menu.offsetHeight - menu.clientHeight);
+    const spaceBelow = viewBottom - margin - (rect.bottom + gap);
+    const spaceAbove = rect.top - gap - (viewTop + margin);
+    let top: number;
+    let maxHeight: number;
+    if (fullHeight <= spaceBelow) {
+      top = rect.bottom + gap;
+      maxHeight = fullHeight;
+    } else if (fullHeight <= spaceAbove) {
+      top = rect.top - gap - fullHeight;
+      maxHeight = fullHeight;
+    } else if (spaceBelow >= spaceAbove) {
+      top = rect.bottom + gap;
+      maxHeight = Math.max(0, spaceBelow);
+    } else {
+      maxHeight = Math.max(0, spaceAbove);
+      top = rect.top - gap - maxHeight;
+    }
+    maxHeight = Math.min(maxHeight, viewBottom - viewTop - margin * 2);
+    top = Math.max(viewTop + margin, Math.min(top, viewBottom - margin - maxHeight));
+    setPos((prev) => (prev ? { ...prev, top, maxHeight, ready: true } : prev));
+  }, [open, actions.length]);
 
   if (actions.length === 0) return null;
 
@@ -252,20 +316,18 @@ export function ActionsMenu({
       return;
     }
     const rect = btnRef.current?.getBoundingClientRect();
-    if (rect) {
-      const menuWidth = 224;
-      const left = Math.max(
-        8,
-        Math.min(rect.left, window.innerWidth - menuWidth - 8),
-      );
-      // Open upward when the button sits in the lower part of the
-      // screen so the menu never runs under the bottom nav.
-      if (rect.bottom > window.innerHeight * 0.62) {
-        setPos({ left, bottom: window.innerHeight - rect.top + 4 });
-      } else {
-        setPos({ left, top: rect.bottom + 4 });
-      }
-    }
+    if (!rect) return;
+    anchorRef.current = rect;
+    const width = Math.min(224, window.innerWidth - 16);
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    // Provisional spot below the button, hidden until measured.
+    setPos({
+      left,
+      top: rect.bottom + 4,
+      width,
+      maxHeight: window.innerHeight - 16,
+      ready: false,
+    });
     setOpen(true);
   };
 
@@ -282,38 +344,47 @@ export function ActionsMenu({
       >
         Actions ▾
       </button>
-      {open && (
-        <div
-          ref={menuRef}
-          role="menu"
-          aria-label={ariaLabel}
-          className="fixed z-[60] w-56 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)] py-1 shadow-xl"
-          style={{ left: pos.left, top: pos.top, bottom: pos.bottom }}
-        >
-          {actions.map((a, i) => (
-            <button
-              key={`${a.label}-${i}`}
-              type="button"
-              role="menuitem"
-              disabled={a.disabled}
-              aria-label={a.ariaLabel ?? a.label}
-              onClick={() => {
-                setOpen(false);
-                a.onClick();
-              }}
-              className={`block w-full px-3.5 py-2.5 text-left text-sm font-semibold disabled:opacity-50 ${
-                a.danger
-                  ? "text-[var(--danger)]"
-                  : a.accent
-                    ? "text-[var(--accent)]"
-                    : "text-[var(--text)]"
-              }`}
-            >
-              {a.label}
-            </button>
-          ))}
-        </div>
-      )}
+      {open &&
+        pos &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            aria-label={ariaLabel}
+            className="fixed z-[60] overflow-y-auto overscroll-contain rounded-xl border border-[var(--border)] bg-[var(--surface)] py-1 shadow-xl"
+            style={{
+              left: pos.left,
+              top: pos.top,
+              width: pos.width,
+              maxHeight: pos.maxHeight,
+              visibility: pos.ready ? "visible" : "hidden",
+            }}
+          >
+            {actions.map((a, i) => (
+              <button
+                key={`${a.label}-${i}`}
+                type="button"
+                role="menuitem"
+                disabled={a.disabled}
+                aria-label={a.ariaLabel ?? a.label}
+                onClick={() => {
+                  setOpen(false);
+                  a.onClick();
+                }}
+                className={`block w-full px-3.5 py-2.5 text-left text-sm font-semibold disabled:opacity-50 ${
+                  a.danger
+                    ? "text-[var(--danger)]"
+                    : a.accent
+                      ? "text-[var(--accent)]"
+                      : "text-[var(--text)]"
+                }`}
+              >
+                {a.label}
+              </button>
+            ))}
+          </div>,
+          document.body,
+        )}
     </>
   );
 }

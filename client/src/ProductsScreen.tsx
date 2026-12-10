@@ -36,6 +36,8 @@ type Draft = {
   imageUrl: string | null;
   lowStockThreshold: number | "";
   active: boolean;
+  // Website paused flag — pushed to the website by the sync.
+  paused: boolean;
   options: OptionDraft[];
 };
 
@@ -49,6 +51,7 @@ const emptyDraft = (): Draft => ({
   imageUrl: null,
   lowStockThreshold: 5,
   active: true,
+  paused: false,
   options: [{ name: "", sku: "", barcode: "", price: "", wholesalePrice: "", weightKg: "" }],
 });
 
@@ -62,6 +65,7 @@ function toDraft(p: Product): Draft {
     imageUrl: p.imageUrl,
     lowStockThreshold: p.lowStockThreshold,
     active: p.active,
+    paused: p.paused,
     options: p.options.map((o) => ({
       id: o.id,
       name: o.name,
@@ -451,6 +455,12 @@ export function ProductsScreen({
   const queryClient = useQueryClient();
   const catalog = useQuery({ queryKey: ["catalog"], queryFn: () => api.getCatalog({}) });
   const [search, setSearch] = useState("");
+  // List filters (Pyae, 2026-12-10): Brand + Category + Stock
+  // ရှိတယ်/ကုန်ပြီ dropdowns above the table, combined with search.
+  // "" = all brands / all categories.
+  const [brandFilter, setBrandFilter] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("");
+  const [stockFilter, setStockFilter] = useState<"all" | "in" | "out">("all");
   const [draft, setDraft] = useState<Draft | null>(null);
   const [showOptions, setShowOptions] = useState(false);
   const [picked, setPicked] = useState<PickedImage | null>(null);
@@ -560,6 +570,7 @@ export function ProductsScreen({
         description: d.description.trim(),
         lowStockThreshold: Number(d.lowStockThreshold) || 0,
         active: d.active,
+        paused: d.paused,
         options: d.options.map((o) => ({
           id: o.id,
           name: o.name.trim(),
@@ -844,6 +855,9 @@ export function ProductsScreen({
   const priceBrands = Array.from(
     new Set((catalog.data?.products ?? []).map((p) => p.brand).filter(Boolean)),
   ).sort((a, b) => a.localeCompare(b));
+  const categories = Array.from(
+    new Set((catalog.data?.products ?? []).map((p) => p.category).filter(Boolean)),
+  ).sort((a, b) => a.localeCompare(b));
 
   function setQuickPrice(value: number | "") {
     if (!draft) return;
@@ -862,6 +876,11 @@ export function ProductsScreen({
   }
 
   const products = (catalog.data?.products ?? []).filter((p) => {
+    if (brandFilter && p.brand !== brandFilter) return false;
+    if (categoryFilter && p.category !== categoryFilter) return false;
+    // Stock ရှိတယ် = any option still has stock; ကုန်ပြီ = none does.
+    if (stockFilter === "in" && !p.options.some((o) => o.stock > 0)) return false;
+    if (stockFilter === "out" && p.options.some((o) => o.stock > 0)) return false;
     const q = search.trim().toLowerCase();
     if (!q) return true;
     return (
@@ -876,6 +895,8 @@ export function ProductsScreen({
       )
     );
   });
+  const productFiltering =
+    search.trim() !== "" || brandFilter !== "" || categoryFilter !== "" || stockFilter !== "all";
 
   const shownImageUrl = picked ? picked.previewUrl : imageCleared ? null : draft?.imageUrl;
 
@@ -912,6 +933,47 @@ export function ProductsScreen({
         </button>
       </div>
 
+      {/* Brand / Category / Stock filters — plain dropdowns above the
+          table, like the Sales date filter (Pyae, 2026-12-10). */}
+      <div className="mt-2 flex flex-wrap gap-2">
+        <select
+          value={brandFilter}
+          onChange={(e) => setBrandFilter(e.target.value)}
+          aria-label="Brand filter"
+          className="min-w-[104px] flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
+        >
+          <option value="">Brand အားလုံး</option>
+          {priceBrands.map((b) => (
+            <option key={b} value={b}>
+              {b}
+            </option>
+          ))}
+        </select>
+        <select
+          value={categoryFilter}
+          onChange={(e) => setCategoryFilter(e.target.value)}
+          aria-label="Category filter"
+          className="min-w-[104px] flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
+        >
+          <option value="">Category အားလုံး</option>
+          {categories.map((c) => (
+            <option key={c} value={c}>
+              {c}
+            </option>
+          ))}
+        </select>
+        <select
+          value={stockFilter}
+          onChange={(e) => setStockFilter(e.target.value as "all" | "in" | "out")}
+          aria-label="Stock filter"
+          className="min-w-[104px] flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
+        >
+          <option value="all">Stock အားလုံး</option>
+          <option value="in">Stock ရှိတယ်</option>
+          <option value="out">Stock ကုန်ပြီ</option>
+        </select>
+      </div>
+
       {/* Products list — table like Stock (Pyae, 2026-12-09): ONE row
           per product option — Action (Edit), photo thumb + name,
           SKU/barcode, brand, category, Retail price, Wholesale price,
@@ -923,7 +985,9 @@ export function ProductsScreen({
         <p className="py-10 text-center text-[var(--dim)]">
           {search.trim()
             ? `«${search.trim()}» နဲ့ ကိုက်တဲ့ ပစ္စည်း မတွေ့ပါ`
-            : "ပစ္စည်း မရှိသေးပါ — «+ ပစ္စည်းအသစ်» နှိပ်ပြီး စထည့်ပါ"}
+            : productFiltering
+              ? "ဒီ filter နဲ့ ကိုက်တဲ့ ပစ္စည်း မတွေ့ပါ"
+              : "ပစ္စည်း မရှိသေးပါ — «+ ပစ္စည်းအသစ်» နှိပ်ပြီး စထည့်ပါ"}
         </p>
       )}
       {products.length > 0 && (
@@ -1210,7 +1274,7 @@ export function ProductsScreen({
                   />
                 </div>
 
-                <div className="flex items-center gap-4">
+                <div className="flex flex-wrap items-center gap-4">
                   <label className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
                     Stock သတိပေးချက် (အောက်ရောက်ရင်)
                     <input
@@ -1235,6 +1299,15 @@ export function ProductsScreen({
                       className="h-5 w-5 accent-[#d7427e]"
                     />
                     ရောင်းမယ် (Active)
+                  </label>
+                  <label className="flex min-h-9 items-center gap-2 text-sm font-semibold text-[var(--text)]">
+                    <input
+                      type="checkbox"
+                      checked={draft.paused}
+                      onChange={(e) => setDraft({ ...draft, paused: e.target.checked })}
+                      className="h-5 w-5 accent-[#d7427e]"
+                    />
+                    Website မှာ ရပ်ထားမယ် (Paused)
                   </label>
                 </div>
 

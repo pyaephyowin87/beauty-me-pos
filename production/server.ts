@@ -17,7 +17,12 @@ import { existsSync } from "node:fs";
 import { join, normalize } from "node:path";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool, types, type PoolClient } from "pg";
+import {
+  createPrivilegedExecutor,
+  type PrivilegedContract,
+} from "@hatch/space-sdk";
 import { Actions } from "../server/src/actions";
+import { websiteSyncHandlers } from "../server/src/privileged";
 import { runMigrations } from "./migrate";
 
 const DATABASE_URL = process.env.DATABASE_URL;
@@ -143,11 +148,32 @@ function makeBlobs(query: QueryFn) {
   return blobs;
 }
 
+// --- Privileged functions (website sync) ---
+// In the demo the runtime runs server/src/privileged.ts in a separate
+// host bundle; in production this process IS the host, so
+// ctx.executePrivileged dispatches straight to those handlers
+// (pushWebsiteSync + websiteSyncEnvInfo), matched by contract name —
+// the descriptors action code carries come from the generated
+// @space/privileged module, a separate instance of the same contracts.
+// createPrivilegedExecutor keeps the demo's guarantees: only contracts
+// the action declared in `privileged: [...]` may run, and request /
+// response payloads are validated against the contract schemas. The
+// sync secret is read from the server env inside the handler only.
+// Nothing here runs on its own: with the website-sync switch OFF (the
+// default) the action code never enqueues or flushes, so no push is
+// ever dispatched.
+const privilegedHandlersByName = new Map(
+  websiteSyncHandlers.entries.map((entry) => [entry.contract.name, entry.handler]),
+);
+
 // --- Action context ---
 // One pooled connection per invocation: db.batch() runs its statements
 // inside a real transaction on that connection (the demo's batch is
 // atomic too), and concurrent counters never interleave inside a batch.
-function makeCtx(client: PoolClient) {
+function makeCtx(
+  client: PoolClient,
+  declaredPrivileged: readonly PrivilegedContract[] | undefined,
+) {
   const db = drizzle(client);
   const dbWithBatch = Object.assign(db, {
     batch: async (statements: readonly unknown[]) => {
@@ -177,9 +203,18 @@ function makeCtx(client: PoolClient) {
     agent: undefined,
     inference: undefined,
     tool: undefined,
-    executePrivileged: async () => {
-      throw new Error("privileged functions are not available in production");
-    },
+    executePrivileged: createPrivilegedExecutor(
+      declaredPrivileged,
+      async (contract, args) => {
+        const handler = privilegedHandlersByName.get(contract.name);
+        if (!handler) {
+          throw new Error(
+            `privileged handler '${contract.name}' is not available in production`,
+          );
+        }
+        return handler(args);
+      },
+    ).executePrivileged,
   };
 }
 
@@ -210,7 +245,10 @@ async function handleAction(request: Request): Promise<Response> {
 
   const client = await pool.connect();
   try {
-    const result = await definition.handler(makeCtx(client) as never, parsedArgs.data as never);
+    const result = await definition.handler(
+      makeCtx(client, definition.privileged) as never,
+      parsedArgs.data as never,
+    );
     const parsedResult = definition.response.safeParse(result);
     if (!parsedResult.success) {
       console.error(`[actions] ${name} response failed validation`, parsedResult.error.issues);

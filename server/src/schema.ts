@@ -174,6 +174,11 @@ export const products = pgTable("products", {
   imageBlobKey: text("image_blob_key"),
   lowStockThreshold: integer("low_stock_threshold").notNull().default(5),
   active: booleanInt("active").notNull().$defaultFn(() => true),
+  // Website sync paused flag (Phase 2, 2026-12-09): when true the
+  // website hides/pauses this product even if Retail stock exists.
+  // Distinct from `active` (POS-side inactive). Edited in the product
+  // form under the existing product-edit permission — no Roles toggle.
+  paused: booleanInt("paused").notNull().$defaultFn(() => false),
   createdAt: timestampMs("created_at")
     .notNull()
     .$defaultFn(() => new Date()),
@@ -250,12 +255,16 @@ export const supplierPayments = pgTable("supplier_payments", {
     .notNull()
     .references(() => suppliers.id),
   amount: integer("amount").notNull(), // MMK paid to the supplier
-  method: text("method", {
-    enum: ["cash", "kbzpay", "cbpay", "ayapay", "bank"],
-  })
-    .notNull()
-    .default("cash"),
+  // Payment method CODE from the Settings → Payment Methods registry
+  // (app_settings payment_methods JSON — cash / kbzpay / cbpay /
+  // ayapay / bank built in, Admin can add / rename / hide). Stored as
+  // the code so renaming a label never rewrites history grouping.
+  method: text("method").notNull().default("cash"),
   note: text("note").notNull().default(""),
+  // Payment screenshot / receipt photo (Pyae, 2026-12-10 — same pattern
+  // as the Expense and Purchase invoice photos): bytes live in an
+  // owned blob via ctx.blobs, only the key is stored here.
+  imageBlobKey: text("image_blob_key"),
   paidAt: timestampMs("paid_at")
     .notNull()
     .$defaultFn(() => new Date()),
@@ -271,11 +280,14 @@ export const purchases = pgTable("purchases", {
   note: text("note").notNull().default(""),
   location: text("location").notNull().default("warehouse"),
   totalCost: integer("total_cost").notNull().default(0),
-  // Supplier invoice / voucher photo (Pyae, 2026-12-03 — same pattern as
-  // the Expense and Stationery photos): bytes live in an owned blob via
-  // ctx.blobs, only the key is stored here; set through the
-  // setPurchaseImage action.
+  // Supplier invoice / voucher photos (Pyae, 2026-12-03; up to THREE
+  // since 2026-12-10 — an invoice is sometimes 2–3 pages): bytes live
+  // in owned blobs via ctx.blobs, only the keys are stored here, one
+  // per slot; set through the setPurchaseImage action. Slot 1 keeps
+  // the original column so existing single photos stay put.
   imageBlobKey: text("image_blob_key"),
+  imageBlobKey2: text("image_blob_key_2"),
+  imageBlobKey3: text("image_blob_key_3"),
   // Edit stamp (Pyae, 2026-12-04 — MLM Purchase edit): who last edited
   // this purchase and when, written by updatePurchase; empty / null
   // until the first edit. Shown in the purchase detail.
@@ -575,11 +587,11 @@ export const expenses = pgTable("expenses", {
   id: integer("id").primaryKey().generatedByDefaultAsIdentity(),
   category: text("category").notNull().default("delivery"),
   amount: integer("amount").notNull(), // MMK
-  method: text("method", {
-    enum: ["cash", "kbzpay", "cbpay", "ayapay", "bank"],
-  })
-    .notNull()
-    .default("cash"),
+  // Payment method CODE from the Settings → Payment Methods registry
+  // (app_settings payment_methods JSON — cash / kbzpay / cbpay /
+  // ayapay / bank built in, Admin can add / rename / hide). Stored as
+  // the code so renaming a label never rewrites history grouping.
+  method: text("method").notNull().default("cash"),
   note: text("note").notNull().default(""),
   // The day this expense belongs to (YYYY-MM-DD); null on the legacy
   // auto Delivery rows, whose creation day is their effective date.
@@ -682,11 +694,10 @@ export const sales = pgTable("sales", {
   total: integer("total").notNull().default(0),
   cogs: integer("cogs").notNull().default(0),
   profit: integer("profit").notNull().default(0),
-  paymentMethod: text("payment_method", {
-    enum: ["cash", "kbzpay", "cbpay", "ayapay", "bank", "credit"],
-  })
-    .notNull()
-    .default("cash"),
+  // Payment method CODE from the Settings → Payment Methods registry
+  // (cash / kbzpay / cbpay / ayapay / bank + Admin-added), or
+  // "credit" for an အကြွေး voucher (never a registry entry).
+  paymentMethod: text("payment_method").notNull().default("cash"),
   amountPaid: integer("amount_paid").notNull().default(0),
   changeGiven: integer("change_given").notNull().default(0),
   status: text("status", { enum: ["completed", "voided"] })
@@ -825,12 +836,15 @@ export const purchasePayments = pgTable("purchase_payments", {
     .notNull()
     .references(() => purchases.id),
   amount: integer("amount").notNull(), // MMK paid toward this purchase
-  method: text("method", {
-    enum: ["cash", "kbzpay", "cbpay", "ayapay", "bank"],
-  })
-    .notNull()
-    .default("cash"),
+  // Payment method CODE from the Settings → Payment Methods registry
+  // (app_settings payment_methods JSON — cash / kbzpay / cbpay /
+  // ayapay / bank built in, Admin can add / rename / hide). Stored as
+  // the code so renaming a label never rewrites history grouping.
+  method: text("method").notNull().default("cash"),
   note: text("note").notNull().default(""),
+  // Payment screenshot / receipt photo (Pyae, 2026-12-10): owned blob
+  // via ctx.blobs, only the key stored here.
+  imageBlobKey: text("image_blob_key"),
   referenceNo: text("reference_no").notNull().default(""),
   paidAt: timestampMs("paid_at")
     .notNull()
@@ -848,12 +862,15 @@ export const salePayments = pgTable("sale_payments", {
     .notNull()
     .references(() => sales.id),
   amount: integer("amount").notNull(), // MMK paid toward this voucher
-  method: text("method", {
-    enum: ["cash", "kbzpay", "cbpay", "ayapay", "bank"],
-  })
-    .notNull()
-    .default("cash"),
+  // Payment method CODE from the Settings → Payment Methods registry
+  // (app_settings payment_methods JSON — cash / kbzpay / cbpay /
+  // ayapay / bank built in, Admin can add / rename / hide). Stored as
+  // the code so renaming a label never rewrites history grouping.
+  method: text("method").notNull().default("cash"),
   note: text("note").notNull().default(""),
+  // Payment screenshot / receipt photo (Pyae, 2026-12-10): owned blob
+  // via ctx.blobs, only the key stored here.
+  imageBlobKey: text("image_blob_key"),
   referenceNo: text("reference_no").notNull().default(""),
   paidAt: timestampMs("paid_at")
     .notNull()
@@ -1090,4 +1107,51 @@ export const saleItemBatches = pgTable("sale_item_batches", {
     .references(() => batches.id),
   qty: integer("qty").notNull(),
   costPrice: integer("cost_price").notNull(),
+});
+
+/** Website sync outbox (Phase 2, 2026-12-09): durable queue of
+ * product-option state snapshots waiting to be pushed POS → website
+ * (POST /api/pos-sync/products). One row per SKU awaiting delivery —
+ * re-queueing the same SKU refreshes its payload in place (latest
+ * state wins). status: pending (not yet attempted) / sent (website
+ * acknowledged it as updated or skipped) / failed (last attempt
+ * failed — still in the retry queue, never dropped). payload is the
+ * exact contract item JSON {sku, price, in_stock, paused}; sale_price
+ * is website-managed and never appears here. Rows are only ever
+ * created while the master switch (website_sync_enabled) is ON. */
+export const websiteSyncOutbox = pgTable("website_sync_outbox", {
+  id: integer("id").primaryKey().generatedByDefaultAsIdentity(),
+  sku: text("sku").notNull(),
+  payload: text("payload").notNull().default("{}"),
+  status: text("status", { enum: ["pending", "sent", "failed"] })
+    .notNull()
+    .default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  lastError: text("last_error").notNull().default(""),
+  createdAt: timestampMs("created_at")
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: timestampMs("updated_at")
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+/** Website sync log (Phase 2, 2026-12-09): one row per SKU per send
+ * attempt — what was sent (payload), when, and the result
+ * (updated / skipped / failed) with the website's response text.
+ * Shown Admin-only in Settings → Website ချိတ်ဆက်မှု (latest 50).
+ * A SKU the website does not know comes back "skipped" and is logged
+ * as skipped — POS never auto-creates anything from it. The sync
+ * secret is never written here. */
+export const websiteSyncLog = pgTable("website_sync_log", {
+  id: integer("id").primaryKey().generatedByDefaultAsIdentity(),
+  sku: text("sku").notNull().default(""),
+  payload: text("payload").notNull().default("{}"),
+  result: text("result", { enum: ["updated", "skipped", "failed"] })
+    .notNull()
+    .default("failed"),
+  response: text("response").notNull().default(""),
+  createdAt: timestampMs("created_at")
+    .notNull()
+    .$defaultFn(() => new Date()),
 });

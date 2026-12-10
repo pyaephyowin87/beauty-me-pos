@@ -133,6 +133,28 @@ export type StockInRequest = { supplierId: number; nonce: number };
  * the same product re-trigger. */
 export type EditProductRequest = { productId: number; nonce: number };
 
+/** Payment Methods registry entry (Pyae, 2026-12-10 — Settings →
+ * Payment Methods): stable code (what payment rows store) + display
+ * label Admin can rename + hidden (ဖျောက်ထားတယ် — out of every
+ * picker, old records still show the label). The live list comes
+ * from getSettings via useLocations(); these built-ins stand in
+ * until it loads and are the server's defaults. */
+export type PaymentMethodEntry = {
+  code: string;
+  label: string;
+  hidden: boolean;
+};
+
+export const DEFAULT_PAYMENT_METHODS: PaymentMethodEntry[] = [
+  { code: "cash", label: "ငွေသား (Cash)", hidden: false },
+  { code: "kbzpay", label: "KBZPay", hidden: false },
+  { code: "cbpay", label: "CB Pay", hidden: false },
+  { code: "ayapay", label: "AYA Pay", hidden: false },
+  { code: "bank", label: "Bank Transfer", hidden: false },
+];
+
+/** Built-in labels — fallback display only; live labels come from the
+ * registry (useLocations().paymentLabel). */
 export const SUPPLIER_PAYMENT_LABELS: Record<string, string> = {
   cash: "ငွေသား (Cash)",
   kbzpay: "KBZPay",

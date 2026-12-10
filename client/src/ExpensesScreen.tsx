@@ -6,7 +6,8 @@ import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import { useAuth } from "./auth";
 import { useLang } from "./i18n";
-import { fmtDate, ks, num, PAYMENT_LABELS, todayStr } from "./lib";
+import { fmtDate, ks, num, todayStr } from "./lib";
+import { useLocations } from "./locations";
 import { DateRangeFilter, presetRangeMs, type DateRange } from "./DateRangeFilter";
 import {
 ActionsMenu,
@@ -19,8 +20,9 @@ Th,
 const FIELDS = actionFields<typeof Actions>();
 
 type ExpenseRow = ApiResponse<typeof api, "listExpenses">["expenses"][number];
-type Method = "cash" | "kbzpay" | "cbpay" | "ayapay" | "bank";
-const METHODS: Method[] = ["cash", "kbzpay", "cbpay", "ayapay", "bank"];
+// Payment method choices come from the Settings → Payment Methods
+// registry (visible methods; a hidden current method stays selectable
+// on its own edit form).
 
 type PickedImage = { dataBase64: string; mimeType: string; previewUrl: string };
 
@@ -57,6 +59,7 @@ const labelCls = "text-xs font-semibold text-[var(--dim)]";
 // expenses are editable from the list row's Edit button AND from the
 // detail sheet, both opening this same form (photo included).
 export function ExpensesScreen() {
+  const { paymentLabel } = useLocations();
   const queryClient = useQueryClient();
   const { viewerAuth, can } = useAuth();
   const { t, lang } = useLang();
@@ -176,7 +179,7 @@ export function ExpensesScreen() {
               rows: rows.map((e) => [
                 fmtDate(e.date),
                 catLabel(e.category),
-                PAYMENT_LABELS[e.method] ?? e.method,
+                paymentLabel(e.method),
                 e.amount,
                 e.note,
               ]),
@@ -242,7 +245,7 @@ export function ExpensesScreen() {
                       </span>
                     </Td>
                     <Td className="whitespace-nowrap">
-                      {PAYMENT_LABELS[e.method] ?? e.method}
+                      {paymentLabel(e.method)}
                     </Td>
                     <Td numeric className="font-bold">{ks(e.amount)}</Td>
                     <Td className="min-w-40 text-[13px] text-[var(--dim)]">{e.note || "—"}</Td>
@@ -294,13 +297,14 @@ function ExpenseForm({
 }) {
   const { viewerAuth } = useAuth();
   const { t } = useLang();
+  const { visiblePaymentMethods, paymentLabel } = useLocations();
   const [date, setDate] = useState(row ? row.date : todayStr());
   const [category, setCategory] = useState(
     row ? catLabel(row.category) : (categories[0] ?? "Other"),
   );
   const [newCategory, setNewCategory] = useState("");
   const [amount, setAmount] = useState(row ? String(row.amount) : "");
-  const [method, setMethod] = useState<Method>((row?.method as Method) ?? "cash");
+  const [method, setMethod] = useState<string>(row?.method ?? visiblePaymentMethods[0]?.code ?? "cash");
   const [note, setNote] = useState(row?.note ?? "");
   const [repeat, setRepeat] = useState(row?.recurring ?? false);
   const [error, setError] = useState("");
@@ -502,13 +506,20 @@ function ExpenseForm({
               <select
                 id="exp-method"
                 value={method}
-                onChange={(e) => setMethod(e.target.value as Method)}
+                onChange={(e) => setMethod(e.target.value)}
                 aria-label={t("exp.method")}
                 className={`mt-0.5 ${inputCls}`}
               >
-                {METHODS.map((m) => (
-                  <option key={m} value={m}>
-                    {PAYMENT_LABELS[m]}
+                {(visiblePaymentMethods.some((m) => m.code === method)
+                  ? visiblePaymentMethods
+                  : [
+                      ...visiblePaymentMethods,
+                      { code: method, label: paymentLabel(method), hidden: true },
+                    ]
+                ).map((m) => (
+                  <option key={m.code} value={m.code}>
+                    {m.label}
+                    {m.hidden ? " (ဖျောက်ထားတယ်)" : ""}
                   </option>
                 ))}
               </select>
@@ -641,6 +652,7 @@ function ExpenseDetail({
 }) {
   const { viewerAuth } = useAuth();
   const { t } = useLang();
+  const { paymentLabel } = useLocations();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState("");
   const del = useMutation({
@@ -676,7 +688,7 @@ function ExpenseDetail({
             <div className="flex justify-between gap-3">
               <dt className="text-[var(--dim)]">{t("exp.method")}</dt>
               <dd className="font-semibold text-[var(--text)]">
-                {PAYMENT_LABELS[row.method] ?? row.method}
+                {paymentLabel(row.method)}
               </dd>
             </div>
             {row.note && (

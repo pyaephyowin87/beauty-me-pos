@@ -10,13 +10,13 @@ ks,
 normalizePhone,
 num,
 PAY_TERM_OPTIONS,
-SUPPLIER_PAYMENT_LABELS,
 todayStr,
 } from "./lib";
 import { useAuth } from "./auth";
 import { useLocations } from "./locations";
 import { DateRangeFilter, presetRangeMs, type DateRange } from "./DateRangeFilter";
 import { ActionsMenu, DataTable, ExportButtons, Td, Th } from "./DataTable";
+import { PaymentPhotoField, type PickedPaymentImage } from "./Payments";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -433,7 +433,7 @@ function SupplierDetail({
   renderForm?: () => ReactNode;
 }) {
   const queryClient = useQueryClient();
-  const { label: locLabel } = useLocations();
+  const { label: locLabel, visiblePaymentMethods, paymentLabel } = useLocations();
   const { can, viewerAuth } = useAuth();
   /** Pay Due records payments, so it needs the suppliers.pay role
    * permission — the server enforces the same gate. */
@@ -445,6 +445,7 @@ function SupplierDetail({
   const [payOpen, setPayOpen] = useState(false);
   const [amount, setAmount] = useState("");
   const [method, setMethod] = useState("cash");
+  const [pickedPhoto, setPickedPhoto] = useState<PickedPaymentImage | null>(null);
   const [payNote, setPayNote] = useState("");
   const [payDate, setPayDate] = useState(todayStr());
   // History lists (purchases + payments) share the ONE standard Date
@@ -464,15 +465,20 @@ function SupplierDetail({
       await api.recordSupplierPayment({
         supplierId: id,
         amount: Number(amount),
-        method: method as "cash" | "kbzpay" | "cbpay" | "ayapay" | "bank",
+        method,
         note: payNote.trim(),
         paidAt: payDate || undefined,
+        image: pickedPhoto
+          ? { dataBase64: pickedPhoto.dataBase64, mimeType: pickedPhoto.mimeType }
+          : undefined,
         viewerAuth,
       }),
     onSuccess: (res) => {
       setPayOpen(false);
       setAmount("");
       setPayNote("");
+      if (pickedPhoto) URL.revokeObjectURL(pickedPhoto.previewUrl);
+      setPickedPhoto(null);
       setPayError("");
       setPayNotice(
         res.due > 0
@@ -598,6 +604,8 @@ function SupplierDetail({
                   onClick={() => {
                     setPayNotice("");
                     setPayError("");
+                    if (!visiblePaymentMethods.some((m) => m.code === method))
+                      setMethod(visiblePaymentMethods[0]?.code ?? "cash");
                     setPayOpen(true);
                   }}
                   className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-sm font-bold text-[var(--text)]"
@@ -766,7 +774,7 @@ function SupplierDetail({
                     headers: ["Date", "Payment Method", "Purchase Reference", "Amount", "Note"],
                     rows: supPayments.map((p) => [
                       fmtDateIso(p.paidAt),
-                      SUPPLIER_PAYMENT_LABELS[p.method] ?? p.method,
+                      paymentLabel(p.method),
                       p.purchaseReference ?? "",
                       p.amount,
                       p.note,
@@ -778,6 +786,7 @@ function SupplierDetail({
                     <tr>
                       <Th>Date</Th>
                       <Th>Payment Method</Th>
+                      <Th>Screenshot</Th>
                       <Th>Purchase Reference</Th>
                       <Th numeric>Amount</Th>
                       <Th>Note</Th>
@@ -788,7 +797,18 @@ function SupplierDetail({
                       <tr key={`${p.purchaseReference ?? "supplier"}-${p.id}`}>
                         <Td className="whitespace-nowrap tabular-nums">{fmtDateIso(p.paidAt)}</Td>
                         <Td className="whitespace-nowrap">
-                          {SUPPLIER_PAYMENT_LABELS[p.method] ?? p.method}
+                          {paymentLabel(p.method)}
+                        </Td>
+                        <Td>
+                          {p.imageUrl ? (
+                            <img
+                              src={p.imageUrl}
+                              alt="Payment screenshot"
+                              className="h-11 w-11 rounded-md border border-[var(--border)] object-cover"
+                            />
+                          ) : (
+                            <span className="text-[var(--dim)]">—</span>
+                          )}
                         </Td>
                         <Td className="whitespace-nowrap">{p.purchaseReference || "—"}</Td>
                         <Td numeric className="font-bold text-[var(--ok)]">{ks(p.amount)}</Td>
@@ -845,9 +865,9 @@ function SupplierDetail({
                     aria-label="ငွေပေးတဲ့ နည်းလမ်း"
                     className={inputCls}
                   >
-                    {Object.entries(SUPPLIER_PAYMENT_LABELS).map(([v, l]) => (
-                      <option key={v} value={v}>
-                        {l}
+                    {visiblePaymentMethods.map((m) => (
+                      <option key={m.code} value={m.code}>
+                        {m.label}
                       </option>
                     ))}
                   </select>
@@ -872,6 +892,20 @@ function SupplierDetail({
                     className={inputCls}
                   />
                 </div>
+                <PaymentPhotoField
+                  existingUrl={null}
+                  picked={pickedPhoto}
+                  removed={false}
+                  onPick={(img) => {
+                    if (pickedPhoto) URL.revokeObjectURL(pickedPhoto.previewUrl);
+                    setPickedPhoto(img);
+                  }}
+                  onRemove={() => {
+                    if (pickedPhoto) URL.revokeObjectURL(pickedPhoto.previewUrl);
+                    setPickedPhoto(null);
+                  }}
+                  onError={setPayError}
+                />
               </div>
             </div>
             <div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">

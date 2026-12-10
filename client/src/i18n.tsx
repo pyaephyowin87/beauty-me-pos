@@ -323,6 +323,23 @@ const STRINGS: Record<string, Entry> = {
   },
   "set.shippingAdd": { my: "+ ပို့တဲ့နည်း အသစ် ထည့်မယ်", en: "+ Add shipping method" },
   "set.shippingRemove": { my: "ဖျက်မယ်", en: "Remove" },
+  "set.paymentMethods": { my: "Payment Methods — ငွေပေးချေနည်းများ", en: "Payment Methods" },
+  "set.paymentMethodsNote": {
+    my: "ငွေမှတ်တိုင်း (Sell screen, Sale / Purchase payment, Supplier Pay Due, Expense) ရွေးရမယ့် list ပါ။ နာမည်ပြောင်းလိုက်ရင် မှတ်တမ်းအဟောင်းတွေမှာပါ နာမည်အသစ် ပြပါမယ်။ ဖျောက်ထားရင် ရွေးတဲ့နေရာတွေမှာ မပြတော့ပေမဲ့ မှတ်တမ်းအဟောင်းတွေမှာ ဆက်ပြပါမယ်။",
+    en: "The list picked from wherever money is recorded (Sell screen, sale / purchase payments, supplier Pay Due, expenses). Renaming changes the label everywhere, including old records. Hiding removes a method from the pickers while old records keep showing it.",
+  },
+  "set.paymentMethodAdd": { my: "+ နည်းလမ်း အသစ် ထည့်မယ်", en: "+ Add payment method" },
+  "set.paymentMethodHide": { my: "ဖျောက်မယ်", en: "Hide" },
+  "set.paymentMethodShow": { my: "ပြန်ပြမယ်", en: "Show" },
+  "set.paymentMethodHidden": { my: "ဖျောက်ထားတယ်", en: "Hidden" },
+  "set.paymentMethodErrEmpty": {
+    my: "နည်းလမ်း နာမည် အလွတ် ထားလို့ မရပါ — ဖြည့်ပေးပါ",
+    en: "Payment method names cannot be blank — fill them in",
+  },
+  "set.paymentMethodErrVisible": {
+    my: "Payment method အနည်းဆုံး ၁ ခု ပြထားရပါမယ် — အကုန် ဖျောက်လို့ မရပါ",
+    en: "At least one payment method must stay visible",
+  },
   "set.pages": { my: "Messenger Pages — Page စာရင်း", en: "Messenger Pages" },
   "set.pagesNote": {
     my: "Sell screen မှာ Source ကို Messenger ရွေးရင် ပြမယ့် Page list ပါ။ နာမည်ပြောင်း/ဖျက်လိုက်လည်း ဘောင်ချာအဟောင်းတွေမှာ မူရင်းအတိုင်း ကျန်ပါမယ်။",
@@ -344,6 +361,39 @@ const STRINGS: Record<string, Entry> = {
     en: "With a thermal printer connected, try a test print — without one it shows in the browser print / PDF preview.",
   },
   "set.testTitle": { my: "Test Print — စမ်း ဘောင်ချာ", en: "Test print" },
+  "set.websiteSync": { my: "Website ချိတ်ဆက်မှု", en: "Website connection" },
+  "set.websiteSyncNote": {
+    my: "ပိတ်ထားရင် ဘာမှ မပို့ဘူး — website က အခုလို သီးသန့် အလုပ်လုပ်နေမယ်။ ဖွင့်ထားရင် ပစ္စည်းဈေး၊ Retail stock ရှိမရှိ၊ Paused အခြေအနေကို website ကို ပို့ပေးမယ်။",
+    en: "When OFF, nothing is sent — the website works standalone exactly as today. When ON, product price, Retail in-stock and Paused state are pushed to the website.",
+  },
+  "set.websiteSyncOn": { my: "ဖွင့်ထားတယ်", en: "On" },
+  "set.websiteSyncOff": { my: "ပိတ်ထားတယ်", en: "Off" },
+  "set.websiteSyncUrl": { my: "Website URL", en: "Website URL" },
+  "set.websiteSyncUrlNote": {
+    my: "Sync ပို့မယ့် website လိပ်စာ (ဥပမာ https://www.beautyandmemm.com)။ အလွတ်ထားရင် ဘာမှ မပို့ဘူး။",
+    en: "The website address sync sends to (e.g. https://www.beautyandmemm.com). Leave empty to send nothing.",
+  },
+  "set.websiteSyncUrlEnv": {
+    my: "Server env (WEBSITE_SYNC_URL) က သတ်မှတ်ထားလို့ ဒီနေရာက URL ကို မသုံးပါ။",
+    en: "Set by the server env (WEBSITE_SYNC_URL), so the URL here is not used.",
+  },
+  "set.websiteSyncNow": { my: "အခု Sync လုပ်မယ်", en: "Sync now" },
+  "set.websiteSyncNowNote": {
+    my: "ပစ္စည်းအားလုံးရဲ့ ဈေး / Retail stock / Paused ကို website ကို အကုန် ပြန်ပို့မယ်။",
+    en: "Re-send every product's price / Retail stock / Paused state to the website.",
+  },
+  "set.websiteSyncPending": { my: "ပို့ရန် ကျန်နေတာ", en: "Waiting to send" },
+  "set.websiteSyncLog": { my: "Sync မှတ်တမ်း", en: "Sync log" },
+  "set.websiteSyncLogEmpty": {
+    my: "Sync မှတ်တမ်း မရှိသေးပါ။",
+    en: "No sync log yet.",
+  },
+  "set.websiteSyncUpdated": { my: "ပို့ပြီး", en: "Updated" },
+  "set.websiteSyncSkipped": { my: "ကျော်သွား", en: "Skipped" },
+  "set.websiteSyncFailed": { my: "မအောင်မြင်", en: "Failed" },
+  "set.websiteSyncInStock": { my: "Retail stock ရှိ", en: "In stock (Retail)" },
+  "set.websiteSyncOutStock": { my: "Retail stock မရှိ", en: "Out of stock (Retail)" },
+  "set.websiteSyncPaused": { my: "Paused", en: "Paused" },
 };
 
 type LangCtx = {

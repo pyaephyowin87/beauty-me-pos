@@ -1,7 +1,9 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { fileToBase64 } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
-import { fmtDateIso, ks, SUPPLIER_PAYMENT_LABELS, todayStr } from "./lib";
+import { fmtDateIso, ks, todayStr } from "./lib";
+import { useLocations } from "./locations";
 import { DataTable, Td, Th } from "./DataTable";
 
 // The purchase-payment and sale-payment actions share identical field
@@ -19,6 +21,25 @@ export type PaymentRecord = {
   method: string;
   note: string;
   paidAt: string;
+  /** Attached payment screenshot / receipt photo URL, null when none. */
+  imageUrl: string | null;
+};
+
+/** A freshly picked payment screenshot, ready to send with the form. */
+export type PickedPaymentImage = {
+  dataBase64: string;
+  mimeType: string;
+  previewUrl: string;
+};
+
+/** One line of a multi-line Add payment (split transfer entered in one
+ * dialog save — Pyae, 2026-12-10). */
+export type PaymentLineValues = {
+  amount: number;
+  method: string;
+  note: string;
+  paidAt: string;
+  image?: { dataBase64: string; mimeType: string };
 };
 
 export type PaymentFormValues = {
@@ -27,9 +48,15 @@ export type PaymentFormValues = {
   note: string;
   paidAt: string;
   byWhom: string;
+  /** New screenshot to attach (replaces any existing one). */
+  image?: { dataBase64: string; mimeType: string };
+  /** Clear the existing screenshot (edit form only). */
+  removeImage: boolean;
+  /** All entered lines when the Add form allows multiple (amount above
+   * is their total, method/note/paidAt/image mirror the first line).
+   * Undefined on the single-line edit form. */
+  lines?: PaymentLineValues[];
 };
-
-export const PAYMENT_METHODS = Object.keys(SUPPLIER_PAYMENT_LABELS);
 
 const inputCls =
   "w-full rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-[var(--text)]";
@@ -136,7 +163,9 @@ export function PaymentsList({
   deleting: boolean;
   canManage?: boolean;
 }) {
+  const { paymentLabel } = useLocations();
   const [confirmId, setConfirmId] = useState<number | null>(null);
+  const [viewPhoto, setViewPhoto] = useState<string | null>(null);
   if (payments.length === 0)
     return (
       <p className="py-4 text-center text-sm text-[var(--dim)]">
@@ -144,12 +173,14 @@ export function PaymentsList({
       </p>
     );
   return (
-    <DataTable ariaLabel="Payment မှတ်တမ်း" minWidth={640}>
+    <>
+    <DataTable ariaLabel="Payment မှတ်တမ်း" minWidth={720}>
       <thead>
         <tr>
           <Th>Date</Th>
           <Th>Reference No</Th>
           <Th>Method</Th>
+          <Th>Screenshot</Th>
           <Th>Note</Th>
           <Th numeric>Amount</Th>
           {canManage && <Th>Action</Th>}
@@ -160,7 +191,25 @@ export function PaymentsList({
         <tr key={p.id}>
           <Td className="whitespace-nowrap text-[13px]">{fmtDateIso(p.paidAt)}</Td>
           <Td className="whitespace-nowrap">{p.referenceNo || "—"}</Td>
-          <Td className="whitespace-nowrap">{SUPPLIER_PAYMENT_LABELS[p.method] ?? p.method}</Td>
+          <Td className="whitespace-nowrap">{paymentLabel(p.method)}</Td>
+          <Td>
+            {p.imageUrl ? (
+              <button
+                type="button"
+                onClick={() => setViewPhoto(p.imageUrl)}
+                aria-label={`${p.referenceNo || "Payment"} screenshot ကြည့်မယ်`}
+                className="block"
+              >
+                <img
+                  src={p.imageUrl}
+                  alt="Payment screenshot"
+                  className="h-11 w-11 rounded-md border border-[var(--border)] object-cover"
+                />
+              </button>
+            ) : (
+              <span className="text-[var(--dim)]">—</span>
+            )}
+          </Td>
           <Td className="min-w-36 text-[13px] text-[var(--dim)]">{p.note || "—"}</Td>
           <Td numeric className="font-bold">{ks(p.amount)}</Td>
           {canManage && (
@@ -182,19 +231,196 @@ export function PaymentsList({
       ))}
       </tbody>
     </DataTable>
+    {viewPhoto && (
+      <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 px-3 py-6">
+        <div className="flex max-h-full w-full max-w-lg flex-col overflow-hidden rounded-2xl bg-[var(--bg)]">
+          <div className="flex items-center justify-between p-3">
+            <h3 className="text-base font-bold text-[var(--text)]">Payment screenshot</h3>
+            <button
+              type="button"
+              onClick={() => setViewPhoto(null)}
+              aria-label="ပိတ်မယ်"
+              className="rounded-full bg-[var(--surface-alt)] px-4 py-1 text-sm font-semibold text-[var(--text)]"
+            >
+              ပိတ်မယ်
+            </button>
+          </div>
+          <img
+            src={viewPhoto}
+            alt="Payment screenshot"
+            className="min-h-0 w-full flex-1 object-contain"
+          />
+        </div>
+      </div>
+    )}
+    </>
   );
 }
+
+/** Payment screenshot attach field (Pyae, 2026-12-10 — like the
+ * Purchase invoice photo / Expense photo): camera capture or gallery
+ * pick, preview with change / remove. `existingUrl` is the saved
+ * photo on an edit form; the parent owns picked / removed state so
+ * the submit payload can carry them. */
+export function PaymentPhotoField({
+  existingUrl,
+  picked,
+  removed,
+  onPick,
+  onRemove,
+  onError,
+  ariaSuffix = "",
+}: {
+  existingUrl: string | null;
+  picked: PickedPaymentImage | null;
+  removed: boolean;
+  onPick: (img: PickedPaymentImage) => void;
+  onRemove: () => void;
+  onError: (msg: string) => void;
+  /** Appended to the picker aria-labels when several lines each carry
+   * their own screenshot field (e.g. " (လိုင်း 2)"). */
+  ariaSuffix?: string;
+}) {
+  const cameraRef = useRef<HTMLInputElement>(null);
+  const galleryRef = useRef<HTMLInputElement>(null);
+  const shownUrl = picked ? picked.previewUrl : removed ? null : existingUrl;
+
+  async function pick(file: File | undefined) {
+    if (!file) return;
+    if (file.type !== "image/jpeg" && file.type !== "image/png") {
+      onError("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      onError("ပုံက 5MB ထက် ကြီးနေပါတယ် — ပိုသေးတဲ့ ပုံ ရွေးပေးပါ");
+      return;
+    }
+    try {
+      const { dataBase64, mimeType } = await fileToBase64(file);
+      onPick({ dataBase64, mimeType, previewUrl: URL.createObjectURL(file) });
+      onError("");
+    } catch {
+      onError("ပုံ ဖတ်လို့ မရပါ — နောက်တစ်ပုံ စမ်းကြည့်ပါ");
+    }
+  }
+
+  return (
+    <div>
+      <span className={labelCls}>Payment screenshot ပုံ (မထည့်လည်းရ)</span>
+      <input
+        ref={cameraRef}
+        type="file"
+        accept="image/jpeg,image/png"
+        capture="environment"
+        className="hidden"
+        aria-label={`Camera နဲ့ payment screenshot ရိုက်မယ်${ariaSuffix}`}
+        onChange={(e) => {
+          void pick(e.target.files?.[0]);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={galleryRef}
+        type="file"
+        accept="image/jpeg,image/png"
+        className="hidden"
+        aria-label={`Gallery က payment screenshot ရွေးမယ်${ariaSuffix}`}
+        onChange={(e) => {
+          void pick(e.target.files?.[0]);
+          e.target.value = "";
+        }}
+      />
+      {shownUrl ? (
+        <div className="mt-1.5">
+          <img
+            src={shownUrl}
+            alt="Payment screenshot"
+            className="max-h-56 w-full rounded-xl border border-[var(--border)] object-contain"
+          />
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => cameraRef.current?.click()}
+              className="rounded-md bg-[var(--surface-alt)] px-3.5 py-2 text-sm font-bold text-[var(--text)]"
+            >
+              Camera နဲ့ ပြန်ရိုက်မယ်
+            </button>
+            <button
+              type="button"
+              onClick={() => galleryRef.current?.click()}
+              className="rounded-md bg-[var(--surface-alt)] px-3.5 py-2 text-sm font-bold text-[var(--text)]"
+            >
+              ပြောင်းမယ်
+            </button>
+            <button
+              type="button"
+              onClick={onRemove}
+              className="rounded-md px-3.5 py-2 text-sm font-bold text-[var(--danger)]"
+            >
+              ဖယ်မယ်
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="mt-1.5 grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => cameraRef.current?.click()}
+            className="flex flex-col items-center gap-1 rounded-xl border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-5 text-[var(--dim)]"
+          >
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+              <circle cx="12" cy="13" r="3" />
+            </svg>
+            <span className="text-sm font-semibold">Camera နဲ့ ရိုက်မယ်</span>
+            <span className="text-xs">Screenshot ကို တန်းရိုက်ပြီး တွဲမယ်</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => galleryRef.current?.click()}
+            className="flex flex-col items-center gap-1 rounded-xl border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-5 text-[var(--dim)]"
+          >
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <circle cx="9" cy="9" r="2" />
+              <path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" />
+            </svg>
+            <span className="text-sm font-semibold">Gallery က ရွေးမယ်</span>
+            <span className="text-xs">ရိုက်ပြီးသား screenshot ရွေးမယ်</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** One editable payment line inside PaymentFormModal. */
+type PaymentLineState = {
+  key: number;
+  amount: number | "";
+  method: string;
+  paidAt: string;
+  note: string;
+  picked: PickedPaymentImage | null;
+  imageRemoved: boolean;
+};
 
 /** Add / Edit payment form, shown as its own popup over the payments
  * view (the sample's second screenshot). Amount is prefilled by the
  * caller — the remaining due for an add, the payment's own amount for
- * an edit — and may not exceed `maxAmount`. */
+ * an edit — and may not exceed `maxAmount`. Add mode (`allowMultiple`)
+ * can carry several lines in one save (Pyae, 2026-12-10 — split
+ * transfers: "+ လိုင်းထပ်ထည့်မယ်" adds a line, each line has its own
+ * Method / Amount / Date / Note / Screenshot, the lines' total may not
+ * exceed the remaining due, and one Save records them all — sell
+ * voucher and purchase share this dialog). Edit stays single-line. */
 export function PaymentFormModal({
   heading,
   header,
   initial,
   maxAmount,
   showBy,
+  allowMultiple = false,
   error,
   pending,
   onSubmit,
@@ -202,33 +428,140 @@ export function PaymentFormModal({
 }: {
   heading: string;
   header: ReactNode;
-  initial: { amount: number; method: string; note: string; paidAt: string; byWhom: string };
+  initial: {
+    amount: number;
+    method: string;
+    note: string;
+    paidAt: string;
+    byWhom: string;
+    /** Saved screenshot on an edit form (null on add / none attached). */
+    imageUrl?: string | null;
+  };
   maxAmount: number;
   showBy: boolean;
+  /** Add mode: allow "+ လိုင်းထပ်ထည့်မယ်" extra payment lines. */
+  allowMultiple?: boolean;
   error: string;
   pending: boolean;
   onSubmit: (v: PaymentFormValues) => void;
   onClose: () => void;
 }) {
-  const [amount, setAmount] = useState<number | "">(initial.amount || "");
-  const [method, setMethod] = useState(initial.method);
-  const [paidAt, setPaidAt] = useState(initial.paidAt);
-  const [note, setNote] = useState(initial.note);
+  const { visiblePaymentMethods, paymentLabel } = useLocations();
+  const lineKeyRef = useRef(1);
+  const [lines, setLines] = useState<PaymentLineState[]>(() => [
+    {
+      key: 0,
+      amount: initial.amount || "",
+      method: initial.method,
+      paidAt: initial.paidAt,
+      note: initial.note,
+      picked: null,
+      imageRemoved: false,
+    },
+  ]);
   const [byWhom, setByWhom] = useState(initial.byWhom);
   const [localError, setLocalError] = useState("");
+  const total = lines.reduce((s, l) => s + (Number(l.amount) || 0), 0);
+  const overDue = allowMultiple && total > maxAmount;
+  // Revoke every line's screenshot preview URL on unmount.
+  const linesRef = useRef(lines);
+  linesRef.current = lines;
+  useEffect(() => {
+    return () => {
+      for (const l of linesRef.current)
+        if (l.picked) URL.revokeObjectURL(l.picked.previewUrl);
+    };
+  }, []);
+
+  function updateLine(key: number, patch: Partial<PaymentLineState>) {
+    setLines((prev) =>
+      prev.map((l) => (l.key === key ? { ...l, ...patch } : l)),
+    );
+  }
+
+  function addLine() {
+    const last = lines[lines.length - 1];
+    // Prefill the new line with whatever due is still unentered, so a
+    // split adds up to the due without mental arithmetic.
+    const remaining = maxAmount - total;
+    setLines((prev) => [
+      ...prev,
+      {
+        key: lineKeyRef.current++,
+        amount: remaining > 0 ? remaining : "",
+        method: visiblePaymentMethods[0]?.code ?? last?.method ?? "cash",
+        paidAt: last?.paidAt || todayStr(),
+        note: "",
+        picked: null,
+        imageRemoved: false,
+      },
+    ]);
+    setLocalError("");
+  }
+
+  function removeLine(key: number) {
+    const line = lines.find((l) => l.key === key);
+    if (line?.picked) URL.revokeObjectURL(line.picked.previewUrl);
+    setLines((prev) => prev.filter((l) => l.key !== key));
+    setLocalError("");
+  }
+
+  // Picker = visible registry methods; an edit whose method was since
+  // hidden keeps it as an extra option so saving doesn't force a change.
+  function methodOptionsFor(method: string) {
+    return visiblePaymentMethods.some((m) => m.code === method)
+      ? visiblePaymentMethods
+      : [
+          ...visiblePaymentMethods,
+          { code: method, label: paymentLabel(method), hidden: true },
+        ];
+  }
 
   function submit() {
-    const a = Number(amount);
-    if (!a || a <= 0) {
-      setLocalError("ငွေ ပမာဏ ထည့်ပါ");
+    for (const [i, line] of lines.entries()) {
+      const a = Number(line.amount);
+      if (!a || a <= 0) {
+        setLocalError(
+          allowMultiple && lines.length > 1
+            ? `လိုင်း ${i + 1} — ငွေ ပမာဏ ထည့်ပါ`
+            : "ငွေ ပမာဏ ထည့်ပါ",
+        );
+        return;
+      }
+    }
+    if (total > maxAmount) {
+      setLocalError(
+        allowMultiple && lines.length > 1
+          ? `စုစုပေါင်း ${ks(total)} က ကျန်ငွေ ${ks(maxAmount)} ထက် များနေပါတယ် — လိုင်းတွေ ပြန်စစ်ပေးပါ`
+          : `ငွေ ပမာဏ က ${ks(maxAmount)} ထက် များလို့ မရပါ`,
+      );
       return;
     }
-    if (a > maxAmount) {
-      setLocalError(`ငွေ ပမာဏ က ${ks(maxAmount)} ထက် များလို့ မရပါ`);
-      return;
-    }
+    const first = lines[0];
+    if (!first) return;
     setLocalError("");
-    onSubmit({ amount: a, method, note: note.trim(), paidAt, byWhom: byWhom.trim() });
+    onSubmit({
+      amount: total,
+      method: first.method,
+      note: first.note.trim(),
+      paidAt: first.paidAt,
+      byWhom: byWhom.trim(),
+      image: first.picked
+        ? { dataBase64: first.picked.dataBase64, mimeType: first.picked.mimeType }
+        : undefined,
+      removeImage: first.imageRemoved && !first.picked,
+      lines: allowMultiple
+        ? lines.map((l) => ({
+            amount: Number(l.amount),
+            method: l.method,
+            note: l.note.trim(),
+            paidAt: l.paidAt,
+            image: l.picked
+              ? { dataBase64: l.picked.dataBase64, mimeType: l.picked.mimeType }
+              : undefined,
+          }))
+        : undefined,
+    });
   }
 
   return (
@@ -247,46 +580,161 @@ export function PaymentFormModal({
             </button>
           </div>
           {header}
-          <div className="mt-3 space-y-2.5">
-            <label className={labelCls}>
-              Payment Method
-              <select
-                value={method}
-                onChange={(e) => setMethod(e.target.value)}
-                aria-label="Payment method ရွေးရန်"
-                className={`mt-0.5 ${inputCls}`}
+          <div className="mt-3 space-y-3">
+            {lines.map((line, i) => {
+              const suffix = lines.length > 1 ? ` (လိုင်း ${i + 1})` : "";
+              const fields = (
+                <>
+                  <label className={labelCls}>
+                    Payment Method
+                    <select
+                      value={line.method}
+                      onChange={(e) =>
+                        updateLine(line.key, { method: e.target.value })
+                      }
+                      aria-label={`Payment method ရွေးရန်${suffix}`}
+                      className={`mt-0.5 ${inputCls}`}
+                    >
+                      {methodOptionsFor(line.method).map((m) => (
+                        <option key={m.code} value={m.code}>
+                          {m.label}
+                          {m.hidden ? " (ဖျောက်ထားတယ်)" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className={labelCls}>
+                    Paid on (ပေးတဲ့ ရက်စွဲ)
+                    <input
+                      type="date"
+                      value={line.paidAt}
+                      onChange={(e) =>
+                        updateLine(line.key, { paidAt: e.target.value })
+                      }
+                      aria-label={`ပေးတဲ့ ရက်စွဲ${suffix}`}
+                      className={`mt-0.5 ${inputCls}`}
+                    />
+                  </label>
+                  <label className={labelCls}>
+                    Amount (Ks)
+                    <input
+                      {...FIELDS.addSalePayment.amount}
+                      type="number"
+                      inputMode="numeric"
+                      value={line.amount}
+                      onChange={(e) =>
+                        updateLine(line.key, {
+                          amount:
+                            e.target.value === ""
+                              ? ""
+                              : Number(e.target.value),
+                        })
+                      }
+                      aria-label={`ငွေ ပမာဏ${suffix}`}
+                      className={`mt-0.5 text-right tabular-nums ${inputCls}`}
+                    />
+                  </label>
+                  <label className={labelCls}>
+                    Payment Note (မှတ်ချက်)
+                    <input
+                      {...FIELDS.addSalePayment.note}
+                      value={line.note}
+                      onChange={(e) =>
+                        updateLine(line.key, { note: e.target.value })
+                      }
+                      aria-label={`Payment မှတ်ချက်${suffix}`}
+                      className={`mt-0.5 ${inputCls}`}
+                    />
+                  </label>
+                  <PaymentPhotoField
+                    existingUrl={i === 0 ? (initial.imageUrl ?? null) : null}
+                    picked={line.picked}
+                    removed={line.imageRemoved}
+                    ariaSuffix={suffix}
+                    onPick={(img) => {
+                      if (line.picked)
+                        URL.revokeObjectURL(line.picked.previewUrl);
+                      updateLine(line.key, {
+                        picked: img,
+                        imageRemoved: false,
+                      });
+                    }}
+                    onRemove={() => {
+                      if (line.picked)
+                        URL.revokeObjectURL(line.picked.previewUrl);
+                      updateLine(line.key, {
+                        picked: null,
+                        imageRemoved: true,
+                      });
+                    }}
+                    onError={setLocalError}
+                  />
+                </>
+              );
+              return lines.length > 1 ? (
+                <div
+                  key={line.key}
+                  className="space-y-2.5 rounded-xl border border-[var(--border)] p-3"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-bold text-[var(--text)]">
+                      လိုင်း {i + 1}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => removeLine(line.key)}
+                      aria-label={`လိုင်း ${i + 1} ဖယ်မယ်`}
+                      className="rounded-md px-2.5 py-1 text-[13px] font-bold text-[var(--danger)]"
+                    >
+                      ဖယ်မယ်
+                    </button>
+                  </div>
+                  {fields}
+                </div>
+              ) : (
+                <div key={line.key} className="space-y-2.5">
+                  {fields}
+                </div>
+              );
+            })}
+            {allowMultiple && lines.length < 10 && (
+              <button
+                type="button"
+                onClick={addLine}
+                className="w-full rounded-lg border border-dashed border-[var(--accent)] py-2 font-bold text-[var(--accent)]"
               >
-                {PAYMENT_METHODS.map((m) => (
-                  <option key={m} value={m}>
-                    {SUPPLIER_PAYMENT_LABELS[m]}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className={labelCls}>
-              Paid on (ပေးတဲ့ ရက်စွဲ)
-              <input
-                type="date"
-                value={paidAt}
-                onChange={(e) => setPaidAt(e.target.value)}
-                aria-label="ပေးတဲ့ ရက်စွဲ"
-                className={`mt-0.5 ${inputCls}`}
-              />
-            </label>
-            <label className={labelCls}>
-              Amount (Ks)
-              <input
-                {...FIELDS.addSalePayment.amount}
-                type="number"
-                inputMode="numeric"
-                value={amount}
-                onChange={(e) =>
-                  setAmount(e.target.value === "" ? "" : Number(e.target.value))
-                }
-                aria-label="ငွေ ပမာဏ"
-                className={`mt-0.5 text-right tabular-nums ${inputCls}`}
-              />
-            </label>
+                + လိုင်းထပ်ထည့်မယ်
+              </button>
+            )}
+            {allowMultiple && (
+              <div className="space-y-1 rounded-lg bg-[var(--surface-alt)] px-3 py-2.5 text-sm">
+                <div className="flex justify-between">
+                  <span className="text-[var(--dim)]">စုစုပေါင်း</span>
+                  <span
+                    className={`font-bold tabular-nums ${
+                      overDue ? "text-[var(--danger)]" : "text-[var(--text)]"
+                    }`}
+                  >
+                    {ks(total)}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[var(--dim)]">ကျန်ငွေ (Due)</span>
+                  <span className="font-bold tabular-nums text-[var(--text)]">
+                    {ks(maxAmount)}
+                  </span>
+                </div>
+                {overDue && (
+                  <p
+                    role="alert"
+                    className="pt-0.5 text-[13px] font-semibold text-[var(--danger)]"
+                  >
+                    စုစုပေါင်း က ကျန်ငွေ ထက် များနေပါတယ် — လိုင်းတွေ
+                    ပြန်စစ်ပေးပါ
+                  </p>
+                )}
+              </div>
+            )}
             {showBy && (
               <label className={labelCls}>
                 လုပ်ဆောင်သူ (By)
@@ -299,16 +747,6 @@ export function PaymentFormModal({
                 />
               </label>
             )}
-            <label className={labelCls}>
-              Payment Note (မှတ်ချက်)
-              <input
-                {...FIELDS.addSalePayment.note}
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                aria-label="Payment မှတ်ချက်"
-                className={`mt-0.5 ${inputCls}`}
-              />
-            </label>
           </div>
           {(localError || error) && (
             <p

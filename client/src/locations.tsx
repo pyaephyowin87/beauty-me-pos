@@ -15,7 +15,13 @@ import { createContext, useContext, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
 import { useAuth } from "./auth";
-import { LOCATION_LABELS, LOCATION_LABELS_MM } from "./lib";
+import {
+DEFAULT_PAYMENT_METHODS,
+LOCATION_LABELS,
+LOCATION_LABELS_MM,
+PAYMENT_LABELS,
+type PaymentMethodEntry,
+} from "./lib";
 
 export type SettingsData = ApiResponse<typeof api, "getSettings">;
 
@@ -39,6 +45,17 @@ export const DEFAULT_MESSENGER_PAGES = [
   "Beauty & Me",
 ];
 export type BizLocation = SettingsData["locations"][number];
+
+/** Website↔POS master switch gate (client side of the server's
+ * isWebsiteSyncEnabled — Pyae, 2026-12-09). OFF by default; while it
+ * returns false the website works standalone and no sync UI or data
+ * flow may assume a connection. Future sync code checks this (or
+ * the `websiteSyncEnabled` context field) — never a raw setting. */
+export function isWebsiteSyncEnabled(
+  settings: SettingsData | undefined,
+): boolean {
+  return settings?.websiteSyncEnabled === true;
+}
 
 const FALLBACK_LOCATIONS: BizLocation[] = [
   { id: 0, code: "retail", name: "Retail", kind: "sale", invoiceLayout: "retail", isActive: true, isBuiltin: true, stockQty: 0, saleCount: 0 },
@@ -64,6 +81,18 @@ type LocationsCtx = {
   shippingMethods: string[];
   /** Messenger Page list for the voucher Source picker (Settings-editable). */
   messengerPages: string[];
+  /** Payment Methods registry (Settings-editable) — every entry,
+   * hidden ones included (Settings list + old-record labels). */
+  paymentMethods: PaymentMethodEntry[];
+  /** Visible payment methods — every payment picker's source. */
+  visiblePaymentMethods: PaymentMethodEntry[];
+  /** Display label for a payment method code: the registry label
+   * (renames apply everywhere, hidden methods included), else the
+   * built-in label ("credit" included), else the raw code. */
+  paymentLabel: (code: string) => string;
+  /** Website↔POS master switch (Settings → Website ချိတ်ဆက်မှု).
+   * False until settings load and whenever the switch is OFF. */
+  websiteSyncEnabled: boolean;
   /** Every registered location, inactive ones included (Settings list). */
   allLocations: BizLocation[];
   /** Active locations only — the pickers' source. */
@@ -91,6 +120,13 @@ const Ctx = createContext<LocationsCtx>({
   settings: undefined,
   shippingMethods: DEFAULT_SHIPPING_METHODS,
   messengerPages: DEFAULT_MESSENGER_PAGES,
+  paymentMethods: DEFAULT_PAYMENT_METHODS,
+  visiblePaymentMethods: DEFAULT_PAYMENT_METHODS,
+  paymentLabel: (code) =>
+    DEFAULT_PAYMENT_METHODS.find((m) => m.code === code)?.label ??
+    PAYMENT_LABELS[code] ??
+    code,
+  websiteSyncEnabled: false,
   allLocations: FALLBACK_LOCATIONS,
   locations: FALLBACK_LOCATIONS,
   stockLocs: FALLBACK_LOCATIONS,
@@ -127,6 +163,22 @@ export function LocationsProvider({ children }: { children: ReactNode }) {
       settings?.messengerPages && settings.messengerPages.length > 0
         ? settings.messengerPages
         : DEFAULT_MESSENGER_PAGES,
+    paymentMethods:
+      settings?.paymentMethods && settings.paymentMethods.length > 0
+        ? settings.paymentMethods
+        : DEFAULT_PAYMENT_METHODS,
+    visiblePaymentMethods: (
+      settings?.paymentMethods && settings.paymentMethods.length > 0
+        ? settings.paymentMethods
+        : DEFAULT_PAYMENT_METHODS
+    ).filter((m) => !m.hidden),
+    paymentLabel: (code) =>
+      (settings?.paymentMethods ?? DEFAULT_PAYMENT_METHODS).find(
+        (m) => m.code === code,
+      )?.label ??
+      PAYMENT_LABELS[code] ??
+      code,
+    websiteSyncEnabled: isWebsiteSyncEnabled(settings),
     allLocations,
     locations,
     stockLocs: locations,

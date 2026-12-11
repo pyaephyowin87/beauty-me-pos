@@ -1011,6 +1011,13 @@ const PERMISSION_SECTIONS: {
       { key: "reports.trending", label: "Trending Products Report ကြည့်ရန်" },
       { key: "reports.product_sell", label: "Product Sell Report ကြည့်ရန်" },
       { key: "reports.product_purchase", label: "Product Purchase Report ကြည့်ရန်" },
+      // Batch Cost Report (Pyae, 2026-12-11): every live batch's
+      // remaining qty + unit cost in one list. Its OWN toggle,
+      // default off for every non-Admin role (Admin always holds
+      // every key) — and even with the toggle, the cost columns
+      // stay Admin-only (canViewCost), so a non-Admin holder sees
+      // product / SKU / location / expiry / qty only.
+      { key: "reports.batch_cost", label: "Batch ဝယ်ဈေး Report ကြည့်ရန်" },
       { key: "reports.purchase_payment", label: "Purchase Payment Report ကြည့်ရန်" },
       { key: "reports.sell_payment", label: "Sell Payment Report ကြည့်ရန်" },
       { key: "reports.supplier_customer", label: "Supplier & Customer Report ကြည့်ရန်" },
@@ -1069,7 +1076,7 @@ const ALL_PERMISSION_KEYS = new Set(
   PERMISSION_SECTIONS.flatMap((s) => s.keys.map((k) => k.key)),
 );
 
-/** The 13 reports and the permission key that opens each one (Pyae,
+/** The reports and the permission key that opens each one (Pyae,
  * 2026-12-09): report actions take the report id being viewed and
  * refuse unless the login's role holds reports.view (the tab gate)
  * AND that report's own key. The client dropdown filters by the
@@ -1083,6 +1090,7 @@ const REPORT_PERMISSION_BY_ID: Record<string, { key: string; label: string }> = 
   trending: { key: "reports.trending", label: "Trending Products Report" },
   productSell: { key: "reports.product_sell", label: "Product Sell Report" },
   productPurchase: { key: "reports.product_purchase", label: "Product Purchase Report" },
+  batchCost: { key: "reports.batch_cost", label: "Batch ဝယ်ဈေး Report" },
   purchasePayment: { key: "reports.purchase_payment", label: "Purchase Payment Report" },
   sellPayment: { key: "reports.sell_payment", label: "Sell Payment Report" },
   supplierCustomer: { key: "reports.supplier_customer", label: "Supplier & Customer Report" },
@@ -10843,6 +10851,122 @@ export const Actions = {
         stockValueByLocation: canViewCost
           ? Object.fromEntries(locCodes.map((c) => [c, valueByLoc.get(c) ?? 0]))
           : {},
+      };
+    },
+  }),
+
+  getBatchCostReport: defineAction({
+    description:
+      "Batch ဝယ်ဈေး Report (Pyae, 2026-12-11): EVERY live batch (qty remaining > 0) across all locations — Retail / Wholesale / Warehouse / MLM Warehouse and any location added later — in one list: product + option, SKU, location, expiry, remaining qty, unit cost (ဝယ်ဈေး) and batch value (remaining qty × unit cost), with the filtered totals (total qty + total stock value) at the bottom. Sorted by expiry, soonest first, batches with no expiry date last. Location, brand and search (product / option / SKU / brand) filters combine server-side, and the totals follow the same filter; the brand + location lists for the filter dropdowns come back unfiltered. Stationery batches are a separate system and never appear here. Permission-gated like every report: the login must hold reports.view + reports.batch_cost (its own Roles toggle, default off for every non-Admin role) or the call is refused. Unit cost, batch value and the total value are Admin-view only (canViewCost): a non-Admin login — even one holding the toggle — gets them as null, so no cost figure ever reaches a staff client or its export.",
+    request: z.object({
+      // Filter params are free-form like the other report filters:
+      // an unknown location code simply matches nothing. Brand ""
+      // means products with no brand entered; omitted = all brands.
+      location: stockLocation.optional(),
+      brand: z.string().trim().max(200).optional(),
+      search: z.string().trim().max(200).default(""),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewCost: z.boolean(),
+      rows: z.array(
+        z.object({
+          batchId: z.number(),
+          productName: z.string(),
+          optionName: z.string(),
+          brand: z.string(),
+          sku: z.string(),
+          location: z.string(),
+          expiryDate: z.string().nullable(),
+          qtyRemaining: z.number(),
+          unitCost: z.number().nullable(),
+          batchValue: z.number().nullable(),
+        }),
+      ),
+      totalQty: z.number(),
+      totalValue: z.number().nullable(),
+      // Unfiltered filter-dropdown sources: every brand / location
+      // code that currently holds a live batch.
+      brands: z.array(z.string()),
+      locations: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      await requireReportPermission(ctx, args.viewerAuth, "batchCost");
+      const db = ctx.db<typeof schema>();
+      const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
+      // Live batches only, soonest expiry first and no-expiry last
+      // (the FIFO order the sale engine uses); product / location /
+      // batch id break ties so the list is stable between loads.
+      const all = await db
+        .select({
+          batchId: schema.batches.id,
+          productName: schema.products.name,
+          optionName: schema.productOptions.name,
+          brand: schema.products.brand,
+          sku: schema.productOptions.sku,
+          location: schema.batches.location,
+          expiryDate: schema.batches.expiryDate,
+          qtyRemaining: schema.batches.qtyRemaining,
+          costPrice: schema.batches.costPrice,
+        })
+        .from(schema.batches)
+        .innerJoin(
+          schema.productOptions,
+          eq(schema.batches.optionId, schema.productOptions.id),
+        )
+        .innerJoin(
+          schema.products,
+          eq(schema.productOptions.productId, schema.products.id),
+        )
+        .where(sql`${schema.batches.qtyRemaining} > 0`)
+        .orderBy(
+          sql`(${schema.batches.expiryDate} is null)`,
+          asc(schema.batches.expiryDate),
+          asc(schema.products.name),
+          asc(schema.batches.location),
+          asc(schema.batches.id),
+        );
+      const brands = [...new Set(all.map((r) => r.brand.trim()))].sort((a, b) =>
+        a === "" ? 1 : b === "" ? -1 : a.localeCompare(b),
+      );
+      const locations = [...new Set(all.map((r) => r.location))];
+      const q = args.search.toLowerCase();
+      const filtered = all.filter((r) => {
+        if (args.location && r.location !== args.location) return false;
+        if (args.brand !== undefined && r.brand.trim() !== args.brand)
+          return false;
+        if (
+          q !== "" &&
+          ![r.productName, r.optionName, r.sku, r.brand, r.location].some((f) =>
+            f.toLowerCase().includes(q),
+          )
+        )
+          return false;
+        return true;
+      });
+      const totalQty = filtered.reduce((sum, r) => sum + r.qtyRemaining, 0);
+      const totalValue = filtered.reduce(
+        (sum, r) => sum + r.qtyRemaining * r.costPrice,
+        0,
+      );
+      return {
+        canViewCost,
+        rows: filtered.map((r) => ({
+          batchId: r.batchId,
+          productName: r.productName,
+          optionName: r.optionName,
+          brand: r.brand,
+          sku: r.sku,
+          location: r.location,
+          expiryDate: r.expiryDate,
+          qtyRemaining: r.qtyRemaining,
+          unitCost: canViewCost ? r.costPrice : null,
+          batchValue: canViewCost ? r.qtyRemaining * r.costPrice : null,
+        })),
+        totalQty,
+        totalValue: canViewCost ? totalValue : null,
+        brands,
+        locations,
       };
     },
   }),

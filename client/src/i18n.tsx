@@ -269,6 +269,7 @@ const STRINGS: Record<string, Entry> = {
   "ropt.trending": { my: "Trending Products", en: "Trending Products" },
   "ropt.productSell": { my: "Product Sell Report", en: "Product Sell Report" },
   "ropt.productPurchase": { my: "Product Purchase Report", en: "Product Purchase Report" },
+  "ropt.batchCost": { my: "Batch ဝယ်ဈေး (Batch Cost Report)", en: "Batch Cost Report" },
   "ropt.purchasePayment": { my: "Purchase Payment Report", en: "Purchase Payment Report" },
   "ropt.sellPayment": { my: "Sell Payment Report", en: "Sell Payment Report" },
   "ropt.supplierCustomer": { my: "Supplier & Customer Report", en: "Supplier & Customer Report" },

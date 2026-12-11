@@ -1,5 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import { useAuth } from "./auth";
 import { useLocations } from "./locations";
@@ -17,6 +19,8 @@ import { DateRangeFilter, presetRangeMs, type DateRange } from "./DateRangeFilte
 import { useLang } from "./i18n";
 import { DataTable, ExportButtons, Td, Th } from "./DataTable";
 import { sourceLabel } from "./SourceFields";
+
+const FIELDS = actionFields<typeof Actions>();
 
 type ReportData = ApiResponse<typeof api, "getReport">;
 type GroupRow = ReportData["byProduct"][number];
@@ -47,6 +51,7 @@ type ReportId =
   | "trending"
   | "productSell"
   | "productPurchase"
+  | "batchCost"
   | "purchasePayment"
   | "sellPayment"
   | "supplierCustomer"
@@ -66,6 +71,10 @@ const REPORT_OPTIONS: { id: ReportId; labelKey: string; permission: string }[] =
   { id: "trending", labelKey: "ropt.trending", permission: "reports.trending" },
   { id: "productSell", labelKey: "ropt.productSell", permission: "reports.product_sell" },
   { id: "productPurchase", labelKey: "ropt.productPurchase", permission: "reports.product_purchase" },
+  // Batch ဝယ်ဈေး (Pyae, 2026-12-11): every live batch's remaining
+  // qty + unit cost in one list — its own toggle (default off for
+  // non-Admin roles); cost columns stay Admin-only server-side.
+  { id: "batchCost", labelKey: "ropt.batchCost", permission: "reports.batch_cost" },
   { id: "purchasePayment", labelKey: "ropt.purchasePayment", permission: "reports.purchase_payment" },
   { id: "sellPayment", labelKey: "ropt.sellPayment", permission: "reports.sell_payment" },
   { id: "supplierCustomer", labelKey: "ropt.supplierCustomer", permission: "reports.supplier_customer" },
@@ -1008,6 +1017,13 @@ export function ReportsScreen() {
   // never reach staff). Both combine with the date range + search.
   const [purchaseLocFilter, setPurchaseLocFilter] = useState<string>("all");
   const [supplierFilter, setSupplierFilter] = useState<string>("all");
+  // Batch ဝယ်ဈေး filters (Pyae, 2026-12-11): location among ALL
+  // stock locations + brand — both applied server-side together
+  // with the search box (debounced below), so the totals and the
+  // export always follow exactly what is shown. Brand "all" = every
+  // brand; "" = products with no brand entered.
+  const [batchLocFilter, setBatchLocFilter] = useState<string>("all");
+  const [batchBrandFilter, setBatchBrandFilter] = useState<string>("all");
   // Reference No tap → that purchase's detail popup.
   const [detailPurchaseId, setDetailPurchaseId] = useState<number | null>(null);
   const [selectedId, setSelectedId] = useState<ReportId>("pnl");
@@ -1038,6 +1054,14 @@ export function ReportsScreen() {
   // its own per-tab search, so this box hides there.
   const [reportQuery, setReportQuery] = useState("");
   const rq = reportQuery.trim().toLowerCase();
+  // The Batch ဝယ်ဈေး search runs server-side (with its location /
+  // brand filters), so it is debounced instead of refetching on
+  // every keystroke.
+  const [batchSearch, setBatchSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setBatchSearch(reportQuery.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [reportQuery]);
   const match = (...fields: (string | null | undefined)[]) =>
     rq === "" || fields.some((f) => (f ?? "").toLowerCase().includes(rq));
 
@@ -1058,6 +1082,7 @@ export function ReportsScreen() {
     ].includes(reportId);
   const needStock = reportId !== undefined && ["stock", "expiry"].includes(reportId);
   const needAdj = reportId === "adjustment";
+  const needBatchCost = reportId === "batchCost";
   const needVoucherHistory = reportId === "voucherEditHistory";
 
   const report = useQuery({
@@ -1135,6 +1160,24 @@ export function ReportsScreen() {
     enabled: needAdj,
   });
 
+  const batchCost = useQuery({
+    queryKey: [
+      "batchCostReport",
+      batchLocFilter,
+      batchBrandFilter,
+      batchSearch,
+      isAdmin ? "admin" : "staff",
+    ],
+    queryFn: () =>
+      api.getBatchCostReport({
+        location: batchLocFilter === "all" ? undefined : batchLocFilter,
+        brand: batchBrandFilter === "all" ? undefined : batchBrandFilter,
+        search: batchSearch,
+        viewerAuth,
+      }),
+    enabled: needBatchCost,
+  });
+
   const voucherHistory = useQuery({
     queryKey: ["voucherEditHistory", range.fromMs, range.toMs, locFilter],
     queryFn: () =>
@@ -1201,7 +1244,12 @@ export function ReportsScreen() {
   }
 
   const queryError =
-    report.error ?? hub.error ?? stock.error ?? adjustments.error ?? voucherHistory.error;
+    report.error ??
+    hub.error ??
+    stock.error ??
+    adjustments.error ??
+    batchCost.error ??
+    voucherHistory.error;
 
   return (
     <div className="mx-auto max-w-[1800px] px-3 pb-28 pt-3 sm:px-4 lg:px-6 lg:pb-8">
@@ -1318,8 +1366,78 @@ export function ReportsScreen() {
         </div>
       )}
 
+      {/* Batch ဝယ်ဈေး filters (Pyae, 2026-12-11): location among
+          ALL stock locations (Retail / Wholesale / Warehouse / MLM,
+          plus any code still holding batches) + brand. Both combine
+          with the search box below; totals + export follow. */}
+      {reportId === "batchCost" && (
+        <div className="mt-2 flex flex-wrap items-end gap-2">
+          <label className="min-w-40 flex-1 sm:max-w-56">
+            <span className="text-xs font-semibold text-[var(--dim)]">Location</span>
+            <select
+              value={batchLocFilter}
+              onChange={(e) => setBatchLocFilter(e.target.value)}
+              aria-label="Location နဲ့ စစ်ရန်"
+              className="mt-0.5 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
+            >
+              <option value="all">{t("reports.allLocations")}</option>
+              {stockLocs.map((l) => (
+                <option key={l.code} value={l.code}>
+                  {locLabel(l.code)}
+                </option>
+              ))}
+              {(batchCost.data?.locations ?? [])
+                .filter((code) => !stockLocs.some((l) => l.code === code))
+                .map((code) => (
+                  <option key={code} value={code}>
+                    {locLabel(code)}
+                  </option>
+                ))}
+            </select>
+          </label>
+          <label className="min-w-40 flex-1 sm:max-w-64">
+            <span className="text-xs font-semibold text-[var(--dim)]">Brand</span>
+            <select
+              value={batchBrandFilter}
+              onChange={(e) => setBatchBrandFilter(e.target.value)}
+              aria-label="Brand နဲ့ စစ်ရန်"
+              className="mt-0.5 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
+            >
+              <option value="all">Brand အားလုံး</option>
+              {(batchCost.data?.brands ?? []).map((b) => (
+                <option key={b || "__none__"} value={b}>
+                  {b || "Brand မရှိ"}
+                </option>
+              ))}
+              {batchBrandFilter !== "all" &&
+                !(batchCost.data?.brands ?? []).includes(batchBrandFilter) && (
+                  <option value={batchBrandFilter}>
+                    {batchBrandFilter || "Brand မရှိ"}
+                  </option>
+                )}
+            </select>
+          </label>
+          {(batchLocFilter !== "all" ||
+            batchBrandFilter !== "all" ||
+            reportQuery !== "") && (
+            <button
+              type="button"
+              onClick={() => {
+                setBatchLocFilter("all");
+                setBatchBrandFilter("all");
+                setReportQuery("");
+              }}
+              className="py-2 text-[13px] font-semibold text-[var(--accent)] underline underline-offset-2"
+            >
+              Filter တွေ ရှင်းမယ်
+            </button>
+          )}
+        </div>
+      )}
+
       {reportId !== "pnl" && (
         <input
+          {...FIELDS.getBatchCostReport.search}
           type="search"
           value={reportQuery}
           onChange={(e) => setReportQuery(e.target.value)}
@@ -2158,6 +2276,136 @@ export function ReportsScreen() {
                           : "MLM purchase — ရန်ကုန် ရောက်ပြီးသား qty နဲ့ MLM မှာ ကျန်နေသေးတဲ့ qty ကို ခွဲပြထားပါတယ်။"}
                     </p>
                   )}
+                </>
+              );
+            })()}
+        </>
+      )}
+
+      {/* ---------- Batch ဝယ်ဈေး Report ---------- */}
+      {reportId === "batchCost" && (
+        <>
+          {batchCost.isPending && (
+            <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>
+          )}
+          {batchCost.data &&
+            (() => {
+              const bc = batchCost.data;
+              // Cost columns exist only when the server sent them
+              // (Admin login) — a toggle-holding non-Admin gets null
+              // costs, so neither the columns nor the export carry
+              // any cost figure for them.
+              const showCost = bc.canViewCost;
+              if (bc.rows.length === 0)
+                return (
+                  <EmptyNote
+                    text={
+                      batchLocFilter === "all" &&
+                      batchBrandFilter === "all" &&
+                      batchSearch === ""
+                        ? "ကျန်တဲ့ batch မရှိသေးပါ"
+                        : t("common.noResults")
+                    }
+                  />
+                );
+              return (
+                <>
+                  <ExportButtons
+                    data={{
+                      label: "Batch Cost Report",
+                      filename: "batch-cost-report",
+                      headers: [
+                        "Product",
+                        "SKU",
+                        "Location",
+                        "Expiry",
+                        "Qty Remaining",
+                        ...(showCost ? ["Unit Cost", "Batch Value"] : []),
+                      ],
+                      rows: bc.rows.map((r) => [
+                        r.optionName
+                          ? `${r.productName} (${r.optionName})`
+                          : r.productName,
+                        r.sku,
+                        locLabel(r.location),
+                        r.expiryDate ? fmtDate(r.expiryDate) : "",
+                        r.qtyRemaining,
+                        ...(showCost
+                          ? [r.unitCost ?? "", r.batchValue ?? ""]
+                          : []),
+                      ]),
+                    }}
+                  />
+                  <DataTable
+                    ariaLabel="Batch Cost Report"
+                    minWidth={showCost ? 1080 : 820}
+                  >
+                    <thead>
+                      <tr>
+                        <Th>Product</Th>
+                        <Th>SKU</Th>
+                        <Th>Location</Th>
+                        <Th>Expiry</Th>
+                        <Th numeric>ကျန် qty</Th>
+                        {showCost && <Th numeric>ဝယ်ဈေး</Th>}
+                        {showCost && <Th numeric>Batch တန်ဖိုး</Th>}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {bc.rows.map((r) => (
+                        <tr key={r.batchId}>
+                          <Td className="min-w-52 font-semibold">
+                            {r.productName}
+                            {r.optionName && (
+                              <span className="font-normal text-[var(--dim)]">
+                                {" "}
+                                ({r.optionName})
+                              </span>
+                            )}
+                            {r.brand && (
+                              <span className="block text-xs font-normal text-[var(--dim)]">
+                                {r.brand}
+                              </span>
+                            )}
+                          </Td>
+                          <Td className="whitespace-nowrap tabular-nums">
+                            {r.sku || "—"}
+                          </Td>
+                          <Td className="whitespace-nowrap">
+                            {locLabel(r.location)}
+                          </Td>
+                          <Td className="whitespace-nowrap tabular-nums">
+                            {r.expiryDate ? fmtDate(r.expiryDate) : "—"}
+                          </Td>
+                          <Td numeric className="font-bold">
+                            {num(r.qtyRemaining)} ခု
+                          </Td>
+                          {showCost && (
+                            <Td numeric>
+                              {r.unitCost !== null ? ks(r.unitCost) : "—"}
+                            </Td>
+                          )}
+                          {showCost && (
+                            <Td numeric className="font-bold">
+                              {r.batchValue !== null ? ks(r.batchValue) : "—"}
+                            </Td>
+                          )}
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot>
+                      <tr className="border-t-2 border-[var(--border)] bg-[var(--surface-alt)] font-bold">
+                        <Td colSpan={4}>စုစုပေါင်း</Td>
+                        <Td numeric>{num(bc.totalQty)} ခု</Td>
+                        {showCost && <Td numeric>—</Td>}
+                        {showCost && (
+                          <Td numeric>
+                            {bc.totalValue !== null ? ks(bc.totalValue) : "—"}
+                          </Td>
+                        )}
+                      </tr>
+                    </tfoot>
+                  </DataTable>
                 </>
               );
             })()}

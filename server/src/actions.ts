@@ -377,13 +377,122 @@ async function purchaseOptionLabels(
   return out;
 }
 
+/** MLM landed quantities per source batch (Pyae, 2026-12-11 — the
+ * Product Purchase Report shows MLM purchases at their Yangon-arrival
+ * cost): for each MLM purchase batch, how many units were RECEIVED in
+ * Yangon (Retail / Wholesale / Warehouse) on completed MLM-outbound
+ * transfers, and the total landed value of those units at their
+ * destination batch costs (Σ received × destination batch cost — the
+ * destination cost already carries the kg-allocated transport, so
+ * landed unit cost = this value ÷ received qty, a weighted average
+ * across transfers). Shortfall units (sent − received) never enter:
+ * only the received count is summed, and their transport share already
+ * sits in the auto Stock Adjustment loss. Legacy completed picks with
+ * no recorded destination batch fall back to pick cost +
+ * transport_per_unit (0 on pre-allocation transfers, whose shipping
+ * sits in a Delivery expense — landed then equals the MLM cost,
+ * exactly like their destination batches). Report display only: no
+ * purchase, batch, due or adjustment record is touched. */
+async function mlmLandedByBatch(
+  ctx: Ctx,
+  batchIds: number[],
+): Promise<Map<number, { receivedQty: number; landedValue: number }>> {
+  const out = new Map<number, { receivedQty: number; landedValue: number }>();
+  if (batchIds.length === 0) return out;
+  const mlmCode = await mlmLocationCode(ctx);
+  if (mlmCode === undefined) return out;
+  const db = ctx.db<typeof schema>();
+  const picks = await db
+    .select()
+    .from(schema.stockTransferItemBatches)
+    .where(inArray(schema.stockTransferItemBatches.batchId, batchIds));
+  if (picks.length === 0) return out;
+  const tItems = await db
+    .select()
+    .from(schema.stockTransferItems)
+    .where(
+      inArray(
+        schema.stockTransferItems.id,
+        [...new Set(picks.map((p) => p.itemId))],
+      ),
+    );
+  const transferIdByItem = new Map(tItems.map((t) => [t.id, t.transferId]));
+  const transferIds = [...new Set(tItems.map((t) => t.transferId))];
+  const transfers =
+    transferIds.length > 0
+      ? await db
+          .select()
+          .from(schema.stockTransfers)
+          .where(inArray(schema.stockTransfers.id, transferIds))
+      : [];
+  // Only a COMPLETED transfer out of MLM Warehouse to a Yangon
+  // location has landed — Pending / In Transit units have not
+  // arrived, and a transfer back into MLM never left.
+  const landedTransferIds = new Set(
+    transfers
+      .filter(
+        (t) =>
+          t.status === "completed" &&
+          t.fromLocation === mlmCode &&
+          t.toLocation !== mlmCode,
+      )
+      .map((t) => t.id),
+  );
+  if (landedTransferIds.size === 0) return out;
+  const destBatchIds = [
+    ...new Set(
+      picks
+        .map((p) => p.destBatchId)
+        .filter((x): x is number => x !== null),
+    ),
+  ];
+  const destBatches =
+    destBatchIds.length > 0
+      ? await db
+          .select()
+          .from(schema.batches)
+          .where(inArray(schema.batches.id, destBatchIds))
+      : [];
+  const destCostById = new Map(destBatches.map((b) => [b.id, b.costPrice]));
+  for (const pick of picks) {
+    const transferId = transferIdByItem.get(pick.itemId);
+    if (transferId === undefined || !landedTransferIds.has(transferId))
+      continue;
+    // Received count only — a null received_qty on a completed
+    // transfer is the legacy fully-received record.
+    const receivedQty = Math.max(0, pick.receivedQty ?? pick.qty);
+    if (receivedQty === 0) continue;
+    const destUnitCost =
+      (pick.destBatchId !== null
+        ? destCostById.get(pick.destBatchId)
+        : undefined) ??
+      pick.costPrice + pick.transportPerUnit;
+    const agg = out.get(pick.batchId) ?? { receivedQty: 0, landedValue: 0 };
+    agg.receivedQty += receivedQty;
+    agg.landedValue += receivedQty * destUnitCost;
+    out.set(pick.batchId, agg);
+  }
+  return out;
+}
+
 /** Product Purchase Report payload (Pyae, 2026-12-11): ONE ROW PER
  * PURCHASE LINE — date, Reference No, product (+ option), SKU,
  * supplier, location, qty, unit cost, subtotal — with the filtered
- * totals and (Admin only) the supplier filter options. Supplier,
- * unit cost, subtotal and the money total are Admin-view only:
- * null for every non-Admin login, and the supplier options list is
- * empty, so no supplier name ever reaches a staff client. */
+ * totals and (Admin only) the supplier filter options. An MLM
+ * purchase line splits into up to TWO segment rows (2026-12-11,
+ * landed-cost display): "mlm_landed" for the qty already received
+ * in Yangon, priced at the landed unit cost with its breakdown
+ * (mlmUnitCost + transportPerUnit = unitCost, transport being the
+ * destination batch cost − MLM cost, weighted-averaged across
+ * transfers), and "mlm_remaining" for the qty not yet arrived,
+ * priced at the plain MLM cost (transportPerUnit 0). The two
+ * segments always sum back to the purchase line's qty. A non-MLM
+ * line is one "standard" row with mlmUnitCost / transportPerUnit
+ * null. Supplier, every cost field, subtotal and the money total
+ * are Admin-view only: null for every non-Admin login, and the
+ * supplier options list is empty, so no supplier name or cost
+ * figure ever reaches a staff client (the segment split + qty
+ * still show — that is stock progress, not cost). */
 const productPurchaseReportOut = z.object({
   canViewCost: z.boolean(),
   suppliers: z.array(z.object({ key: z.string(), label: z.string() })),
@@ -398,8 +507,11 @@ const productPurchaseReportOut = z.object({
       sku: z.string(),
       supplier: z.string().nullable(),
       location: z.string(),
+      segment: z.enum(["standard", "mlm_landed", "mlm_remaining"]),
       qty: z.number(),
       unitCost: z.number().nullable(),
+      mlmUnitCost: z.number().nullable(),
+      transportPerUnit: z.number().nullable(),
       subtotal: z.number().nullable(),
     }),
   ),
@@ -408,6 +520,7 @@ const productPurchaseReportOut = z.object({
 });
 
 type ProductPurchaseReportOut = z.infer<typeof productPurchaseReportOut>;
+type ProductPurchaseRow = ProductPurchaseReportOut["rows"][number];
 
 function emptyProductPurchaseReport(): ProductPurchaseReportOut {
   return {
@@ -12473,7 +12586,7 @@ export const Actions = {
 
   getReportsHub: defineAction({
     description:
-      "Data for the Reports hub beyond the P&L (Pyae, 2026-12-02 — the approved 13-report restructure): Purchase & Sale period totals, Product Purchase Report (one row per purchase line — date, Reference No, product + option, SKU, supplier, location, qty, unit cost, subtotal — plus filtered totals; purchases only, never Stock Adjustment lines), Purchase Payment Report (per-purchase payments + supplier-level payments — together they are all the money paid out to suppliers in the period, each counted once), Sell Payment Report (counter receipts at sale time + recorded due payments — all money received from customers in the period), Supplier & Customer Report (every supplier's computed due/advance and every customer's lifetime spend + current outstanding due; totals match the Home screen's due figures), Expense Report (ALL expense rows in the period grouped by category — future expense categories flow in automatically), and the Activity Log (voucher activities in the period, newest first). Supplier names and cost-valued fields are Admin-view only (null / empty for staff logins); money due / paid totals are operational and stay visible. Per-report permission-gated (2026-12-09): `report` names the report being viewed and the login must hold reports.view + that report's own key or the call is refused; sections for reports the role may not view come back blanked.",
+      "Data for the Reports hub beyond the P&L (Pyae, 2026-12-02 — the approved 13-report restructure): Purchase & Sale period totals, Product Purchase Report (one row per purchase line — date, Reference No, product + option, SKU, supplier, location, qty, unit cost, subtotal — plus filtered totals; purchases only, never Stock Adjustment lines; an MLM purchase line splits into a landed segment for the qty already received in Yangon, priced at MLM cost + kg-allocated transport = Yangon-arrival unit cost with that breakdown, and a remaining segment at the plain MLM cost marked still-in-MLM — display only, no purchase/batch/due record changes), Purchase Payment Report (per-purchase payments + supplier-level payments — together they are all the money paid out to suppliers in the period, each counted once), Sell Payment Report (counter receipts at sale time + recorded due payments — all money received from customers in the period), Supplier & Customer Report (every supplier's computed due/advance and every customer's lifetime spend + current outstanding due; totals match the Home screen's due figures), Expense Report (ALL expense rows in the period grouped by category — future expense categories flow in automatically), and the Activity Log (voucher activities in the period, newest first). Supplier names and cost-valued fields are Admin-view only (null / empty for staff logins); money due / paid totals are operational and stay visible. Per-report permission-gated (2026-12-09): `report` names the report being viewed and the login must hold reports.view + that report's own key or the call is refused; sections for reports the role may not view come back blanked.",
     request: z.object({
       fromMs: z.number().int().min(0),
       toMs: z.number().int().min(0),
@@ -12659,6 +12772,11 @@ export const Actions = {
       // line's destination; the supplier filter applies only for
       // an Admin login (canViewCost) — a staff login gets supplier
       // / unit cost / subtotal as null and no supplier options.
+      // MLM lines split landed / remaining (see
+      // mlmLandedByBatch): the arrived qty prices at its Yangon
+      // landed cost (MLM cost + kg-allocated transport), the rest
+      // at the MLM cost — display only, the purchase record, its
+      // supplier due and every batch cost stay exactly as booked.
       let productPurchase = emptyProductPurchaseReport();
       if (canSection("productPurchase")) {
         const canViewCost = canViewProfit;
@@ -12714,39 +12832,119 @@ export const Actions = {
         const labelByOption = await purchaseOptionLabels(ctx, [
           ...new Set(reportItems.map((it) => it.optionId)),
         ]);
+        // MLM landed split: which of these lines were bought into
+        // MLM Warehouse, and how much of each batch has since been
+        // received in Yangon (mlmLandedByBatch). The location
+        // filter above already scoped the lines, so an MLM line
+        // only reaches here when the filter allows MLM (or All).
+        const mlmCode = await mlmLocationCode(ctx);
+        const landedByBatch =
+          mlmCode !== undefined
+            ? await mlmLandedByBatch(ctx, [
+                ...new Set(
+                  reportItems
+                    .filter((it) => it.location === mlmCode)
+                    .map((it) => it.batchId),
+                ),
+              ])
+            : new Map<number, { receivedQty: number; landedValue: number }>();
         const rows = reportItems
           .flatMap((it) => {
             const pur = purchaseById.get(it.purchaseId);
             if (!pur) return [];
             const label = labelByOption.get(it.optionId);
-            const subtotal = it.qty * it.costPrice;
-            return [
-              {
-                id: it.id,
-                purchaseId: pur.id,
-                date: pur.createdAt.toISOString(),
-                referenceNo: purchaseRefNo(pur.id, pur.createdAt),
-                productName: label?.productName ?? "(ဖျက်ပြီး)",
-                optionName: label?.optionName ?? "",
-                sku: label?.sku ?? "",
-                supplier: canViewCost
-                  ? purchaseSupplierKey(pur) === "none"
-                    ? ""
-                    : purchaseSupplierLabel(pur, supplierNameById)
-                  : null,
-                location: it.location,
+            const base = {
+              id: it.id,
+              purchaseId: pur.id,
+              date: pur.createdAt.toISOString(),
+              referenceNo: purchaseRefNo(pur.id, pur.createdAt),
+              productName: label?.productName ?? "(ဖျက်ပြီး)",
+              optionName: label?.optionName ?? "",
+              sku: label?.sku ?? "",
+              supplier: canViewCost
+                ? purchaseSupplierKey(pur) === "none"
+                  ? ""
+                  : purchaseSupplierLabel(pur, supplierNameById)
+                : null,
+              location: it.location,
+              sortMs: pur.createdAt.getTime(),
+            };
+            if (mlmCode === undefined || it.location !== mlmCode) {
+              const standard: ProductPurchaseRow & {
+                sortMs: number;
+                segOrder: number;
+              } = {
+                ...base,
+                segment: "standard",
+                segOrder: 0,
                 qty: it.qty,
                 unitCost: canViewCost ? it.costPrice : null,
-                subtotal: canViewCost ? subtotal : null,
-                sortMs: pur.createdAt.getTime(),
-              },
-            ];
+                mlmUnitCost: null,
+                transportPerUnit: null,
+                subtotal: canViewCost ? it.qty * it.costPrice : null,
+              };
+              return [standard];
+            }
+            // MLM line: arrived qty at landed cost + not-yet-arrived
+            // qty at the MLM cost. The landed qty is capped at the
+            // purchased qty (a batch topped up by a count adjustment
+            // can ship more than was purchased — the extra units are
+            // not this purchase's), so the segments always sum back
+            // to the line qty and the footer total stays the sum of
+            // what is shown. Shortfall / in-transit units sit in the
+            // remaining segment at MLM cost, never in landed.
+            const agg = landedByBatch.get(it.batchId);
+            const receivedQty = agg?.receivedQty ?? 0;
+            const landedQty = Math.min(it.qty, receivedQty);
+            const remainingQty = it.qty - landedQty;
+            const segments: (ProductPurchaseRow & {
+              sortMs: number;
+              segOrder: number;
+            })[] = [];
+            if (landedQty > 0 && agg) {
+              // Weighted-average destination batch cost across every
+              // transfer that landed units of this batch, rounded to
+              // whole kyat; transport is what is left above the MLM
+              // cost, so MLM + transport = landed exactly as shown
+              // and qty × unit cost = subtotal.
+              const landedUnitCost = Math.round(
+                agg.landedValue / receivedQty,
+              );
+              segments.push({
+                ...base,
+                segment: "mlm_landed" as const,
+                segOrder: 0,
+                qty: landedQty,
+                unitCost: canViewCost ? landedUnitCost : null,
+                mlmUnitCost: canViewCost ? it.costPrice : null,
+                transportPerUnit: canViewCost
+                  ? landedUnitCost - it.costPrice
+                  : null,
+                subtotal: canViewCost ? landedQty * landedUnitCost : null,
+              });
+            }
+            if (remainingQty > 0) {
+              segments.push({
+                ...base,
+                segment: "mlm_remaining" as const,
+                segOrder: 1,
+                qty: remainingQty,
+                unitCost: canViewCost ? it.costPrice : null,
+                mlmUnitCost: canViewCost ? it.costPrice : null,
+                transportPerUnit: canViewCost ? 0 : null,
+                subtotal: canViewCost ? remainingQty * it.costPrice : null,
+              });
+            }
+            return segments;
           })
           .sort(
             (a, b) =>
-              b.sortMs - a.sortMs || b.purchaseId - a.purchaseId || a.id - b.id,
+              b.sortMs - a.sortMs ||
+              b.purchaseId - a.purchaseId ||
+              a.id - b.id ||
+              a.segOrder - b.segOrder,
           )
-          .map(({ sortMs: _sortMs, ...row }) => row);
+          .map(({ sortMs: _sortMs, segOrder: _segOrder, ...row }) => row);
         productPurchase = {
           canViewCost,
           suppliers,

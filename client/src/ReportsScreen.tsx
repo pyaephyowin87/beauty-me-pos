@@ -21,6 +21,23 @@ import { sourceLabel } from "./SourceFields";
 type ReportData = ApiResponse<typeof api, "getReport">;
 type GroupRow = ReportData["byProduct"][number];
 
+/** MLM segment badge for the Product Purchase Report (Pyae,
+ * 2026-12-11): an MLM purchase line splits into the qty already
+ * received in Yangon (priced at the landed cost, breakdown under
+ * the unit cost) and the qty not yet arrived (MLM cost only).
+ * Standard (non-MLM) rows carry no badge. The badge + qty split
+ * show for every login; the cost breakdown itself only exists in
+ * an Admin payload. */
+type PurchaseSegment = "standard" | "mlm_landed" | "mlm_remaining";
+
+function purchaseSegmentLabel(segment: PurchaseSegment, lang: string): string {
+  if (segment === "mlm_landed")
+    return lang === "en" ? "Arrived in Yangon" : "ရန်ကုန် ရောက်ပြီး";
+  if (segment === "mlm_remaining")
+    return lang === "en" ? "Still in MLM" : "MLM မှာ ရှိနေသေး";
+  return "";
+}
+
 type ReportId =
   | "pnl"
   | "purchaseSale"
@@ -1945,6 +1962,7 @@ export function ReportsScreen() {
                   r.supplier,
                   locLabel(r.location),
                   r.location,
+                  purchaseSegmentLabel(r.segment, lang),
                 ),
               );
               if (rows.length === 0)
@@ -1978,8 +1996,16 @@ export function ReportsScreen() {
                         "SKU",
                         ...(showCost ? ["Supplier"] : []),
                         "Location",
+                        "Status",
                         "Qty",
-                        ...(showCost ? ["Unit Cost", "Subtotal"] : []),
+                        ...(showCost
+                          ? [
+                              "MLM Unit Cost",
+                              "Transport Per Unit",
+                              "Unit Cost",
+                              "Subtotal",
+                            ]
+                          : []),
                       ],
                       rows: rows.map((r) => [
                         fmtDateIso(r.date),
@@ -1990,16 +2016,22 @@ export function ReportsScreen() {
                         r.sku,
                         ...(showCost ? [r.supplier ?? ""] : []),
                         locLabel(r.location),
+                        purchaseSegmentLabel(r.segment, lang),
                         r.qty,
                         ...(showCost
-                          ? [r.unitCost ?? "", r.subtotal ?? ""]
+                          ? [
+                              r.mlmUnitCost ?? "",
+                              r.transportPerUnit ?? "",
+                              r.unitCost ?? "",
+                              r.subtotal ?? "",
+                            ]
                           : []),
                       ]),
                     }}
                   />
                   <DataTable
                     ariaLabel="Product Purchase Report"
-                    minWidth={showCost ? 1180 : 920}
+                    minWidth={showCost ? 1280 : 920}
                   >
                     <thead>
                       <tr>
@@ -2016,7 +2048,7 @@ export function ReportsScreen() {
                     </thead>
                     <tbody>
                       {rows.map((r) => (
-                        <tr key={r.id}>
+                        <tr key={`${r.id}-${r.segment}`}>
                           <Td className="whitespace-nowrap tabular-nums">
                             {fmtDateIso(r.date)}
                           </Td>
@@ -2038,6 +2070,17 @@ export function ReportsScreen() {
                                 ({r.optionName})
                               </span>
                             )}
+                            {r.segment !== "standard" && (
+                              <span
+                                className={`mt-0.5 block w-fit rounded-full px-2 py-px text-[11px] font-bold ${
+                                  r.segment === "mlm_landed"
+                                    ? "bg-[var(--ok-bg)] text-[var(--ok)]"
+                                    : "bg-[var(--warn-bg)] text-[var(--warn)]"
+                                }`}
+                              >
+                                {purchaseSegmentLabel(r.segment, lang)}
+                              </span>
+                            )}
                           </Td>
                           <Td className="whitespace-nowrap tabular-nums">
                             {r.sku || "—"}
@@ -2053,7 +2096,34 @@ export function ReportsScreen() {
                           <Td numeric>{num(r.qty)} ခု</Td>
                           {showCost && (
                             <Td numeric>
-                              {r.unitCost !== null ? ks(r.unitCost) : "—"}
+                              {r.unitCost !== null ? (
+                                <>
+                                  <span
+                                    className={
+                                      r.segment === "mlm_landed"
+                                        ? "font-bold"
+                                        : undefined
+                                    }
+                                  >
+                                    {ks(r.unitCost)}
+                                  </span>
+                                  {r.segment === "mlm_landed" &&
+                                    r.mlmUnitCost !== null &&
+                                    r.transportPerUnit !== null && (
+                                      <span className="block whitespace-nowrap text-xs font-normal text-[var(--dim)]">
+                                        MLM {ks(r.mlmUnitCost)} + ပို့ခ{" "}
+                                        {ks(r.transportPerUnit)}
+                                      </span>
+                                    )}
+                                  {r.segment === "mlm_remaining" && (
+                                    <span className="block whitespace-nowrap text-xs font-normal text-[var(--dim)]">
+                                      MLM ဈေး
+                                    </span>
+                                  )}
+                                </>
+                              ) : (
+                                "—"
+                              )}
                             </Td>
                           )}
                           {showCost && (
@@ -2077,6 +2147,17 @@ export function ReportsScreen() {
                       </tr>
                     </tfoot>
                   </DataTable>
+                  {rows.some((r) => r.segment !== "standard") && (
+                    <p className="mt-2 text-[13px] text-[var(--dim)]">
+                      {showCost
+                        ? lang === "en"
+                          ? "MLM purchases: the qty already received in Yangon is priced at MLM cost + transport (allocated by kg) = Yangon-arrival unit cost; the rest stays at the MLM cost, transport not included yet."
+                          : "MLM purchase — ရန်ကုန် ရောက်ပြီးသား qty ကို MLM ဈေး + ပို့ခ (kg နဲ့ ခွဲထားတာ) = ရန်ကုန်အရောက် ဝယ်ဈေးနဲ့ ပြထားပါတယ်။ ကျန်တဲ့ qty က MLM ဈေးနဲ့ပဲ ပြထားပြီး ပို့ခ မပါသေးပါ။"
+                        : lang === "en"
+                          ? "MLM purchases are split into the qty already received in Yangon and the qty still in MLM."
+                          : "MLM purchase — ရန်ကုန် ရောက်ပြီးသား qty နဲ့ MLM မှာ ကျန်နေသေးတဲ့ qty ကို ခွဲပြထားပါတယ်။"}
+                    </p>
+                  )}
                 </>
               );
             })()}

@@ -2078,7 +2078,10 @@ function PurchasePicker({
                 className="flex w-full items-start gap-2 px-3 py-2 text-left"
               >
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-semibold text-[var(--text)]">
+                  {/* Name wraps to two lines (Pyae, 2026-12-11) —
+                      same as the Transfer picker; the distinguishing
+                      tail must stay visible, never "..." cut. */}
+                  <span className="line-clamp-2 block break-words text-sm font-semibold leading-snug text-[var(--text)]">
                     {optionLabel(f)}
                   </span>
                   <span className="block truncate text-xs text-[var(--dim)]">

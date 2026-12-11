@@ -292,7 +292,13 @@ function matchTransferOptions(flat: FlatOption[], rawQuery: string): FlatOption[
  * product name or description text into this single box and the matches
  * drop down as a popup list to pick from (same idea as the Sell screen's
  * search). An exact barcode/SKU + Enter — or a single match + Enter —
- * adds straight away; the phone-camera scan feeds the same add path. */
+ * adds straight away; the phone-camera scan feeds the same add path.
+ * Out-of-stock at the From location (Pyae, 2026-12-11): the row stays
+ * visible greyed-out with a ကုန်ပြီ label but cannot be picked — click,
+ * Enter and camera scan are all blocked (the Sell picker already worked
+ * this way; the server also refuses a pick beyond the batch's remaining
+ * qty on create / edit / approve). The product name wraps to two lines
+ * instead of truncating, so similar names stay distinguishable. */
 function TransferPicker({
   flat,
   fromLocation,
@@ -310,6 +316,10 @@ function TransferPicker({
   const showPopup = open && query.trim() !== "";
 
   function pick(f: FlatOption) {
+    // Out-of-stock at the From location cannot be picked (the row is
+    // disabled too — this guard covers the Enter path). The popup
+    // stays open showing the ကုန်ပြီ row so staff see why.
+    if (stockAtLoc(f.option, fromLocation) <= 0) return;
     onPick(f.option.id);
     setQuery("");
     setOpen(false);
@@ -374,28 +384,53 @@ function TransferPicker({
           )}
           {results.slice(0, 12).map((f) => {
             const fromStock = stockAtLoc(f.option, fromLocation);
+            const out = fromStock <= 0;
             return (
               <li key={f.option.id}>
                 <button
                   type="button"
+                  disabled={out}
                   onClick={() => pick(f)}
-                  aria-label={`${optionLabel(f)} transfer ထဲ ထည့်မယ်`}
-                  className="flex w-full items-start gap-2 px-3 py-2 text-left"
+                  aria-label={
+                    out
+                      ? `${optionLabel(f)} — ${locLabel(fromLocation)} မှာ ကုန်ပြီ၊ ရွေးလို့ မရပါ`
+                      : `${optionLabel(f)} transfer ထဲ ထည့်မယ်`
+                  }
+                  className={`flex w-full items-start gap-2 px-3 py-2 text-left ${
+                    out ? "cursor-not-allowed opacity-50" : "hover:bg-[var(--surface-alt)]"
+                  }`}
                 >
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm font-semibold text-[var(--text)]">
+                    {/* Name wraps to two lines (Pyae, 2026-12-11) —
+                        the distinguishing tail (e.g. "Soothing Toner
+                        250 ml") must stay visible, never "..." cut. */}
+                    <span className="line-clamp-2 block break-words text-sm font-semibold leading-snug text-[var(--text)]">
                       {optionLabel(f)}
                     </span>
                     <span className="block truncate text-xs text-[var(--dim)]">
                       {f.product.brand && <>{f.product.brand} · </>}
                       {f.option.sku && <>SKU {f.option.sku} · </>}
                       {f.option.barcode && <>{f.option.barcode} · </>}
-                      {locLabel(fromLocation)} မှာ {num(fromStock)} ရှိ
+                      {out ? (
+                        <span className="font-semibold text-[var(--danger)]">
+                          {locLabel(fromLocation)} မှာ ကုန်ပြီ
+                        </span>
+                      ) : (
+                        <>
+                          {locLabel(fromLocation)} မှာ {num(fromStock)} ရှိ
+                        </>
+                      )}
                     </span>
                   </span>
-                  <span className="shrink-0 rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[11px] font-bold text-[var(--accent)]">
-                    + ထည့်မယ်
-                  </span>
+                  {out ? (
+                    <span className="shrink-0 rounded bg-[var(--danger-bg)] px-1.5 py-0.5 text-[11px] font-bold text-[var(--danger)]">
+                      ကုန်ပြီ
+                    </span>
+                  ) : (
+                    <span className="shrink-0 rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[11px] font-bold text-[var(--accent)]">
+                      + ထည့်မယ်
+                    </span>
+                  )}
                 </button>
               </li>
             );
@@ -986,7 +1021,15 @@ export function StockScreen({
   // a line qty / weight change recomputes the total from the rate.
   const [tRatePerKg, setTRatePerKg] = useState<number | "">("");
   const [shipMode, setShipMode] = useState<"rate" | "total">("total");
-  const [tPaidBy, setTPaidBy] = useState<"company" | "other">("company");
+  // ပို့ခ ဘယ်သူ ပေးလဲ default (Pyae, 2026-12-11): a normal Yangon
+  // transfer is an in-shop move with no delivery fee, so it starts on
+  // "Company မပေး" and staff switch to "Company ပေး" only when a fee
+  // was really paid. MLM → Yangon keeps "Company ပေး" — that trip's
+  // transport is real money allocated by kg into item cost, and
+  // defaulting it away would silently drop the allocation.
+  const [tPaidBy, setTPaidBy] = useState<"company" | "other">(
+    isMlmMode ? "company" : "other",
+  );
   const [tNote, setTNote] = useState("");
   // Mover / issuer pick (ရွှေ့သူ) — staff user id from the source
   // location's dropdown; "" = not picked yet.
@@ -1093,7 +1136,9 @@ export function StockScreen({
     setTShipping("");
     setTRatePerKg("");
     setShipMode("total");
-    setTPaidBy("company");
+    // Fresh form: same default as first mount — Company မပေး for a
+    // normal in-shop move, Company ပေး on the MLM trip.
+    setTPaidBy(isMlmMode ? "company" : "other");
     setTNote("");
     setTMoverId("");
     setPickNote("");
@@ -1139,10 +1184,21 @@ export function StockScreen({
     setTransferTab("add");
   }
 
-  function addLineForOption(optionId: number) {
-    setTError("");
+  function addLineForOption(optionId: number): boolean {
     const f = flat.find((x) => x.option.id === optionId);
     const label = f ? optionLabel(f) : "ပစ္စည်း";
+    // Out-of-stock at the From location is blocked here too (Pyae,
+    // 2026-12-11) — the picker row is disabled, and this guard covers
+    // the camera-scan path, which never touches the popup. Location-
+    // aware: stock at another location does not unblock this From.
+    if (f && stockAtLoc(f.option, tFrom) <= 0) {
+      setPickNote("");
+      setTError(
+        `«${label}» — ${locLabel(tFrom)} မှာ stock ကုန်နေပါတယ် (ကုန်ပြီ) — ရွေးလို့ မရပါ`,
+      );
+      return false;
+    }
+    setTError("");
     // The same product may be added again as another line — one line
     // moves from one expiry batch, so a second batch = a second line.
     setTLines((prev) => [
@@ -1156,6 +1212,7 @@ export function StockScreen({
       },
     ]);
     setPickNote(`✓ «${label}» ထည့်ပြီးပြီ — EXP Date ရွေးပြီး အရေအတွက် ထည့်ပါ`);
+    return true;
   }
 
   function addByCode(code: string): boolean {
@@ -1168,6 +1225,8 @@ export function StockScreen({
       setTError(`Barcode / SKU "${code.trim()}" မတွေ့ပါ`);
       return false; // scanner keeps running — staff can try another code
     }
+    // Known product — stop scanning either way; when it is out of
+    // stock at From, addLineForOption refuses and shows why.
     addLineForOption(f.option.id);
     setScanOpen(false);
     return true;

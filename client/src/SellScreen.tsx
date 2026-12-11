@@ -1759,7 +1759,11 @@ function SellPicker({
                       type="button"
                       disabled={out}
                       onClick={() => pick(f)}
-                      aria-label={`${f.product.name}${f.option.name ? ` ${f.option.name}` : ""} cart ထဲ ထည့်မယ်`}
+                      aria-label={
+                        out
+                          ? `${f.product.name}${f.option.name ? ` ${f.option.name}` : ""} — ကုန်ပြီ၊ ရွေးလို့ မရပါ`
+                          : `${f.product.name}${f.option.name ? ` ${f.option.name}` : ""} cart ထဲ ထည့်မယ်`
+                      }
                       className={`block w-full px-3 py-2.5 text-left hover:bg-[var(--surface-alt)] ${out ? "opacity-50" : ""}`}
                     >
                       {/* UltimatePOS sample row (Pyae, 2026-12-01): line 1

@@ -4,10 +4,11 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import type { Actions } from "../../server/src/actions";
 import { api } from "./api";
-import { ks, num, type EditProductRequest, type Product } from "./lib";
+import { fmtDate, ks, num, type EditProductRequest, type Product } from "./lib";
 import {
 ActionsMenu,
 DataTable,
+ExpiryCell,
 ExportButtons,
 Td,
 Th,
@@ -984,7 +985,9 @@ export function ProductsScreen({
       {/* Products list — table like Stock (Pyae, 2026-12-09): ONE row
           per product option — Action (Edit), photo thumb + name,
           SKU/barcode, brand, category, Retail price, Wholesale price,
-          total stock (view-only; per-location detail lives in Stock).
+          total stock (view-only; per-location detail lives in Stock),
+          nearest expiry (Pyae, 2026-12-11 — same badge cell as Stock,
+          right after Total Stock, so expiry is glanceable here too).
           The edit form and option editing are unchanged; only the
           list became a table. Phone: horizontal scroll. */}
       {catalog.isPending && <p className="py-10 text-center text-[var(--dim)]">ဖွင့်နေပါတယ်…</p>}
@@ -1013,6 +1016,7 @@ export function ProductsScreen({
                 "Retail Price",
                 "Wholesale Price",
                 "Total Stock",
+                "Expiry",
                 "Active",
               ],
               rows: products.flatMap((p) =>
@@ -1026,12 +1030,13 @@ export function ProductsScreen({
                   o.price,
                   o.wholesalePrice,
                   o.stock,
+                  o.nextExpiry ? fmtDate(o.nextExpiry) : "",
                   p.active ? "Yes" : "No",
                 ]),
               ),
             }}
           />
-          <DataTable ariaLabel="Products" minWidth={980}>
+          <DataTable ariaLabel="Products" minWidth={1100}>
             <thead>
               <tr>
                 <Th>Action</Th>
@@ -1042,6 +1047,7 @@ export function ProductsScreen({
                 <Th numeric>Retail Price</Th>
                 <Th numeric>Wholesale Price</Th>
                 <Th numeric>Total Stock</Th>
+                <Th>Expiry</Th>
               </tr>
             </thead>
             <tbody>
@@ -1109,6 +1115,7 @@ export function ProductsScreen({
                     <Td numeric className="font-semibold">{ks(o.price)}</Td>
                     <Td numeric>{o.wholesalePrice > 0 ? ks(o.wholesalePrice) : "—"}</Td>
                     <Td numeric className="font-semibold">{num(o.stock)} ခု</Td>
+                    <ExpiryCell expiryDate={o.nextExpiry} />
                   </tr>
                 )),
               )}

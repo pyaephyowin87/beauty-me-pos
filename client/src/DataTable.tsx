@@ -12,7 +12,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { num, todayStr } from "./lib";
+import { daysToExpiry, expiryBadge, fmtDate, num, todayStr } from "./lib";
 import { useLang } from "./i18n";
 
 export type ExportCell = string | number | null | undefined;
@@ -180,6 +180,39 @@ export function Td({
     >
       {children}
     </td>
+  );
+}
+
+/** The Expiry column cell shared by the Stock and Products lists
+ * (Pyae, 2026-12-11): the option's NEAREST expiry date, with the
+ * urgency badge under it once expired / within 90 days; "—" when no
+ * live batch carries a date. `days` lets Stock pass the server's
+ * days-to-expiry; Products omits it and it is derived from the date. */
+export function ExpiryCell({
+  expiryDate,
+  days,
+}: {
+  expiryDate: string | null;
+  days?: number | null;
+}) {
+  const badge = expiryBadge(days === undefined ? daysToExpiry(expiryDate) : days);
+  return (
+    <Td className="whitespace-nowrap">
+      {expiryDate ? (
+        <>
+          <span className={badge ? `font-semibold ${badge.cls}` : "tabular-nums"}>
+            {fmtDate(expiryDate)}
+          </span>
+          {badge && (
+            <span className={`block text-xs font-semibold ${badge.cls}`}>
+              {badge.text}
+            </span>
+          )}
+        </>
+      ) : (
+        "—"
+      )}
+    </Td>
   );
 }
 

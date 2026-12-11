@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
-import { flattenOptions, fmtDate, fmtDateTime, ks, num, optionLabel, stockAtLoc, todayStr, loadTransferBy, saveTransferBy, type FlatOption, type StockLocation, type ApiTransfer } from "./lib";
+import { expiryBadge, flattenOptions, fmtDate, fmtDateTime, ks, num, optionLabel, stockAtLoc, todayStr, loadTransferBy, saveTransferBy, type FlatOption, type StockLocation, type ApiTransfer } from "./lib";
 import { useAuth } from "./auth";
 import { useLocations } from "./locations";
 import { DateRangeFilter, presetRangeMs, type DateRange } from "./DateRangeFilter";
@@ -11,6 +11,7 @@ import { TRANSFER_STATUS_LABELS, TransferPrintModal } from "./TransferPrint";
 import {
 ActionsMenu,
 DataTable,
+ExpiryCell,
 ExportButtons,
 Td,
 Th,
@@ -20,14 +21,6 @@ tableActionCls,
 const FIELDS = actionFields<typeof Actions>();
 
 type LocFilter = StockLocation | "all";
-
-function expiryBadge(days: number | null): { text: string; cls: string } | null {
-  if (days === null) return null;
-  if (days < 0)
-    return { text: `Exp လွန်ပြီး ${num(-days)} ရက်`, cls: "text-[var(--danger)]" };
-  if (days <= 90) return { text: `Exp နောက် ${num(days)} ရက်`, cls: "text-[var(--warn)]" };
-  return null;
-}
 
 const inputCls =
   "w-full rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-[var(--text)]";
@@ -441,6 +434,9 @@ type ProductStockRow = {
   total: number;
   perLoc: Record<StockLocation, number>;
   lowStock: boolean;
+  // Nearest expiry across every location's live batches — the date
+  // the Expiry column shows (null = no dated batch, shows "—").
+  nearestExpiry: string | null;
   nearestDays: number | null;
   byLoc: { location: StockLocation; batches: StockBatch[] }[];
 };
@@ -1396,6 +1392,7 @@ export function StockScreen({
           total: 0,
           perLoc: Object.fromEntries(stockLocCodes.map((c) => [c, 0])),
           lowStock: false,
+          nearestExpiry: null,
           nearestDays: null,
           byLoc: [],
         };
@@ -1411,6 +1408,7 @@ export function StockScreen({
           (row.nearestDays === null || b.daysToExpiry < row.nearestDays)
         ) {
           row.nearestDays = b.daysToExpiry;
+          row.nearestExpiry = b.expiryDate;
         }
       }
     }
@@ -1680,9 +1678,12 @@ export function StockScreen({
 
       {/* Stock list — table (Pyae, 2026-12-09), ONE row per product
           option across all locations: Action, photo + name, SKU,
-          selling price, the total, per-location quantities, expiry;
-          batch detail (with batch cost) and movement history expand
-          under the row. No purchase price on the row itself — cost
+          selling price, the total, expiry, per-location quantities.
+          Expiry sits right after Total Stock (Pyae, 2026-12-11 — it
+          used to be the LAST column, so on a phone staff had to
+          scroll sideways past every location to see it); batch
+          detail (with batch cost) and movement history expand under
+          the row. No purchase price on the row itself — cost
           differs per batch. */}
       {stock.isPending && <p className="py-10 text-center text-[var(--dim)]">ဖွင့်နေပါတယ်…</p>}
       {stock.data && stockRows.length === 0 && (
@@ -1706,8 +1707,8 @@ export function StockScreen({
                 "SKU",
                 "Selling Price",
                 "Total Stock",
-                ...stockLocCodes.map((loc) => locLabel(loc)),
                 "Expiry",
+                ...stockLocCodes.map((loc) => locLabel(loc)),
               ],
               rows: stockRows.map((r) => [
                 r.productName,
@@ -1715,8 +1716,8 @@ export function StockScreen({
                 r.sku,
                 r.price,
                 r.total,
+                r.nearestExpiry ? fmtDate(r.nearestExpiry) : "",
                 ...stockLocCodes.map((loc) => r.perLoc[loc] ?? 0),
-                expiryBadge(r.nearestDays)?.text ?? "",
               ]),
             }}
           />
@@ -1728,19 +1729,18 @@ export function StockScreen({
                 <Th>SKU</Th>
                 <Th numeric>Selling Price</Th>
                 <Th numeric>Total Stock</Th>
+                <Th>Expiry</Th>
                 {stockLocCodes.map((loc) => (
                   <Th key={loc} numeric>
                     {locLabel(loc)}
                   </Th>
                 ))}
-                <Th>Expiry</Th>
               </tr>
             </thead>
             <tbody>
               {stockRows.map((r) => {
                 const expanded =
                   expandedStock && expandedStock.optionId === r.optionId ? expandedStock : null;
-                const badge = expiryBadge(r.nearestDays);
                 return (
                   <Fragment key={r.optionId}>
                     <tr>
@@ -1811,6 +1811,7 @@ export function StockScreen({
                       >
                         {num(r.total)} ခု
                       </Td>
+                      <ExpiryCell expiryDate={r.nearestExpiry} days={r.nearestDays} />
                       {stockLocCodes.map((loc) => (
                         <Td
                           key={loc}
@@ -1820,15 +1821,6 @@ export function StockScreen({
                           {num(r.perLoc[loc] ?? 0)}
                         </Td>
                       ))}
-                      <Td className="whitespace-nowrap">
-                        {badge ? (
-                          <span className={`text-[13px] font-semibold ${badge.cls}`}>
-                            {badge.text}
-                          </span>
-                        ) : (
-                          "—"
-                        )}
-                      </Td>
                     </tr>
                     {expanded && (
                       <tr>

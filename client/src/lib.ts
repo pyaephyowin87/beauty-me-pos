@@ -123,6 +123,32 @@ export function fmtDay(dayStr: string): string {
   return fmtDate(dayStr);
 }
 
+/** Days from today until an expiry date (negative = already expired);
+ * null when the batch/option carries no expiry date. */
+export function daysToExpiry(expiryDate: string | null): number | null {
+  if (!expiryDate) return null;
+  return Math.round(
+    (new Date(`${expiryDate}T00:00:00`).getTime() -
+      new Date(`${todayStr()}T00:00:00`).getTime()) /
+      86400000,
+  );
+}
+
+/** The expiry urgency badge shared by the Stock and Products lists
+ * (Pyae, 2026-12-11 — expiry up front on both pages so staff can see
+ * at a glance what expires when): red once expired, amber within
+ * 90 days, nothing when the nearest expiry is still far out — the
+ * date itself is what the column shows then. */
+export function expiryBadge(
+  days: number | null,
+): { text: string; cls: string } | null {
+  if (days === null) return null;
+  if (days < 0)
+    return { text: `Exp လွန်ပြီး ${num(-days)} ရက်`, cls: "text-[var(--danger)]" };
+  if (days <= 90) return { text: `Exp နောက် ${num(days)} ရက်`, cls: "text-[var(--warn)]" };
+  return null;
+}
+
 /** One-shot handoff from a supplier's "New Purchase" quick action to the
  * Purchase screen: open Add Purchase with this supplier preselected.
  * `nonce` makes repeat taps on the same supplier re-trigger. */

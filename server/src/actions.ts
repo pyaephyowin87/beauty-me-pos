@@ -302,6 +302,123 @@ function purchaseRefNo(id: number, createdAt: Date): string {
   return `PO${createdAt.getFullYear()}/${String(id).padStart(4, "0")}`;
 }
 
+/** Supplier identity for the Product Purchase Report filter (Pyae,
+ * 2026-12-11): a registered supplier groups by supplier_id (so a
+ * later rename in Contacts does not split its purchase history),
+ * a free-text supplier groups by its normalized name, and a purchase
+ * with neither is the explicit "none" bucket. The key is only ever
+ * sent to an Admin login — supplier names stay hidden from staff. */
+type PurchaseSupplierRef = { supplier: string; supplierId: number | null };
+
+function purchaseSupplierKey(pur: PurchaseSupplierRef): string {
+  if (pur.supplierId !== null) return `id:${pur.supplierId}`;
+  const name = pur.supplier.trim().replace(/\s+/g, " ").toLowerCase();
+  return name ? `name:${encodeURIComponent(name)}` : "none";
+}
+
+function purchaseSupplierLabel(
+  pur: PurchaseSupplierRef,
+  supplierNameById: Map<number, string>,
+): string {
+  if (pur.supplierId !== null)
+    return supplierNameById.get(pur.supplierId) ?? pur.supplier.trim();
+  return pur.supplier.trim() || "Supplier မထည့်ထား";
+}
+
+function purchaseSupplierOptions(
+  purchases: PurchaseSupplierRef[],
+  supplierNameById: Map<number, string>,
+): { key: string; label: string }[] {
+  const byKey = new Map<string, string>();
+  for (const pur of purchases) {
+    const key = purchaseSupplierKey(pur);
+    if (!byKey.has(key))
+      byKey.set(key, purchaseSupplierLabel(pur, supplierNameById));
+  }
+  return [...byKey.entries()]
+    .map(([key, label]) => ({ key, label }))
+    .sort((a, b) =>
+      a.key === "none" ? 1 : b.key === "none" ? -1 : a.label.localeCompare(b.label),
+    );
+}
+
+/** Product / option / SKU labels for purchase lines, keyed by option
+ * id — the Product Purchase Report and its purchase detail share
+ * this so both name a line exactly the same way. */
+async function purchaseOptionLabels(
+  ctx: Ctx,
+  optionIds: number[],
+): Promise<Map<number, { productName: string; optionName: string; sku: string }>> {
+  const out = new Map<
+    number,
+    { productName: string; optionName: string; sku: string }
+  >();
+  if (optionIds.length === 0) return out;
+  const db = ctx.db<typeof schema>();
+  const options = await db
+    .select()
+    .from(schema.productOptions)
+    .where(inArray(schema.productOptions.id, optionIds));
+  const productIds = [...new Set(options.map((o) => o.productId))];
+  const products =
+    productIds.length > 0
+      ? await db
+          .select()
+          .from(schema.products)
+          .where(inArray(schema.products.id, productIds))
+      : [];
+  const productNameById = new Map(products.map((p) => [p.id, p.name]));
+  for (const o of options)
+    out.set(o.id, {
+      productName: productNameById.get(o.productId) ?? "(ဖျက်ပြီး)",
+      optionName: o.name,
+      sku: o.sku,
+    });
+  return out;
+}
+
+/** Product Purchase Report payload (Pyae, 2026-12-11): ONE ROW PER
+ * PURCHASE LINE — date, Reference No, product (+ option), SKU,
+ * supplier, location, qty, unit cost, subtotal — with the filtered
+ * totals and (Admin only) the supplier filter options. Supplier,
+ * unit cost, subtotal and the money total are Admin-view only:
+ * null for every non-Admin login, and the supplier options list is
+ * empty, so no supplier name ever reaches a staff client. */
+const productPurchaseReportOut = z.object({
+  canViewCost: z.boolean(),
+  suppliers: z.array(z.object({ key: z.string(), label: z.string() })),
+  rows: z.array(
+    z.object({
+      id: z.number(),
+      purchaseId: z.number(),
+      date: z.string(),
+      referenceNo: z.string(),
+      productName: z.string(),
+      optionName: z.string(),
+      sku: z.string(),
+      supplier: z.string().nullable(),
+      location: z.string(),
+      qty: z.number(),
+      unitCost: z.number().nullable(),
+      subtotal: z.number().nullable(),
+    }),
+  ),
+  totalQty: z.number(),
+  totalSubtotal: z.number().nullable(),
+});
+
+type ProductPurchaseReportOut = z.infer<typeof productPurchaseReportOut>;
+
+function emptyProductPurchaseReport(): ProductPurchaseReportOut {
+  return {
+    canViewCost: false,
+    suppliers: [],
+    rows: [],
+    totalQty: 0,
+    totalSubtotal: null,
+  };
+}
+
 /** A purchase's supplier invoice / voucher photo blob keys in slot
  * order (Pyae, 2026-12-10 — up to THREE photos, an invoice is
  * sometimes 2–3 pages; slot 1 is the original single-photo column).
@@ -12356,11 +12473,18 @@ export const Actions = {
 
   getReportsHub: defineAction({
     description:
-      "Data for the Reports hub beyond the P&L (Pyae, 2026-12-02 — the approved 13-report restructure): Purchase & Sale period totals, Product Purchase aggregation, Purchase Payment Report (per-purchase payments + supplier-level payments — together they are all the money paid out to suppliers in the period, each counted once), Sell Payment Report (counter receipts at sale time + recorded due payments — all money received from customers in the period), Supplier & Customer Report (every supplier's computed due/advance and every customer's lifetime spend + current outstanding due; totals match the Home screen's due figures), Expense Report (ALL expense rows in the period grouped by category — future expense categories flow in automatically), and the Activity Log (voucher activities in the period, newest first). Cost-valued fields are Admin-view only (null for staff logins); money due / paid totals are operational and stay visible. Per-report permission-gated (2026-12-09): `report` names the report being viewed and the login must hold reports.view + that report's own key or the call is refused; sections for reports the role may not view come back blanked.",
+      "Data for the Reports hub beyond the P&L (Pyae, 2026-12-02 — the approved 13-report restructure): Purchase & Sale period totals, Product Purchase Report (one row per purchase line — date, Reference No, product + option, SKU, supplier, location, qty, unit cost, subtotal — plus filtered totals; purchases only, never Stock Adjustment lines), Purchase Payment Report (per-purchase payments + supplier-level payments — together they are all the money paid out to suppliers in the period, each counted once), Sell Payment Report (counter receipts at sale time + recorded due payments — all money received from customers in the period), Supplier & Customer Report (every supplier's computed due/advance and every customer's lifetime spend + current outstanding due; totals match the Home screen's due figures), Expense Report (ALL expense rows in the period grouped by category — future expense categories flow in automatically), and the Activity Log (voucher activities in the period, newest first). Supplier names and cost-valued fields are Admin-view only (null / empty for staff logins); money due / paid totals are operational and stay visible. Per-report permission-gated (2026-12-09): `report` names the report being viewed and the login must hold reports.view + that report's own key or the call is refused; sections for reports the role may not view come back blanked.",
     request: z.object({
       fromMs: z.number().int().min(0),
       toMs: z.number().int().min(0),
       location: saleLocation.optional(),
+      // Product Purchase Report supplier filter (Pyae, 2026-12-11):
+      // the opaque key from productPurchase.suppliers ("id:<n>" /
+      // "name:<encoded>" / "none"). Admin-only in effect — a
+      // non-Admin login's supplierKey is ignored outright, so the
+      // filter can never be used to probe which supplier a
+      // purchase came from.
+      supplierKey: z.string().trim().max(240).optional(),
       // Which report is being viewed — the login must hold
       // reports.view + that report's own key, and every other
       // section comes back blanked (zeros / empty) so one report's
@@ -12387,9 +12511,7 @@ export const Actions = {
         saleQty: z.number(),
         saleDiscount: z.number(),
       }),
-      productPurchase: z.array(
-        z.object({ name: z.string(), qty: z.number(), cost: z.number().nullable() }),
-      ),
+      productPurchase: productPurchaseReportOut,
       purchasePayments: z.object({
         total: z.number(),
         count: z.number(),
@@ -12492,7 +12614,10 @@ export const Actions = {
       const canViewProfit = await viewerIsAdmin(ctx, args.viewerAuth);
       const from = new Date(args.fromMs);
       const to = new Date(args.toMs);
-      const mask = (n: number): number | null => (canViewProfit ? n : null);
+      // Sections the login's role may not view come back blanked, so
+      // holding one report's key never exposes another report's data.
+      const canSection = (id: string) =>
+        reportPerms.has(REPORT_PERMISSION_BY_ID[id]?.key ?? "");
 
       // ---- Purchase & Sale + Product Purchase ----
       const purConds = [gte(schema.purchases.createdAt, from), lt(schema.purchases.createdAt, to)];
@@ -12512,13 +12637,7 @@ export const Actions = {
         .from(schema.sales)
         .where(and(...saleConds));
       let purchaseQty = 0;
-      const prodPurMap = new Map<string, { qty: number; cost: number }>();
       if (purRows.length > 0) {
-        const catalog = await loadCatalog(ctx);
-        const nameByOption = new Map<number, string>();
-        for (const p of catalog)
-          for (const o of p.options)
-            nameByOption.set(o.id, o.name ? `${p.name} (${o.name})` : p.name);
         const items = await db
           .select()
           .from(schema.purchaseItems)
@@ -12528,14 +12647,115 @@ export const Actions = {
               purRows.map((p) => p.id),
             ),
           );
-        for (const it of items) {
-          purchaseQty += it.qty;
-          const name = nameByOption.get(it.optionId) ?? "(ဖျက်ပြီး)";
-          const e = prodPurMap.get(name) ?? { qty: 0, cost: 0 };
-          e.qty += it.qty;
-          e.cost += it.qty * it.costPrice;
-          prodPurMap.set(name, e);
-        }
+        for (const it of items) purchaseQty += it.qty;
+      }
+
+      // ---- Product Purchase Report (Pyae, 2026-12-11) ----
+      // One row per PURCHASE LINE from purchases + purchase_items
+      // ONLY — Stock Adjustment lines never enter this report
+      // (adjustments keep their own report), and stationery
+      // purchases live in their own tables, so neither can leak in.
+      // Date filters the purchase header; location filters the
+      // line's destination; the supplier filter applies only for
+      // an Admin login (canViewCost) — a staff login gets supplier
+      // / unit cost / subtotal as null and no supplier options.
+      let productPurchase = emptyProductPurchaseReport();
+      if (canSection("productPurchase")) {
+        const canViewCost = canViewProfit;
+        const supplierRows = await db.select().from(schema.suppliers);
+        const supplierNameById = new Map(
+          supplierRows.map((s) => [s.id, s.businessName]),
+        );
+        const suppliers = canViewCost
+          ? purchaseSupplierOptions(
+              await db
+                .select({
+                  supplier: schema.purchases.supplier,
+                  supplierId: schema.purchases.supplierId,
+                })
+                .from(schema.purchases),
+              supplierNameById,
+            )
+          : [];
+        const reportPurchases = (
+          await db
+            .select()
+            .from(schema.purchases)
+            .where(
+              and(
+                gte(schema.purchases.createdAt, from),
+                lt(schema.purchases.createdAt, to),
+              ),
+            )
+        ).filter(
+          (pur) =>
+            !canViewCost ||
+            !args.supplierKey ||
+            args.supplierKey === "all" ||
+            purchaseSupplierKey(pur) === args.supplierKey,
+        );
+        const purchaseById = new Map(reportPurchases.map((p) => [p.id, p]));
+        const reportItems =
+          reportPurchases.length > 0
+            ? (
+                await db
+                  .select()
+                  .from(schema.purchaseItems)
+                  .where(
+                    inArray(
+                      schema.purchaseItems.purchaseId,
+                      reportPurchases.map((p) => p.id),
+                    ),
+                  )
+              ).filter(
+                (it) => !args.location || it.location === args.location,
+              )
+            : [];
+        const labelByOption = await purchaseOptionLabels(ctx, [
+          ...new Set(reportItems.map((it) => it.optionId)),
+        ]);
+        const rows = reportItems
+          .flatMap((it) => {
+            const pur = purchaseById.get(it.purchaseId);
+            if (!pur) return [];
+            const label = labelByOption.get(it.optionId);
+            const subtotal = it.qty * it.costPrice;
+            return [
+              {
+                id: it.id,
+                purchaseId: pur.id,
+                date: pur.createdAt.toISOString(),
+                referenceNo: purchaseRefNo(pur.id, pur.createdAt),
+                productName: label?.productName ?? "(ဖျက်ပြီး)",
+                optionName: label?.optionName ?? "",
+                sku: label?.sku ?? "",
+                supplier: canViewCost
+                  ? purchaseSupplierKey(pur) === "none"
+                    ? ""
+                    : purchaseSupplierLabel(pur, supplierNameById)
+                  : null,
+                location: it.location,
+                qty: it.qty,
+                unitCost: canViewCost ? it.costPrice : null,
+                subtotal: canViewCost ? subtotal : null,
+                sortMs: pur.createdAt.getTime(),
+              },
+            ];
+          })
+          .sort(
+            (a, b) =>
+              b.sortMs - a.sortMs || b.purchaseId - a.purchaseId || a.id - b.id,
+          )
+          .map(({ sortMs: _sortMs, ...row }) => row);
+        productPurchase = {
+          canViewCost,
+          suppliers,
+          rows,
+          totalQty: rows.reduce((sum, r) => sum + r.qty, 0),
+          totalSubtotal: canViewCost
+            ? rows.reduce((sum, r) => sum + (r.subtotal ?? 0), 0)
+            : null,
+        };
       }
       let saleQty = 0;
       if (saleRows.length > 0) {
@@ -12851,10 +13071,6 @@ export const Actions = {
           createdAt: a.createdAt.toISOString(),
         }));
 
-      // Sections the login's role may not view come back blanked, so
-      // holding one report's key never exposes another report's data.
-      const canSection = (id: string) =>
-        reportPerms.has(REPORT_PERMISSION_BY_ID[id]?.key ?? "");
       return {
         canViewProfit,
         purchaseSale: canSection("purchaseSale")
@@ -12876,12 +13092,7 @@ export const Actions = {
               saleQty: 0,
               saleDiscount: 0,
             },
-        productPurchase: canSection("productPurchase")
-          ? [...prodPurMap.entries()]
-              .sort((a, b) => b[1].qty - a[1].qty)
-              .slice(0, 100)
-              .map(([name, v]) => ({ name, qty: v.qty, cost: mask(v.cost) }))
-          : [],
+        productPurchase,
         purchasePayments: canSection("purchasePayment")
           ? {
               total: ppTotal,
@@ -12924,6 +13135,116 @@ export const Actions = {
             }
           : { total: 0, count: 0, byCategory: [], rows: [] },
         activities: canSection("activity") ? activities : [],
+      };
+    },
+  }),
+
+  getPurchaseReportDetail: defineAction({
+    description:
+      "One purchase's full detail for the Product Purchase Report Reference No tap (Pyae, 2026-12-11): date, Reference No, location, every line (product + option, SKU, qty, unit cost, subtotal, expiry), totals, who recorded / edited it, and the supplier invoice photos. Gated by the SAME existing report permission as the report itself (reports.view + reports.product_purchase — no new Roles toggle, and purchase.view is not required, so a staff login granted only this report can still open the detail). Supplier, note, unit costs, subtotals, the money total and the invoice photos are Admin-view only: null / empty for every non-Admin login, so nothing supplier- or cost-bearing reaches a staff client.",
+    request: z.object({
+      purchaseId: z.number().int().positive(),
+      viewerAuth,
+    }),
+    response: z.object({
+      canViewCost: z.boolean(),
+      purchase: z.object({
+        id: z.number(),
+        referenceNo: z.string(),
+        date: z.string(),
+        location: z.string(),
+        supplier: z.string().nullable(),
+        note: z.string().nullable(),
+        createdBy: z.string(),
+        editedBy: z.string(),
+        editedAt: z.string().nullable(),
+        totalQty: z.number(),
+        totalSubtotal: z.number().nullable(),
+        imageUrls: z.array(z.string()),
+        items: z.array(
+          z.object({
+            id: z.number(),
+            productName: z.string(),
+            optionName: z.string(),
+            sku: z.string(),
+            qty: z.number(),
+            unitCost: z.number().nullable(),
+            subtotal: z.number().nullable(),
+            expiryDate: z.string().nullable(),
+          }),
+        ),
+      }),
+    }),
+    async handler(ctx, args) {
+      await requireReportPermission(ctx, args.viewerAuth, "productPurchase");
+      const db = ctx.db<typeof schema>();
+      const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
+      const [pur] = await db
+        .select()
+        .from(schema.purchases)
+        .where(eq(schema.purchases.id, args.purchaseId))
+        .limit(1);
+      if (!pur) throw new Error("Purchase မတွေ့ပါ — report ကို refresh လုပ်ပြီး ပြန်စမ်းပါ");
+      const items = await db
+        .select()
+        .from(schema.purchaseItems)
+        .where(eq(schema.purchaseItems.purchaseId, pur.id))
+        .orderBy(asc(schema.purchaseItems.id));
+      const labelByOption = await purchaseOptionLabels(ctx, [
+        ...new Set(items.map((it) => it.optionId)),
+      ]);
+      let supplier: string | null = null;
+      if (canViewCost) {
+        const supplierNameById = new Map<number, string>();
+        if (pur.supplierId !== null) {
+          const [sup] = await db
+            .select()
+            .from(schema.suppliers)
+            .where(eq(schema.suppliers.id, pur.supplierId))
+            .limit(1);
+          if (sup) supplierNameById.set(sup.id, sup.businessName);
+        }
+        supplier =
+          purchaseSupplierKey(pur) === "none"
+            ? ""
+            : purchaseSupplierLabel(pur, supplierNameById);
+      }
+      const imageUrls = canViewCost
+        ? (await purchaseImageUrls(ctx, pur)).filter(
+            (u): u is string => u !== null,
+          )
+        : [];
+      return {
+        canViewCost,
+        purchase: {
+          id: pur.id,
+          referenceNo: purchaseRefNo(pur.id, pur.createdAt),
+          date: pur.createdAt.toISOString(),
+          location: pur.location,
+          supplier,
+          note: canViewCost ? pur.note : null,
+          createdBy: pur.createdBy,
+          editedBy: pur.editedBy,
+          editedAt: pur.editedAt ? pur.editedAt.toISOString() : null,
+          totalQty: items.reduce((sum, it) => sum + it.qty, 0),
+          totalSubtotal: canViewCost
+            ? items.reduce((sum, it) => sum + it.qty * it.costPrice, 0)
+            : null,
+          imageUrls,
+          items: items.map((it) => {
+            const label = labelByOption.get(it.optionId);
+            return {
+              id: it.id,
+              productName: label?.productName ?? "(ဖျက်ပြီး)",
+              optionName: label?.optionName ?? "",
+              sku: label?.sku ?? "",
+              qty: it.qty,
+              unitCost: canViewCost ? it.costPrice : null,
+              subtotal: canViewCost ? it.qty * it.costPrice : null,
+              expiryDate: it.expiryDate,
+            };
+          }),
+        },
       };
     },
   }),

@@ -5,6 +5,7 @@ import { useAuth } from "./auth";
 import { useLocations } from "./locations";
 import {
 fmtDate,
+fmtDateIso,
 fmtDateTime,
 fmtDay,
 ks,
@@ -794,13 +795,204 @@ function MethodSummary({ rows }: { rows: { method: string; amount: number; count
   );
 }
 
+/** Purchase detail popup behind a Product Purchase Report
+ * Reference No (Pyae, 2026-12-11): the whole purchase — every line,
+ * totals, who recorded / edited it, invoice photos. Supplier, note,
+ * costs and photos only exist in the payload for an Admin login
+ * (the server sends null / empty to staff), so this renders exactly
+ * what arrived and nothing more. */
+function PurchaseReportDetailModal({
+  purchaseId,
+  onClose,
+}: {
+  purchaseId: number;
+  onClose: () => void;
+}) {
+  const { label: locLabel } = useLocations();
+  const { viewerAuth, isAdmin } = useAuth();
+  const q = useQuery({
+    queryKey: ["purchaseReportDetail", purchaseId, isAdmin ? "admin" : "staff"],
+    queryFn: () => api.getPurchaseReportDetail({ purchaseId, viewerAuth }),
+  });
+  const pur = q.data?.purchase;
+  const showCost = q.data?.canViewCost ?? false;
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 px-3 pb-20 sm:items-center sm:p-4">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={pur ? `${pur.referenceNo} Purchase detail` : "Purchase detail"}
+        className="flex max-h-[calc(100dvh_-_7rem)] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-[var(--bg)] sm:max-h-[92vh]"
+      >
+        <div className="min-h-0 flex-1 overflow-y-auto p-4">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h3 className="text-lg font-bold text-[var(--text)]">
+              Purchase detail
+              {pur && (
+                <span className="ml-1.5 text-sm font-semibold text-[var(--dim)]">
+                  ( {pur.referenceNo} )
+                </span>
+              )}
+            </h3>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Purchase detail ပိတ်မယ်"
+              className="rounded-full bg-[var(--surface-alt)] px-4 py-1 text-sm font-semibold text-[var(--text)]"
+            >
+              ပိတ်မယ်
+            </button>
+          </div>
+
+          {q.isPending && (
+            <p className="py-8 text-center text-[var(--dim)]">ဖွင့်နေပါတယ်…</p>
+          )}
+          {q.error && (
+            <p className="py-8 text-center font-semibold text-[var(--danger)]">
+              {q.error.message}
+            </p>
+          )}
+          {pur && (
+            <>
+              <div className="rounded-lg bg-[var(--surface-alt)] px-3 py-2.5 text-sm text-[var(--text)]">
+                <p>
+                  <span className="font-semibold text-[var(--dim)]">Date:</span>{" "}
+                  {fmtDateTime(pur.date)} · {locLabel(pur.location)}
+                </p>
+                {pur.supplier !== null && (
+                  <p className="mt-0.5">
+                    <span className="font-semibold text-[var(--dim)]">Supplier:</span>{" "}
+                    <span className="font-semibold">
+                      {pur.supplier || "Supplier မထည့်ထား"}
+                    </span>
+                  </p>
+                )}
+                {pur.note !== null && pur.note !== "" && (
+                  <p className="mt-0.5">
+                    <span className="font-semibold text-[var(--dim)]">မှတ်ချက်:</span>{" "}
+                    {pur.note}
+                  </p>
+                )}
+                {pur.createdBy && (
+                  <p className="mt-0.5 text-[13px] text-[var(--dim)]">
+                    ထည့်ခဲ့သူ:{" "}
+                    <span className="font-semibold text-[var(--text)]">
+                      {pur.createdBy}
+                    </span>
+                  </p>
+                )}
+                {pur.editedAt && (
+                  <p className="mt-0.5 text-[13px] text-[var(--dim)]">
+                    ပြင်ခဲ့သူ:{" "}
+                    <span className="font-semibold text-[var(--text)]">
+                      {pur.editedBy || "—"}
+                    </span>{" "}
+                    · {fmtDateTime(pur.editedAt)}
+                  </p>
+                )}
+              </div>
+
+              <DataTable
+                ariaLabel={`${pur.referenceNo} ပစ္စည်းစာရင်း`}
+                minWidth={showCost ? 780 : 560}
+              >
+                <thead>
+                  <tr>
+                    <Th>Product</Th>
+                    <Th>SKU</Th>
+                    <Th numeric>Qty</Th>
+                    {showCost && <Th numeric>ဝယ်ဈေး</Th>}
+                    {showCost && <Th numeric>Subtotal</Th>}
+                    <Th>Exp</Th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pur.items.map((it) => (
+                    <tr key={it.id}>
+                      <Td className="min-w-52 font-semibold">
+                        {it.productName}
+                        {it.optionName && (
+                          <span className="font-normal text-[var(--dim)]">
+                            {" "}
+                            ({it.optionName})
+                          </span>
+                        )}
+                      </Td>
+                      <Td className="whitespace-nowrap tabular-nums">{it.sku || "—"}</Td>
+                      <Td numeric>{num(it.qty)}</Td>
+                      {showCost && (
+                        <Td numeric>
+                          {it.unitCost !== null ? ks(it.unitCost) : "—"}
+                        </Td>
+                      )}
+                      {showCost && (
+                        <Td numeric className="font-bold">
+                          {it.subtotal !== null ? ks(it.subtotal) : "—"}
+                        </Td>
+                      )}
+                      <Td className="whitespace-nowrap">
+                        {it.expiryDate ? fmtDate(it.expiryDate) : "Expiry မရှိ"}
+                      </Td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t-2 border-[var(--border)] bg-[var(--surface-alt)] font-bold">
+                    <Td colSpan={2}>စုစုပေါင်း</Td>
+                    <Td numeric>{num(pur.totalQty)} ခု</Td>
+                    {showCost && <Td numeric>—</Td>}
+                    {showCost && (
+                      <Td numeric>
+                        {pur.totalSubtotal !== null ? ks(pur.totalSubtotal) : "—"}
+                      </Td>
+                    )}
+                    <Td />
+                  </tr>
+                </tfoot>
+              </DataTable>
+
+              {pur.imageUrls.length > 0 && (
+                <div className="mt-3">
+                  <p className="text-xs font-semibold text-[var(--dim)]">
+                    Supplier ဘောင်ချာ / Invoice ပုံ ({num(pur.imageUrls.length)})
+                  </p>
+                  <div className="mt-1.5 grid gap-2 sm:grid-cols-3">
+                    {pur.imageUrls.map((url, i) => (
+                      <img
+                        key={url}
+                        src={url}
+                        alt={`Purchase ဘောင်ချာ ပုံ ${num(i + 1)}`}
+                        className="max-h-64 w-full rounded-xl border border-[var(--border)] object-contain"
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function ReportsScreen() {
-  const { saleLocs, label: locLabel, paymentLabel } = useLocations();
+  const { saleLocs, stockLocs, label: locLabel, paymentLabel } = useLocations();
   const { viewerAuth, isAdmin, can } = useAuth();
   const { t, lang } = useLang();
   // Same standard Date Range filter as every list (default: Today).
   const [range, setRange] = useState<DateRange>(() => presetRangeMs("today"));
   const [locFilter, setLocFilter] = useState<"all" | SaleLocation>("all");
+  // Product Purchase Report filters (Pyae, 2026-12-11): its location
+  // list is every stock location (Retail / Wholesale / Warehouse /
+  // MLM — not just the selling counters the other reports use), so
+  // it keeps its own state instead of sharing locFilter; the
+  // supplier filter exists only for an Admin login (supplier names
+  // never reach staff). Both combine with the date range + search.
+  const [purchaseLocFilter, setPurchaseLocFilter] = useState<string>("all");
+  const [supplierFilter, setSupplierFilter] = useState<string>("all");
+  // Reference No tap → that purchase's detail popup.
+  const [detailPurchaseId, setDetailPurchaseId] = useState<number | null>(null);
   const [selectedId, setSelectedId] = useState<ReportId>("pnl");
   // Stock Expiry view (Pyae, 2026-12-11): the 90-day view stays the
   // default; "အားလုံး" (All) shows every live batch that has an
@@ -864,12 +1056,33 @@ export function ReportsScreen() {
     enabled: needReport,
   });
   const hub = useQuery({
-    queryKey: ["reportsHub", reportId, range.fromMs, range.toMs, locFilter, isAdmin ? "admin" : "staff"],
+    queryKey: [
+      "reportsHub",
+      reportId,
+      range.fromMs,
+      range.toMs,
+      locFilter,
+      purchaseLocFilter,
+      supplierFilter,
+      isAdmin ? "admin" : "staff",
+    ],
     queryFn: () =>
       api.getReportsHub({
         fromMs: range.fromMs,
         toMs: range.toMs,
-        location: locArg,
+        // Product Purchase filters on the line's destination among
+        // ALL stock locations; the other hub reports keep the
+        // sale-location filter.
+        location:
+          reportId === "productPurchase"
+            ? purchaseLocFilter === "all"
+              ? undefined
+              : purchaseLocFilter
+            : locArg,
+        supplierKey:
+          reportId === "productPurchase" && isAdmin && supplierFilter !== "all"
+            ? supplierFilter
+            : undefined,
         report: reportId as
           | "purchaseSale"
           | "productPurchase"
@@ -1002,7 +1215,7 @@ export function ReportsScreen() {
       <div className="mt-3">
         <DateRangeFilter defaultPreset="today" onChange={setRange} />
       </div>
-      {LOCATION_REPORTS.includes(reportId) && (
+      {LOCATION_REPORTS.includes(reportId) && reportId !== "productPurchase" && (
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <div className="flex rounded-lg bg-[var(--surface-alt)] p-0.5" role="group" aria-label={t("reports.locationAria")}>
             {(
@@ -1022,6 +1235,69 @@ export function ReportsScreen() {
               </button>
             ))}
           </div>
+        </div>
+      )}
+
+      {/* Product Purchase filters (Pyae, 2026-12-11): location among
+          ALL stock locations (Retail / Wholesale / Warehouse / MLM)
+          + supplier — Admin only, because supplier names never
+          reach a staff login. Both combine with the date range
+          above and the search box below. */}
+      {reportId === "productPurchase" && (
+        <div className="mt-2 flex flex-wrap items-end gap-2">
+          <label className="min-w-40 flex-1 sm:max-w-56">
+            <span className="text-xs font-semibold text-[var(--dim)]">Location</span>
+            <select
+              value={purchaseLocFilter}
+              onChange={(e) => setPurchaseLocFilter(e.target.value)}
+              aria-label="Location နဲ့ စစ်ရန်"
+              className="mt-0.5 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
+            >
+              <option value="all">{t("reports.allLocations")}</option>
+              {stockLocs.map((l) => (
+                <option key={l.code} value={l.code}>
+                  {locLabel(l.code)}
+                </option>
+              ))}
+            </select>
+          </label>
+          {isAdmin && (
+            <label className="min-w-40 flex-1 sm:max-w-64">
+              <span className="text-xs font-semibold text-[var(--dim)]">Supplier</span>
+              <select
+                value={supplierFilter}
+                onChange={(e) => setSupplierFilter(e.target.value)}
+                aria-label="Supplier နဲ့ စစ်ရန်"
+                className="mt-0.5 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
+              >
+                <option value="all">Supplier အားလုံး</option>
+                {(h?.productPurchase.suppliers ?? []).map((s) => (
+                  <option key={s.key} value={s.key}>
+                    {s.label}
+                  </option>
+                ))}
+                {supplierFilter !== "all" &&
+                  !(h?.productPurchase.suppliers ?? []).some(
+                    (s) => s.key === supplierFilter,
+                  ) && <option value={supplierFilter}>ရွေးထားတဲ့ Supplier</option>}
+              </select>
+            </label>
+          )}
+          {(purchaseLocFilter !== "all" ||
+            supplierFilter !== "all" ||
+            reportQuery !== "") && (
+            <button
+              type="button"
+              onClick={() => {
+                setPurchaseLocFilter("all");
+                setSupplierFilter("all");
+                setReportQuery("");
+              }}
+              className="py-2 text-[13px] font-semibold text-[var(--accent)] underline underline-offset-2"
+            >
+              Filter တွေ ရှင်းမယ်
+            </button>
+          )}
         </div>
       )}
 
@@ -1652,53 +1928,158 @@ export function ReportsScreen() {
         <>
           {hub.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
           {h &&
-            (h.productPurchase.length === 0 ? (
-              <EmptyNote text="ဒီကာလမှာ အဝယ် မရှိသေးပါ" />
-            ) : (
-              (() => {
-                const rows = h.productPurchase.filter((p) => match(p.name));
-                if (rows.length === 0) return <EmptyNote text={t("common.noResults")} />;
-                const showCost = rows.some((p) => p.cost !== null);
+            (() => {
+              const pp = h.productPurchase;
+              // Search narrows the server-filtered rows (date +
+              // location + supplier already applied server-side);
+              // totals + export below follow exactly what is shown.
+              // Supplier is null for staff, so it can never match —
+              // searching a supplier name reveals nothing to them.
+              const rows = pp.rows.filter((r) =>
+                match(
+                  fmtDateIso(r.date),
+                  r.referenceNo,
+                  r.productName,
+                  r.optionName,
+                  r.sku,
+                  r.supplier,
+                  locLabel(r.location),
+                  r.location,
+                ),
+              );
+              if (rows.length === 0)
                 return (
-                  <>
-                    <ExportButtons
-                      data={{
-                        label: "Product Purchase Report",
-                        filename: "product-purchase-report",
-                        headers: ["Product", "Qty In", ...(showCost ? ["Total Cost"] : [])],
-                        rows: rows.map((p) => [
-                          p.name,
-                          p.qty,
-                          ...(showCost ? [p.cost ?? ""] : []),
-                        ]),
-                      }}
-                    />
-                    <DataTable ariaLabel="Product Purchase Report" minWidth={560}>
-                      <thead>
-                        <tr>
-                          <Th>Product</Th>
-                          <Th numeric>Qty In</Th>
-                          {showCost && <Th numeric>Total Cost</Th>}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {rows.map((p) => (
-                          <tr key={p.name}>
-                            <Td className="min-w-52 font-semibold">{p.name}</Td>
-                            <Td numeric>{num(p.qty)} ခု</Td>
-                            {showCost && (
-                              <Td numeric className="font-bold">
-                                {p.cost !== null ? ks(p.cost) : "—"}
-                              </Td>
-                            )}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </DataTable>
-                  </>
+                  <EmptyNote
+                    text={
+                      pp.rows.length === 0 &&
+                      purchaseLocFilter === "all" &&
+                      supplierFilter === "all" &&
+                      rq === ""
+                        ? "ဒီကာလမှာ အဝယ် မရှိသေးပါ"
+                        : t("common.noResults")
+                    }
+                  />
                 );
-              })()
-            ))}
+              const showCost = pp.canViewCost;
+              const totalQty = rows.reduce((sum, r) => sum + r.qty, 0);
+              const totalSubtotal = showCost
+                ? rows.reduce((sum, r) => sum + (r.subtotal ?? 0), 0)
+                : null;
+              return (
+                <>
+                  <ExportButtons
+                    data={{
+                      label: "Product Purchase Report",
+                      filename: "product-purchase-report",
+                      headers: [
+                        "Date",
+                        "Reference No",
+                        "Product",
+                        "SKU",
+                        ...(showCost ? ["Supplier"] : []),
+                        "Location",
+                        "Qty",
+                        ...(showCost ? ["Unit Cost", "Subtotal"] : []),
+                      ],
+                      rows: rows.map((r) => [
+                        fmtDateIso(r.date),
+                        r.referenceNo,
+                        r.optionName
+                          ? `${r.productName} (${r.optionName})`
+                          : r.productName,
+                        r.sku,
+                        ...(showCost ? [r.supplier ?? ""] : []),
+                        locLabel(r.location),
+                        r.qty,
+                        ...(showCost
+                          ? [r.unitCost ?? "", r.subtotal ?? ""]
+                          : []),
+                      ]),
+                    }}
+                  />
+                  <DataTable
+                    ariaLabel="Product Purchase Report"
+                    minWidth={showCost ? 1180 : 920}
+                  >
+                    <thead>
+                      <tr>
+                        <Th>Date</Th>
+                        <Th>Reference No</Th>
+                        <Th>Product</Th>
+                        <Th>SKU</Th>
+                        {showCost && <Th>Supplier</Th>}
+                        <Th>Location</Th>
+                        <Th numeric>Qty</Th>
+                        {showCost && <Th numeric>ဝယ်ဈေး</Th>}
+                        {showCost && <Th numeric>Subtotal</Th>}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {rows.map((r) => (
+                        <tr key={r.id}>
+                          <Td className="whitespace-nowrap tabular-nums">
+                            {fmtDateIso(r.date)}
+                          </Td>
+                          <Td className="whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => setDetailPurchaseId(r.purchaseId)}
+                              aria-label={`${r.referenceNo} Purchase detail ကြည့်မယ်`}
+                              className="font-semibold text-[var(--accent)] underline underline-offset-2"
+                            >
+                              {r.referenceNo}
+                            </button>
+                          </Td>
+                          <Td className="min-w-52 font-semibold">
+                            {r.productName}
+                            {r.optionName && (
+                              <span className="font-normal text-[var(--dim)]">
+                                {" "}
+                                ({r.optionName})
+                              </span>
+                            )}
+                          </Td>
+                          <Td className="whitespace-nowrap tabular-nums">
+                            {r.sku || "—"}
+                          </Td>
+                          {showCost && (
+                            <Td className="min-w-40">
+                              {r.supplier || "Supplier မထည့်ထား"}
+                            </Td>
+                          )}
+                          <Td className="whitespace-nowrap">
+                            {locLabel(r.location)}
+                          </Td>
+                          <Td numeric>{num(r.qty)} ခု</Td>
+                          {showCost && (
+                            <Td numeric>
+                              {r.unitCost !== null ? ks(r.unitCost) : "—"}
+                            </Td>
+                          )}
+                          {showCost && (
+                            <Td numeric className="font-bold">
+                              {r.subtotal !== null ? ks(r.subtotal) : "—"}
+                            </Td>
+                          )}
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot>
+                      <tr className="border-t-2 border-[var(--border)] bg-[var(--surface-alt)] font-bold">
+                        <Td colSpan={showCost ? 6 : 5}>စုစုပေါင်း</Td>
+                        <Td numeric>{num(totalQty)} ခု</Td>
+                        {showCost && <Td numeric>—</Td>}
+                        {showCost && (
+                          <Td numeric>
+                            {totalSubtotal !== null ? ks(totalSubtotal) : "—"}
+                          </Td>
+                        )}
+                      </tr>
+                    </tfoot>
+                  </DataTable>
+                </>
+              );
+            })()}
         </>
       )}
 
@@ -2374,6 +2755,13 @@ export function ReportsScreen() {
               );
             })()}
         </>
+      )}
+
+      {detailPurchaseId !== null && (
+        <PurchaseReportDetailModal
+          purchaseId={detailPurchaseId}
+          onClose={() => setDetailPurchaseId(null)}
+        />
       )}
     </div>
   );

@@ -1,0 +1,1563 @@
+import { useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+import { api, type ApiResponse } from "./api";
+
+const FIELDS = actionFields<typeof Actions>();
+import { useAuth } from "./auth";
+import { useLang } from "./i18n";
+import { fmtDate, fmtDateTime, ks, num, todayStr } from "./lib";
+import { useLocations } from "./locations";
+
+type HrmHome = ApiResponse<typeof api, "getHrmHome">;
+type Payslip = HrmHome["payslips"][number];
+type Employee = HrmHome["employees"][number];
+type Rules = HrmHome["rules"];
+
+const inputCls =
+  "w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)]";
+const labelCls = "text-xs font-semibold text-[var(--dim)]";
+const btnPrimary =
+  "rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent-ink)] disabled:opacity-50";
+const btnGhost =
+  "rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm font-semibold text-[var(--text)] disabled:opacity-50";
+const cardCls =
+  "rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4";
+
+/** Bilingual label helper — Burmese first (the shop's language),
+ * English when the header toggle is on EN. */
+function useL() {
+  const { lang } = useLang();
+  return (my: string, en: string) => (lang === "en" ? en : my);
+}
+
+function currentPeriod(): string {
+  return todayStr().slice(0, 7);
+}
+
+function periodLabel(period: string): string {
+  const [y = "", m = ""] = period.split("-");
+  return `${m}/${y}`;
+}
+
+/** OT paid minutes — mirrors the server rule (30-minute blocks, floor
+ * with a >50-minute round-up) for the editor preview only; the server
+ * recomputes every amount on save. */
+function otPaidMinutes(minutes: number): number {
+  const h = Math.floor(minutes / 60);
+  const r = minutes % 60;
+  if (r < 30) return h * 60;
+  if (r <= 50) return h * 60 + 30;
+  return (h + 1) * 60;
+}
+
+function fmtHours(minutes: number): string {
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  if (h === 0) return `${m} min`;
+  return m === 0 ? `${h} hr` : `${h} hr ${m} min`;
+}
+
+/** HRM password gate (Pyae, 2026-12-12): entering HRM asks the
+ * logged-in account's OWN password again, every time — staff viewing
+ * only their own salary and managers/admin alike. The unlock lives
+ * only in this component's state, so leaving HRM (unmount) and coming
+ * back asks again, and no salary query runs before the gate passes. */
+function PasswordGate({ children }: { children: ReactNode }) {
+  const L = useL();
+  const { viewerAuth, session } = useAuth();
+  const [unlocked, setUnlocked] = useState(false);
+  const [secret, setSecret] = useState("");
+  const [error, setError] = useState("");
+  const verify = useMutation({
+    mutationFn: async () => await api.verifyHrmPassword({ secret, viewerAuth }),
+    onSuccess: () => {
+      setError("");
+      setSecret("");
+      setUnlocked(true);
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+  if (unlocked) return <>{children}</>;
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!session) {
+      // Setup mode (no staff users yet) — nothing to re-authenticate.
+      setUnlocked(true);
+      return;
+    }
+    if (!secret) {
+      setError(L("Password ရိုက်ထည့်ပါ", "Enter your password"));
+      return;
+    }
+    verify.mutate();
+  };
+  return (
+    <div className="mx-auto max-w-sm px-3 py-10">
+      <form
+        onSubmit={submit}
+        className={`${cardCls} text-center`}
+        aria-label={L("HRM Password", "HRM password")}
+      >
+        <p className="text-3xl" aria-hidden="true">🔒</p>
+        <h2 className="mt-2 text-base font-extrabold text-[var(--text)]">
+          {L("HRM ဝင်ရန် Password ပြန်ရိုက်ပါ", "Re-enter your password for HRM")}
+        </h2>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          {session
+            ? L(
+                `${session.user.name} ရဲ့ account Password ကို ရိုက်ပါ — လစာ အချက်အလက်မို့ ဝင်တိုင်း ပြန်မေးပါတယ်။`,
+                `Enter the password for ${session.user.name}'s account — salary data asks every time you enter.`,
+              )
+            : L("Setup mode — Password မလိုပါ", "Setup mode — no password needed")}
+        </p>
+        <label className={`${labelCls} mt-4 block text-left`} htmlFor="hrm-gate-password">
+          Password
+        </label>
+        <input
+          {...FIELDS.verifyHrmPassword.secret}
+          id="hrm-gate-password"
+          type="password"
+          autoComplete="current-password"
+          value={secret}
+          onChange={(e) => setSecret(e.target.value)}
+          className={`${inputCls} mt-1 text-center`}
+          aria-label="Password"
+        />
+        {error && (
+          <p role="alert" className="mt-3 rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-semibold text-[var(--danger)]">
+            {error}
+          </p>
+        )}
+        <button type="submit" disabled={verify.isPending} className={`${btnPrimary} mt-4 w-full`}>
+          {verify.isPending ? L("စစ်နေပါတယ်…", "Checking…") : L("HRM ဝင်မယ်", "Enter HRM")}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+export function HrmScreen() {
+  return (
+    <PasswordGate>
+      <HrmContent />
+    </PasswordGate>
+  );
+}
+
+/** Settings → ကိုယ့်လစာ (My Salary): the logged-in account's own
+ * payslips only, behind the same password gate as HRM (Pyae,
+ * 2026-12-12 — "setting မှာရော ဝင်တဲ့ သူ account ရဲ့ သူနဲ့ သက်ဆိုင်တဲ့
+ * လစာပဲ"). */
+export function MySalarySection() {
+  const L = useL();
+  return (
+    <section className={cardCls} aria-label={L("ကိုယ့်လစာ", "My Salary")}>
+      <h2 className="text-base font-extrabold text-[var(--text)]">
+        {L("ကိုယ့်လစာ (My Salary)", "My Salary")}
+      </h2>
+      <PasswordGate>
+        <MySalaryList compact />
+      </PasswordGate>
+    </section>
+  );
+}
+
+function useHrmHome(period: string) {
+  const { viewerAuth } = useAuth();
+  return useQuery({
+    queryKey: ["hrmHome", period, viewerAuth?.phone ?? "setup"],
+    queryFn: () => api.getHrmHome({ period, viewerAuth }),
+  });
+}
+
+type HrmView = "payroll" | "my" | "setup" | "rules";
+
+function HrmContent() {
+  const L = useL();
+  const [period, setPeriod] = useState(currentPeriod());
+  const [view, setView] = useState<HrmView>("payroll");
+  const home = useHrmHome(period);
+  const data = home.data;
+  const showPayroll = !!data && (data.canViewAll || data.canFine);
+  const effectiveView: HrmView =
+    view === "payroll" && data && !showPayroll ? "my" : view;
+
+  const tabs: { id: HrmView; label: string; show: boolean }[] = [
+    { id: "payroll", label: L("လစာစာရင်း", "Payroll"), show: showPayroll },
+    { id: "my", label: L("ကိုယ့်လစာ", "My Salary"), show: !!data?.canMySalary },
+    { id: "setup", label: L("ဝန်ထမ်း လစာ သတ်မှတ်", "Salary Setup"), show: !!data?.canManage },
+    { id: "rules", label: L("HRM Rules", "HRM Rules"), show: !!data },
+  ];
+
+  return (
+    <div className="mx-auto max-w-[1100px] px-3 pb-28 pt-3 sm:px-4 lg:pb-8">
+      <div className="flex flex-wrap items-center gap-2">
+        <h1 className="text-lg font-extrabold text-[var(--text)]">HRM — {L("လစာ", "Payroll")}</h1>
+        {data?.me && (
+          <span className="text-sm text-[var(--dim)]">👤 {data.me.name}</span>
+        )}
+      </div>
+      <div className="mt-3 flex flex-wrap gap-1.5" role="tablist" aria-label="HRM">
+        {tabs
+          .filter((tb) => tb.show)
+          .map((tb) => (
+            <button
+              key={tb.id}
+              type="button"
+              role="tab"
+              aria-selected={effectiveView === tb.id}
+              onClick={() => setView(tb.id)}
+              className={`rounded-full px-3.5 py-1.5 text-sm font-bold ${
+                effectiveView === tb.id
+                  ? "bg-[var(--accent)] text-[var(--accent-ink)]"
+                  : "bg-[var(--surface-alt)] text-[var(--dim)]"
+              }`}
+            >
+              {tb.label}
+            </button>
+          ))}
+      </div>
+
+      {home.isPending && (
+        <p className="py-10 text-center text-[var(--dim)]">{L("ဖွင့်နေပါတယ်…", "Loading…")}</p>
+      )}
+      {home.isError && (
+        <p role="alert" className="mt-4 rounded-xl bg-[var(--danger-bg)] px-4 py-3 text-sm font-semibold text-[var(--danger)]">
+          {home.error instanceof Error ? home.error.message : "Error"}
+        </p>
+      )}
+      {data && effectiveView === "payroll" && (
+        <PayrollView data={data} period={period} setPeriod={setPeriod} />
+      )}
+      {data && effectiveView === "my" && <MySalaryList data={data} />}
+      {data && effectiveView === "setup" && <SalarySetupView data={data} period={period} />}
+      {data && effectiveView === "rules" && <RulesView data={data} period={period} />}
+    </div>
+  );
+}
+
+function StatusBadge({ status }: { status: "draft" | "paid" }) {
+  const L = useL();
+  return (
+    <span
+      className={`rounded-full px-2 py-0.5 text-xs font-bold ${
+        status === "paid"
+          ? "bg-[var(--ok-bg)] text-[var(--ok)]"
+          : "bg-[var(--warn-bg)] text-[var(--warn)]"
+      }`}
+    >
+      {status === "paid" ? L("ပေးပြီး (Paid)", "Paid") : L("မပေးရသေး (Draft)", "Draft")}
+    </span>
+  );
+}
+
+function PayrollView({
+  data,
+  period,
+  setPeriod,
+}: {
+  data: HrmHome;
+  period: string;
+  setPeriod: (p: string) => void;
+}) {
+  const L = useL();
+  const { viewerAuth } = useAuth();
+  const qc = useQueryClient();
+  const [detail, setDetail] = useState<Payslip | null>(null);
+  const [editing, setEditing] = useState<{ employee: Employee; payslip: Payslip | null } | null>(null);
+  const [fineEditing, setFineEditing] = useState<{ employee: Employee; payslip: Payslip | null } | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  const invalidate = () => qc.invalidateQueries({ queryKey: ["hrmHome"] });
+  const createMonth = useMutation({
+    mutationFn: async () => await api.createPayslipsForMonth({ period, viewerAuth }),
+    onSuccess: (r) => {
+      setError("");
+      setNotice(
+        r.created > 0
+          ? L(`လစာစာရင်း ${num(r.created)} ခု ဆောက်ပြီးပါပြီ — တစ်ယောက်ချင်း Attendance ထည့်ပါ`, `Created ${r.created} payslips — enter attendance per person`)
+          : L("ဒီလအတွက် လစာစာရင်း အကုန် ရှိပြီးသားပါ", "All payslips for this month already exist"),
+      );
+      invalidate();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  const payslipByUser = new Map(data.payslips.map((p) => [p.userId, p]));
+  const activeEmployees = data.employees.filter((e) => e.isActive);
+  const inactiveWithPayslip = data.employees.filter(
+    (e) => !e.isActive && payslipByUser.has(e.id),
+  );
+  const rows = [...activeEmployees, ...inactiveWithPayslip];
+  const totalNet = data.canViewAll
+    ? data.payslips.reduce((s, p) => s + (p.netPay ?? 0), 0)
+    : null;
+  const paidCount = data.payslips.filter((p) => p.status === "paid").length;
+
+  return (
+    <div className="mt-4">
+      <div className="flex flex-wrap items-end gap-2">
+        <div>
+          <label className={labelCls} htmlFor="hrm-period">{L("လစာလ", "Salary month")}</label>
+          <input
+            id="hrm-period"
+            type="month"
+            value={period}
+            onChange={(e) => e.target.value && setPeriod(e.target.value)}
+            className={`${inputCls} mt-1 w-auto`}
+            aria-label={L("လစာလ", "Salary month")}
+          />
+        </div>
+        {data.canManage && (
+          <button
+            type="button"
+            disabled={createMonth.isPending}
+            onClick={() => createMonth.mutate()}
+            className={btnPrimary}
+          >
+            {L(`+ ${periodLabel(period)} လစာစာရင်း အကုန်ဆောက်`, `+ Create all payslips for ${periodLabel(period)}`)}
+          </button>
+        )}
+        {totalNet !== null && data.payslips.length > 0 && (
+          <p className="ml-auto text-sm tabular-nums text-[var(--dim)]">
+            {L("စုစုပေါင်း Net Pay", "Total Net Pay")}{" "}
+            <span className="text-base font-extrabold text-[var(--text)]">{ks(totalNet)}</span>
+            {" · "}
+            {L(`ပေးပြီး ${num(paidCount)}/${num(data.payslips.length)}`, `Paid ${paidCount}/${data.payslips.length}`)}
+          </p>
+        )}
+      </div>
+      <p className="mt-2 text-[13px] text-[var(--dim)]">
+        {L(
+          "Fingerprint attendance စာရွက်ကြည့်ပြီး တစ်ယောက်ချင်း ထည့်ပါ — Late / Time out က စာရွက်မှာ ပေါ်တဲ့ မိနစ်ပဲ နှုတ်ပါတယ်၊ မပေါ်ရင် မနှုတ်ပါ။ Day OT က စာရွက်မှာ OT မှတ်ထားပြီး တစ်ပတ် ၇ ရက် ဆက်တိုက်ဆင်းတဲ့ ရက်တွေပဲ ထည့်ပါ။",
+          "Enter each person from the fingerprint attendance sheet — Late / Time out deduct only the minutes the sheet shows. Day OT: only sheet-marked OT days in a 7-consecutive-day week.",
+        )}
+      </p>
+      {notice && (
+        <p className="mt-2 rounded-lg bg-[var(--ok-bg)] px-3 py-2 text-sm font-semibold text-[var(--ok)]">{notice}</p>
+      )}
+      {error && (
+        <p role="alert" className="mt-2 rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-semibold text-[var(--danger)]">{error}</p>
+      )}
+
+      {rows.length === 0 ? (
+        <p className="mt-6 rounded-xl bg-[var(--surface)] px-4 py-8 text-center text-[var(--dim)]">
+          {L("ဝန်ထမ်း မရှိသေးပါ — အသုံးပြုသူ (Users) tab မှာ အရင် ဆောက်ပါ", "No employees yet — create them in the Users tab first")}
+        </p>
+      ) : (
+        <ul className="mt-3 space-y-2">
+          {rows.map((emp) => {
+            const p = payslipByUser.get(emp.id) ?? null;
+            return (
+              <li key={emp.id} className={`${cardCls} !p-3`}>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <div className="min-w-0">
+                    <p className="font-bold text-[var(--text)]">
+                      {emp.name}
+                      {!emp.isActive && (
+                        <span className="ml-2 text-xs font-semibold text-[var(--dim)]">
+                          {L("(အလုပ်ထွက်ပြီး)", "(inactive)")}
+                        </span>
+                      )}
+                    </p>
+                    <p className="text-xs text-[var(--dim)]">
+                      {emp.roleName || L("Role မရှိ", "No role")} · {emp.otLevel === "senior" ? "Senior" : "Junior"} OT
+                      {p
+                        ? ` · ${L("လာရက်", "Present")} ${num(p.presentDays)}/${num(p.workDaysPerMonth)}`
+                        : ` · ${L("လစာစာရင်း မဆောက်ရသေး", "No payslip yet")}`}
+                      {p && p.presentDays === 0 && p.status === "draft"
+                        ? ` · ⚠ ${L("Attendance မထည့်ရသေး", "Attendance not entered")}`
+                        : ""}
+                    </p>
+                  </div>
+                  <div className="ml-auto flex items-center gap-2">
+                    {p && <StatusBadge status={p.status} />}
+                    {p && data.canViewAll && (
+                      <span className="text-base font-extrabold tabular-nums text-[var(--text)]">
+                        {ks(p.netPay ?? 0)}
+                      </span>
+                    )}
+                    {p && !data.canViewAll && p.fineTotal > 0 && (
+                      <span className="text-sm font-bold tabular-nums text-[var(--danger)]">
+                        Fine {ks(p.fineTotal)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {p && (
+                    <button type="button" onClick={() => setDetail(p)} className={btnGhost}>
+                      {L("Payslip ကြည့်", "View payslip")}
+                    </button>
+                  )}
+                  {data.canManage && (
+                    <button
+                      type="button"
+                      onClick={() => setEditing({ employee: emp, payslip: p })}
+                      className={btnGhost}
+                    >
+                      {p ? L("လစာ ပြင်/တွက်", "Edit / calculate") : L("+ လစာစာရင်း ဆောက်", "+ Create payslip")}
+                    </button>
+                  )}
+                  {data.canFine && !data.canManage && (
+                    <button
+                      type="button"
+                      onClick={() => setFineEditing({ employee: emp, payslip: p })}
+                      className={btnGhost}
+                    >
+                      {L("Fine ထည့်/ပြင်", "Add / edit Fine")}
+                    </button>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {detail && (
+        <PayslipDetail
+          payslip={detail}
+          canManage={data.canManage}
+          onClose={() => setDetail(null)}
+          onChanged={() => {
+            setDetail(null);
+            invalidate();
+          }}
+        />
+      )}
+      {editing && (
+        <PayslipEditor
+          employee={editing.employee}
+          payslip={editing.payslip}
+          period={period}
+          rules={data.rules}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setEditing(null);
+            invalidate();
+          }}
+        />
+      )}
+      {fineEditing && (
+        <FineEditor
+          employee={fineEditing.employee}
+          payslip={fineEditing.payslip}
+          period={period}
+          onClose={() => setFineEditing(null)}
+          onSaved={() => {
+            setFineEditing(null);
+            invalidate();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Bottom sheet shell shared by the HRM editors/detail: scrollable
+ * body, pinned footer (same pattern as Expenses). */
+function Sheet({
+  title,
+  onClose,
+  footer,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  footer: ReactNode;
+  children: ReactNode;
+}) {
+  const L = useL();
+  return (
+    <div className="fixed inset-0 z-50 flex items-end bg-black/40 sm:items-center sm:justify-center" role="dialog" aria-modal="true" aria-label={title}>
+      <div className="flex max-h-[92vh] w-full flex-col rounded-t-2xl bg-[var(--bg)] sm:m-4 sm:max-w-2xl sm:rounded-2xl">
+        <div className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-3">
+          <h2 className="min-w-0 flex-1 truncate text-base font-extrabold text-[var(--text)]">{title}</h2>
+          <button type="button" onClick={onClose} aria-label={L("ပိတ်မယ်", "Close")} className="rounded-lg px-2.5 py-1 text-lg font-bold text-[var(--dim)]">
+            ✕
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">{children}</div>
+        <div className="border-t border-[var(--border)] px-4 py-3 pb-safe">{footer}</div>
+      </div>
+    </div>
+  );
+}
+
+function NumField({
+  label,
+  value,
+  onChange,
+  hint,
+  allowDecimal,
+  allowNegative,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  hint?: string;
+  allowDecimal?: boolean;
+  allowNegative?: boolean;
+}) {
+  const id = useMemo(
+    () => `hrm-f-${label.replace(/[^a-z0-9]+/gi, "-")}-${Math.random().toString(36).slice(2, 7)}`,
+    [label],
+  );
+  return (
+    <div>
+      <label className={labelCls} htmlFor={id}>{label}</label>
+      <input
+        id={id}
+        inputMode={allowDecimal ? "decimal" : "numeric"}
+        value={value}
+        onChange={(e) => {
+          let v = e.target.value;
+          v = allowNegative
+            ? v.replace(/[^0-9-]/g, "").replace(/(?!^)-/g, "")
+            : allowDecimal
+              ? v.replace(/[^0-9.]/g, "")
+              : v.replace(/[^0-9]/g, "");
+          onChange(v);
+        }}
+        className={`${inputCls} mt-1 tabular-nums`}
+        aria-label={label}
+      />
+      {hint && <p className="mt-0.5 text-xs text-[var(--dim)]">{hint}</p>}
+    </div>
+  );
+}
+
+type LineDraft = { label: string; amount: string };
+type FineDraft = { amount: string; reason: string; by?: string; at?: string };
+
+function PayslipEditor({
+  employee,
+  payslip,
+  period,
+  rules,
+  onClose,
+  onSaved,
+}: {
+  employee: Employee;
+  payslip: Payslip | null;
+  period: string;
+  rules: Rules;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const L = useL();
+  const { viewerAuth } = useAuth();
+  const [error, setError] = useState("");
+  const [presentDays, setPresentDays] = useState(String(payslip?.presentDays ?? 0));
+  const [unpaidDays, setUnpaidDays] = useState(String(payslip?.unpaidLeaveDays ?? 0));
+  const [paidDays, setPaidDays] = useState(String(payslip?.paidLeaveDays ?? 0));
+  const [lateMin, setLateMin] = useState(String(payslip?.lateMinutes ?? 0));
+  const [earlyMin, setEarlyMin] = useState(String(payslip?.earlyOutMinutes ?? 0));
+  const [timeOtMin, setTimeOtMin] = useState(String(payslip?.timeOtMinutes ?? 0));
+  const [dayOtMin, setDayOtMin] = useState(String(payslip?.dayOtMinutes ?? 0));
+  const [targetBonus, setTargetBonus] = useState(String(payslip?.targetBonus ?? 0));
+  const [adjustment, setAdjustment] = useState(String(payslip?.adjustment ?? 0));
+  const [note, setNote] = useState(payslip?.note ?? "");
+  const [extraEarn, setExtraEarn] = useState<LineDraft[]>(
+    (payslip?.extraEarnings ?? []).map((l) => ({ label: l.label, amount: String(l.amount) })),
+  );
+  const [extraDed, setExtraDed] = useState<LineDraft[]>(
+    (payslip?.extraDeductions ?? []).map((l) => ({ label: l.label, amount: String(l.amount) })),
+  );
+  const [fines, setFines] = useState<FineDraft[]>(
+    (payslip?.fines ?? []).map((f) => ({ amount: String(f.amount), reason: f.reason, by: f.by, at: f.at })),
+  );
+
+  const n = (v: string) => {
+    const x = Number(v);
+    return Number.isFinite(x) ? x : 0;
+  };
+  // Preview mirrors the server calculation from the employee's current
+  // setup + rules (the snapshot a save will take).
+  const basic = employee.basic ?? payslip?.basic ?? 0;
+  const transportAllow = employee.transportationAllowance ?? rules.defaultTransportation;
+  const attendanceAllow = employee.attendanceAllowance ?? rules.defaultAttendance;
+  const senior = employee.otLevel === "senior";
+  const timeOtRate = senior ? rules.seniorTimeOtRate : rules.juniorTimeOtRate;
+  const dayOtRate = senior ? rules.seniorDayOtRate : rules.juniorDayOtRate;
+  const workDays = rules.workDaysPerMonth || 26;
+  const transportPaid =
+    n(presentDays) * 100 >= workDays * rules.transportationMinPercent ? transportAllow : 0;
+  const attendancePaid =
+    n(unpaidDays) <= 0 && n(paidDays) <= 0 && n(presentDays) >= workDays ? attendanceAllow : 0;
+  const timeOtPaidMin = otPaidMinutes(n(timeOtMin));
+  const dayOtPaidMin = otPaidMinutes(n(dayOtMin));
+  const timeOtAmt = Math.round((timeOtPaidMin / 60) * timeOtRate);
+  const dayOtAmt = Math.round((dayOtPaidMin / 60) * dayOtRate);
+  const lateDed = n(lateMin) * rules.lateRatePerMin;
+  const earlyDed = n(earlyMin) * rules.earlyOutRatePerMin;
+  const unpaidDed = Math.round((basic / workDays) * n(unpaidDays));
+  const fineTotal = fines.reduce((s, f) => s + n(f.amount), 0);
+  const extraEarnTotal = extraEarn.reduce((s, l) => s + n(l.amount), 0);
+  const extraDedTotal = extraDed.reduce((s, l) => s + n(l.amount), 0);
+  const totalEarn = basic + transportPaid + attendancePaid + timeOtAmt + dayOtAmt + n(targetBonus) + extraEarnTotal;
+  const totalDed = lateDed + earlyDed + unpaidDed + fineTotal + extraDedTotal;
+  const netBeforeAdj = totalEarn - totalDed;
+  const net = netBeforeAdj + n(adjustment);
+  const roundAdj = Math.round(netBeforeAdj / 1000) * 1000 - netBeforeAdj;
+
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.savePayslip({
+        payslipId: payslip?.id,
+        userId: employee.id,
+        period,
+        presentDays: n(presentDays),
+        unpaidLeaveDays: n(unpaidDays),
+        paidLeaveDays: n(paidDays),
+        lateMinutes: Math.round(n(lateMin)),
+        earlyOutMinutes: Math.round(n(earlyMin)),
+        timeOtMinutes: Math.round(n(timeOtMin)),
+        dayOtMinutes: Math.round(n(dayOtMin)),
+        targetBonus: Math.round(n(targetBonus)),
+        extraEarnings: extraEarn
+          .filter((l) => l.label.trim() && n(l.amount) > 0)
+          .map((l) => ({ label: l.label.trim(), amount: Math.round(n(l.amount)) })),
+        extraDeductions: extraDed
+          .filter((l) => l.label.trim() && n(l.amount) > 0)
+          .map((l) => ({ label: l.label.trim(), amount: Math.round(n(l.amount)) })),
+        fines: fines
+          .filter((f) => n(f.amount) > 0 || f.reason.trim())
+          .map((f) => ({ amount: Math.round(n(f.amount)), reason: f.reason.trim() })),
+        adjustment: Math.round(n(adjustment)),
+        note: note.trim(),
+        viewerAuth,
+      }),
+    onSuccess: onSaved,
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  const locked = payslip?.status === "paid";
+  const lineEditor = (
+    title: string,
+    lines: LineDraft[],
+    setLines: (l: LineDraft[]) => void,
+  ) => (
+    <div>
+      <p className="text-sm font-bold text-[var(--text)]">{title}</p>
+      {lines.map((l, i) => (
+        <div key={i} className="mt-1.5 flex gap-1.5">
+          <input
+            value={l.label}
+            onChange={(e) => setLines(lines.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))}
+            placeholder={L("နာမည်", "Label")}
+            aria-label={`${title} ${i + 1} ${L("နာမည်", "label")}`}
+            className={`${inputCls} flex-1`}
+          />
+          <input
+            inputMode="numeric"
+            value={l.amount}
+            onChange={(e) => setLines(lines.map((x, j) => (j === i ? { ...x, amount: e.target.value.replace(/[^0-9]/g, "") } : x)))}
+            placeholder="Ks"
+            aria-label={`${title} ${i + 1} Ks`}
+            className={`${inputCls} w-28 tabular-nums`}
+          />
+          <button
+            type="button"
+            onClick={() => setLines(lines.filter((_, j) => j !== i))}
+            aria-label={L("ဖျက်မယ်", "Remove")}
+            className="rounded-lg px-2 font-bold text-[var(--danger)]"
+          >
+            ✕
+          </button>
+        </div>
+      ))}
+      <button
+        type="button"
+        onClick={() => setLines([...lines, { label: "", amount: "" }])}
+        className="mt-1.5 text-sm font-bold text-[var(--accent)]"
+      >
+        + {L("တန်း ထပ်ထည့်", "Add line")}
+      </button>
+    </div>
+  );
+
+  return (
+    <Sheet
+      title={`${employee.name} — ${periodLabel(period)} ${L("လစာ", "salary")}`}
+      onClose={onClose}
+      footer={
+        <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1">
+            <p className="text-xs text-[var(--dim)]">Net Pay</p>
+            <p className="truncate text-lg font-extrabold tabular-nums text-[var(--text)]">{ks(net)}</p>
+          </div>
+          <button type="button" onClick={onClose} className={btnGhost}>
+            {L("မလုပ်တော့", "Cancel")}
+          </button>
+          <button
+            type="button"
+            disabled={save.isPending || locked}
+            onClick={() => {
+              const badFine = fines.find((f) => n(f.amount) > 0 && !f.reason.trim());
+              if (badFine) {
+                setError(L("Fine တိုင်းမှာ အကြောင်းရင်း ရေးရပါမယ်", "Every Fine needs a reason"));
+                return;
+              }
+              setError("");
+              save.mutate();
+            }}
+            className={btnPrimary}
+          >
+            {save.isPending ? L("သိမ်းနေပါတယ်…", "Saving…") : L("သိမ်းမယ်", "Save")}
+          </button>
+        </div>
+      }
+    >
+      {basic === 0 && (
+        <p className="mb-3 rounded-lg bg-[var(--warn-bg)] px-3 py-2 text-sm font-semibold text-[var(--warn)]">
+          {L("Basic လစာ မထည့်ရသေးပါ — HRM → ဝန်ထမ်း လစာ သတ်မှတ် မှာ အရင် ထည့်ပါ။", "Basic salary is not set yet — set it in HRM → Salary Setup first.")}
+        </p>
+      )}
+      {locked && (
+        <p className="mb-3 rounded-lg bg-[var(--warn-bg)] px-3 py-2 text-sm font-semibold text-[var(--warn)]">
+          {L("ဒီလစာ ပေးပြီးသားပါ — ပြင်ချင်ရင် Payslip ထဲမှာ Paid အရင် ပြန်ဖြုတ်ပါ။", "This salary is already paid — unmark Paid in the payslip before editing.")}
+        </p>
+      )}
+      <div className="rounded-xl bg-[var(--surface)] p-3 text-sm tabular-nums">
+        <p className="flex justify-between"><span>Basic</span><b>{ks(basic)}</b></p>
+        <p className="flex justify-between">
+          <span>Transportation ({L(`လာရက် ${num(rules.transportationMinPercent)}% ပြည့်မှ`, `≥${rules.transportationMinPercent}% present`)})</span>
+          <b className={transportPaid ? "" : "text-[var(--danger)]"}>{ks(transportPaid)}</b>
+        </p>
+        <p className="flex justify-between">
+          <span>Attendance ({L("တစ်ရက်မှ မပျက်မှ", "no absence / leave")})</span>
+          <b className={attendancePaid ? "" : "text-[var(--danger)]"}>{ks(attendancePaid)}</b>
+        </p>
+        <p className="text-xs text-[var(--dim)]">
+          {senior ? "Senior" : "Junior"} OT — Time {ks(timeOtRate)}/hr · Day {ks(dayOtRate)}/hr ·{" "}
+          {L(`Late/Time out ၁ မိနစ် ${num(rules.lateRatePerMin)} Ks`, `Late/Time out ${rules.lateRatePerMin} Ks/min`)}
+        </p>
+      </div>
+
+      <h3 className="mt-4 text-sm font-extrabold text-[var(--text)]">
+        {L("Attendance စာရွက်က ထည့်ရန်", "From the attendance sheet")}
+      </h3>
+      <div className="mt-2 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+        <NumField label={L(`လာရက် (/${workDays})`, `Present days (/${workDays})`)} value={presentDays} onChange={setPresentDays} allowDecimal />
+        <NumField label={L("Unpaid Leave (ရက်)", "Unpaid leave (days)")} value={unpaidDays} onChange={setUnpaidDays} allowDecimal hint={`− ${ks(unpaidDed)}`} />
+        <NumField label={L("လစာနဲ့ ခွင့် (ရက်)", "Paid leave (days)")} value={paidDays} onChange={setPaidDays} allowDecimal hint={L("Attendance ပျောက်မယ်", "Loses Attendance")} />
+        <NumField label={L("Late (မိနစ်)", "Late (minutes)")} value={lateMin} onChange={setLateMin} hint={`− ${ks(lateDed)}`} />
+        <NumField label={L("Time out အစောပြန် (မိနစ်)", "Time out / early (minutes)")} value={earlyMin} onChange={setEarlyMin} hint={`− ${ks(earlyDed)}`} />
+        <NumField label={L("Target Bonus (Ks)", "Target Bonus (Ks)")} value={targetBonus} onChange={setTargetBonus} hint={L("၁၀ ရက်နေ့လောက် ဖြည့်ရန်", "Fill ~the 10th")} />
+        <NumField label={L("Time OT (မိနစ်)", "Time OT (minutes)")} value={timeOtMin} onChange={setTimeOtMin} hint={`${fmtHours(timeOtPaidMin)} = ${ks(timeOtAmt)}`} />
+        <NumField label={L("Day OT (မိနစ်)", "Day OT (minutes)")} value={dayOtMin} onChange={setDayOtMin} hint={`${fmtHours(dayOtPaidMin)} = ${ks(dayOtAmt)}`} />
+      </div>
+      <p className="mt-1.5 text-xs text-[var(--dim)]">
+        {L(
+          "OT က ၃၀ မိနစ် အပိုင်းလိုက် — ၃၀ အောက် ၀၊ ၃၀–၅၀ က ၃၀ မိနစ်၊ ၅၀ ကျော်ရင် ၁ နာရီ။ အလုပ်ချိန် ၈ နာရီ + ထမင်းစား ၁ နာရီ နှုတ်ပြီးသား OT မိနစ်ပဲ ထည့်ပါ။",
+          "OT in 30-min blocks — under 30 = 0, 30–50 = 30 min, over 50 = 1 hr. Enter OT minutes already beyond 8 worked hours (lunch deducted).",
+        )}
+      </p>
+
+      <div className="mt-4 space-y-4">
+        {lineEditor(L("အပို ရငွေ (Extra Earnings)", "Extra earnings"), extraEarn, setExtraEarn)}
+        {lineEditor(L("အပို နှုတ်ငွေ (Extra Deductions)", "Extra deductions"), extraDed, setExtraDed)}
+        <div>
+          <p className="text-sm font-bold text-[var(--text)]">Fine</p>
+          {fines.map((f, i) => (
+            <div key={i} className="mt-1.5">
+              <div className="flex gap-1.5">
+                <input
+                  inputMode="numeric"
+                  value={f.amount}
+                  onChange={(e) => setFines(fines.map((x, j) => (j === i ? { ...x, amount: e.target.value.replace(/[^0-9]/g, "") } : x)))}
+                  placeholder="Ks"
+                  aria-label={`Fine ${i + 1} Ks`}
+                  className={`${inputCls} w-28 tabular-nums`}
+                />
+                <input
+                  value={f.reason}
+                  onChange={(e) => setFines(fines.map((x, j) => (j === i ? { ...x, reason: e.target.value } : x)))}
+                  placeholder={L("အကြောင်းရင်း (မဖြစ်မနေ)", "Reason (required)")}
+                  aria-label={`Fine ${i + 1} ${L("အကြောင်းရင်း", "reason")}`}
+                  className={`${inputCls} flex-1`}
+                />
+                <button
+                  type="button"
+                  onClick={() => setFines(fines.filter((_, j) => j !== i))}
+                  aria-label={L("Fine ဖျက်မယ်", "Remove fine")}
+                  className="rounded-lg px-2 font-bold text-[var(--danger)]"
+                >
+                  ✕
+                </button>
+              </div>
+              {f.by && (
+                <p className="mt-0.5 text-xs text-[var(--dim)]">
+                  {L("ထည့်သူ", "By")} {f.by}
+                  {f.at ? ` · ${fmtDateTime(f.at)}` : ""}
+                </p>
+              )}
+            </div>
+          ))}
+          <button
+            type="button"
+            onClick={() => setFines([...fines, { amount: "", reason: "" }])}
+            className="mt-1.5 text-sm font-bold text-[var(--accent)]"
+          >
+            + Fine {L("ထပ်ထည့်", "add")}
+          </button>
+        </div>
+      </div>
+
+      <div className="mt-4 rounded-xl bg-[var(--surface)] p-3 text-sm tabular-nums">
+        <p className="flex justify-between"><span>{L("ရငွေ စုစုပေါင်း", "Total earnings")}</span><b>{ks(totalEarn)}</b></p>
+        <p className="flex justify-between"><span>{L("နှုတ်ငွေ စုစုပေါင်း", "Total deductions")}</span><b>− {ks(totalDed)}</b></p>
+        <p className="flex justify-between border-t border-[var(--border)] pt-1.5">
+          <span>Net ({L("Adjustment မတိုင်ခင်", "before adjustment")})</span><b>{ks(netBeforeAdj)}</b>
+        </p>
+        <div className="mt-2 flex items-end gap-2">
+          <div className="flex-1">
+            <NumField
+              label={L("Adjustment (+/− Ks)", "Adjustment (+/− Ks)")}
+              value={adjustment}
+              onChange={setAdjustment}
+              allowNegative
+              hint={L("ထောင်ဂဏန်း ဖြစ်အောင် ညှိရန်", "Round to a thousand figure")}
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => setAdjustment(String(roundAdj))}
+            className={`${btnGhost} whitespace-nowrap`}
+          >
+            {L(`ထောင်ဂဏန်း ညှိ (${roundAdj >= 0 ? "+" : ""}${num(roundAdj)})`, `Round to 1,000 (${roundAdj >= 0 ? "+" : ""}${num(roundAdj)})`)}
+          </button>
+        </div>
+        <p className="mt-2 flex justify-between text-base">
+          <span className="font-bold">Net Pay</span>
+          <b className="text-[var(--accent)]">{ks(net)}</b>
+        </p>
+      </div>
+
+      <div className="mt-3">
+        <label className={labelCls} htmlFor="hrm-payslip-note">{L("မှတ်ချက်", "Note")}</label>
+        <input
+          {...FIELDS.savePayslip.note}
+          id="hrm-payslip-note"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          className={`${inputCls} mt-1`}
+          aria-label={L("မှတ်ချက်", "Note")}
+        />
+      </div>
+      {error && (
+        <p role="alert" className="mt-3 rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-semibold text-[var(--danger)]">{error}</p>
+      )}
+    </Sheet>
+  );
+}
+
+function FineEditor({
+  employee,
+  payslip,
+  period,
+  onClose,
+  onSaved,
+}: {
+  employee: Employee;
+  payslip: Payslip | null;
+  period: string;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const L = useL();
+  const { viewerAuth } = useAuth();
+  const [error, setError] = useState("");
+  const [fines, setFines] = useState<FineDraft[]>(
+    (payslip?.fines ?? []).map((f) => ({ amount: String(f.amount), reason: f.reason, by: f.by, at: f.at })),
+  );
+  const n = (v: string) => Number(v) || 0;
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.savePayslipFines({
+        payslipId: payslip?.id,
+        userId: employee.id,
+        period,
+        fines: fines
+          .filter((f) => n(f.amount) > 0 || f.reason.trim())
+          .map((f) => ({ amount: Math.round(n(f.amount)), reason: f.reason.trim() })),
+        viewerAuth,
+      }),
+    onSuccess: onSaved,
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+  return (
+    <Sheet
+      title={`${employee.name} — Fine (${periodLabel(period)})`}
+      onClose={onClose}
+      footer={
+        <div className="flex items-center gap-2">
+          <p className="flex-1 text-sm tabular-nums text-[var(--dim)]">
+            Fine {L("စုစုပေါင်း", "total")}{" "}
+            <b className="text-[var(--danger)]">{ks(fines.reduce((s, f) => s + n(f.amount), 0))}</b>
+          </p>
+          <button type="button" onClick={onClose} className={btnGhost}>{L("မလုပ်တော့", "Cancel")}</button>
+          <button
+            type="button"
+            disabled={save.isPending || payslip?.status === "paid"}
+            onClick={() => {
+              if (fines.some((f) => n(f.amount) > 0 && !f.reason.trim())) {
+                setError(L("Fine တိုင်းမှာ အကြောင်းရင်း ရေးရပါမယ်", "Every Fine needs a reason"));
+                return;
+              }
+              setError("");
+              save.mutate();
+            }}
+            className={btnPrimary}
+          >
+            {save.isPending ? L("သိမ်းနေပါတယ်…", "Saving…") : L("သိမ်းမယ်", "Save")}
+          </button>
+        </div>
+      }
+    >
+      <p className="text-sm text-[var(--dim)]">
+        {L(
+          "Fine ထည့်ရင် အကြောင်းရင်း မဖြစ်မနေ ရေးရပါမယ် — ဘယ်သူထည့်လဲ မှတ်တမ်းကျန်ပြီး Payslip မှာ ပေါ်ပါမယ်။ လစာ ပမာဏတွေကိုတော့ ဒီနေရာက မမြင်ရပါ။",
+          "Every Fine needs a reason — who entered it is recorded and shown on the payslip. Salary amounts are not visible here.",
+        )}
+      </p>
+      {payslip?.status === "paid" && (
+        <p className="mt-2 rounded-lg bg-[var(--warn-bg)] px-3 py-2 text-sm font-semibold text-[var(--warn)]">
+          {L("ဒီလစာ ပေးပြီးသားပါ — Fine ပြင်လို့ မရတော့ပါ။", "This salary is already paid — fines are locked.")}
+        </p>
+      )}
+      {fines.map((f, i) => (
+        <div key={i} className="mt-2">
+          <div className="flex gap-1.5">
+            <input
+              inputMode="numeric"
+              value={f.amount}
+              onChange={(e) => setFines(fines.map((x, j) => (j === i ? { ...x, amount: e.target.value.replace(/[^0-9]/g, "") } : x)))}
+              placeholder="Ks"
+              aria-label={`Fine ${i + 1} Ks`}
+              className={`${inputCls} w-28 tabular-nums`}
+            />
+            <input
+              value={f.reason}
+              onChange={(e) => setFines(fines.map((x, j) => (j === i ? { ...x, reason: e.target.value } : x)))}
+              placeholder={L("အကြောင်းရင်း (မဖြစ်မနေ)", "Reason (required)")}
+              aria-label={`Fine ${i + 1} ${L("အကြောင်းရင်း", "reason")}`}
+              className={`${inputCls} flex-1`}
+            />
+            <button
+              type="button"
+              onClick={() => setFines(fines.filter((_, j) => j !== i))}
+              aria-label={L("Fine ဖျက်မယ်", "Remove fine")}
+              className="rounded-lg px-2 font-bold text-[var(--danger)]"
+            >
+              ✕
+            </button>
+          </div>
+          {f.by && (
+            <p className="mt-0.5 text-xs text-[var(--dim)]">
+              {L("ထည့်သူ", "By")} {f.by}
+              {f.at ? ` · ${fmtDateTime(f.at)}` : ""}
+            </p>
+          )}
+        </div>
+      ))}
+      <button
+        type="button"
+        onClick={() => setFines([...fines, { amount: "", reason: "" }])}
+        className="mt-2 text-sm font-bold text-[var(--accent)]"
+      >
+        + Fine {L("ထပ်ထည့်", "add")}
+      </button>
+      {error && (
+        <p role="alert" className="mt-3 rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-semibold text-[var(--danger)]">{error}</p>
+      )}
+    </Sheet>
+  );
+}
+
+function PayslipLines({ p }: { p: Payslip }) {
+  const L = useL();
+  const row = (label: string, amount: number | null, sub?: string, danger?: boolean) => (
+    <p className="flex items-baseline justify-between gap-3 py-0.5">
+      <span className="min-w-0">
+        {label}
+        {sub && <span className="block text-xs text-[var(--dim)]">{sub}</span>}
+      </span>
+      <b className={`tabular-nums ${danger ? "text-[var(--danger)]" : ""}`}>
+        {amount === null ? "—" : ks(amount)}
+      </b>
+    </p>
+  );
+  if (p.amountsMasked) {
+    return (
+      <div className="text-sm">
+        <p className="text-[var(--dim)]">
+          {L("လစာ ပမာဏတွေ ဒီ account က မမြင်ရပါ — Fine ပဲ ပြထားပါတယ်။", "Salary amounts are not visible to this account — fines only.")}
+        </p>
+        {p.fines.length === 0 ? (
+          <p className="mt-2">{L("Fine မရှိပါ", "No fines")}</p>
+        ) : (
+          p.fines.map((f, i) => (
+            <div key={i}>{row(`Fine — ${f.reason}`, f.amount, f.by ? `${L("ထည့်သူ", "By")} ${f.by}` : undefined, true)}</div>
+          ))
+        )}
+        {row(L("Fine စုစုပေါင်း", "Fine total"), p.fineTotal, undefined, true)}
+      </div>
+    );
+  }
+  return (
+    <div className="text-sm">
+      <p className="text-xs font-extrabold uppercase tracking-wide text-[var(--dim)]">
+        {L("ရငွေ (Earnings)", "Earnings")}
+      </p>
+      {row("Basic", p.basic)}
+      {row(
+        "Transportation",
+        p.transportationPaid,
+        (p.transportationPaid ?? 0) > 0
+          ? `${L("လာရက်", "Present")} ${num(p.presentDays)}/${num(p.workDaysPerMonth)}`
+          : `${L("လာရက်", "Present")} ${num(p.presentDays)}/${num(p.workDaysPerMonth)} — ${num(p.transportationMinPercent)}% ${L("မပြည့်လို့ မရပါ", "not reached")}`,
+        (p.transportationPaid ?? 0) === 0,
+      )}
+      {row(
+        "Attendance",
+        p.attendancePaid,
+        (p.attendancePaid ?? 0) > 0
+          ? undefined
+          : L("ပျက်/ခွင့်ရက် ရှိလို့ ပျောက်ပါတယ်", "Lost — absent / leave day"),
+        (p.attendancePaid ?? 0) === 0,
+      )}
+      {p.timeOtMinutes > 0 &&
+        row(
+          `Time OT (${fmtHours(p.timeOtPaidMinutes)})`,
+          p.timeOtAmount,
+          `${num(p.timeOtMinutes)} min → ${fmtHours(p.timeOtPaidMinutes)} × ${ks(p.timeOtRatePerHour ?? 0)}/hr`,
+        )}
+      {p.dayOtMinutes > 0 &&
+        row(
+          `Day OT (${fmtHours(p.dayOtPaidMinutes)})`,
+          p.dayOtAmount,
+          `${num(p.dayOtMinutes)} min → ${fmtHours(p.dayOtPaidMinutes)} × ${ks(p.dayOtRatePerHour ?? 0)}/hr`,
+        )}
+      {(p.targetBonus ?? 0) > 0 && row("Target Bonus", p.targetBonus)}
+      {p.extraEarnings.map((l, i) => (
+        <div key={`e${i}`}>{row(l.label, l.amount)}</div>
+      ))}
+      <p className="mt-1 flex justify-between border-t border-[var(--border)] pt-1.5 font-bold">
+        <span>{L("ရငွေ စုစုပေါင်း", "Total earnings")}</span>
+        <span className="tabular-nums">{ks(p.totalEarnings ?? 0)}</span>
+      </p>
+
+      <p className="mt-3 text-xs font-extrabold uppercase tracking-wide text-[var(--dim)]">
+        {L("နှုတ်ငွေ (Deductions)", "Deductions")}
+      </p>
+      {p.lateMinutes > 0 &&
+        row(`Late (${num(p.lateMinutes)} min)`, p.lateDeduction, `${num(p.lateMinutes)} × ${num(p.lateRatePerMin)} Ks`, true)}
+      {p.earlyOutMinutes > 0 &&
+        row(
+          `${L("Time out အစောပြန်", "Time out (early)")} (${num(p.earlyOutMinutes)} min)`,
+          p.earlyOutDeduction,
+          `${num(p.earlyOutMinutes)} × ${num(p.earlyOutRatePerMin)} Ks`,
+          true,
+        )}
+      {p.unpaidLeaveDays > 0 &&
+        row(
+          `Unpaid Leave (${num(p.unpaidLeaveDays)} ${L("ရက်", "days")})`,
+          p.unpaidLeaveDeduction,
+          `Basic ÷ ${num(p.workDaysPerMonth)} × ${num(p.unpaidLeaveDays)}`,
+          true,
+        )}
+      {p.fines.map((f, i) => (
+        <div key={`f${i}`}>
+          {row(`Fine — ${f.reason}`, f.amount, f.by ? `${L("ထည့်သူ", "By")} ${f.by}` : undefined, true)}
+        </div>
+      ))}
+      {p.extraDeductions.map((l, i) => (
+        <div key={`d${i}`}>{row(l.label, l.amount, undefined, true)}</div>
+      ))}
+      <p className="mt-1 flex justify-between border-t border-[var(--border)] pt-1.5 font-bold">
+        <span>{L("နှုတ်ငွေ စုစုပေါင်း", "Total deductions")}</span>
+        <span className="tabular-nums">− {ks(p.totalDeductions ?? 0)}</span>
+      </p>
+      {(p.adjustment ?? 0) !== 0 &&
+        row(
+          "Adjustment",
+          p.adjustment,
+          L("ထောင်ဂဏန်း ညှိထားပါတယ်", "Rounded to a thousand figure"),
+        )}
+      <p className="mt-2 flex items-baseline justify-between rounded-xl bg-[var(--surface-alt)] px-3 py-2.5">
+        <span className="font-extrabold">Net Pay</span>
+        <span className="text-lg font-extrabold tabular-nums text-[var(--accent)]">
+          {ks(p.netPay ?? 0)}
+        </span>
+      </p>
+      <p className="mt-2 text-xs tabular-nums text-[var(--dim)]">
+        {L("လာရက်", "Present")} {num(p.presentDays)}/{num(p.workDaysPerMonth)}
+        {p.unpaidLeaveDays > 0 && ` · Unpaid ${num(p.unpaidLeaveDays)}`}
+        {p.paidLeaveDays > 0 && ` · ${L("လစာနဲ့ ခွင့်", "Paid leave")} ${num(p.paidLeaveDays)}`}
+        {p.lateMinutes > 0 && ` · Late ${num(p.lateMinutes)} min`}
+        {p.earlyOutMinutes > 0 && ` · Time out ${num(p.earlyOutMinutes)} min`}
+        {p.timeOtMinutes > 0 && ` · Time OT ${fmtHours(p.timeOtPaidMinutes)}`}
+        {p.dayOtMinutes > 0 && ` · Day OT ${fmtHours(p.dayOtPaidMinutes)}`}
+      </p>
+      {p.note && <p className="mt-1 text-xs text-[var(--dim)]">{L("မှတ်ချက်", "Note")}: {p.note}</p>}
+    </div>
+  );
+}
+
+function PayslipDetail({
+  payslip,
+  canManage,
+  onClose,
+  onChanged,
+}: {
+  payslip: Payslip;
+  canManage: boolean;
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  const L = useL();
+  const { viewerAuth } = useAuth();
+  const { visiblePaymentMethods, paymentLabel, settings } = useLocations();
+  const [error, setError] = useState("");
+  const [method, setMethod] = useState(visiblePaymentMethods[0]?.code ?? "cash");
+  const [paidDate, setPaidDate] = useState(todayStr());
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const markPaid = useMutation({
+    mutationFn: async () =>
+      await api.markPayslipPaid({ payslipId: payslip.id, method, paidDate, viewerAuth }),
+    onSuccess: onChanged,
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+  const unmark = useMutation({
+    mutationFn: async () => await api.unmarkPayslipPaid({ payslipId: payslip.id, viewerAuth }),
+    onSuccess: onChanged,
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+  const del = useMutation({
+    mutationFn: async () => await api.deletePayslip({ payslipId: payslip.id, viewerAuth }),
+    onSuccess: onChanged,
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+  const busy = markPaid.isPending || unmark.isPending || del.isPending;
+
+  return (
+    <Sheet
+      title={`Payslip — ${payslip.userName} (${periodLabel(payslip.period)})`}
+      onClose={onClose}
+      footer={
+        <div className="flex flex-wrap items-center gap-2">
+          {!payslip.amountsMasked && (
+            <button type="button" onClick={() => window.print()} className={btnGhost}>
+              🖨 {L("Print ထုတ်", "Print")}
+            </button>
+          )}
+          <button type="button" onClick={onClose} className={`${btnGhost} ml-auto`}>
+            {L("ပိတ်မယ်", "Close")}
+          </button>
+        </div>
+      }
+    >
+      <div className="payslip-sheet rounded-xl bg-[var(--surface)] p-4">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <h3 className="text-base font-extrabold text-[var(--text)]">
+            {settings?.businessName ?? "Beauty & Me"} — Payslip
+          </h3>
+          <StatusBadge status={payslip.status} />
+        </div>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          {payslip.userName}
+          {payslip.roleName ? ` (${payslip.roleName})` : ""} · {L("လစာလ", "Month")} {periodLabel(payslip.period)} ·{" "}
+          {payslip.otLevel === "senior" ? "Senior" : "Junior"} OT
+        </p>
+        {payslip.status === "paid" && payslip.paidAt && (
+          <p className="text-sm font-semibold text-[var(--ok)]">
+            {L("ပေးပြီး", "Paid")} {fmtDate(payslip.paidAt.slice(0, 10))} · {paymentLabel(payslip.paidMethod)}
+            {payslip.paidBy ? ` · ${L("ပေးသူ", "by")} ${payslip.paidBy}` : ""}
+          </p>
+        )}
+        <div className="mt-3">
+          <PayslipLines p={payslip} />
+        </div>
+      </div>
+
+      {canManage && !payslip.amountsMasked && (
+        <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+          {payslip.status === "draft" ? (
+            <>
+              <p className="text-sm font-bold text-[var(--text)]">
+                {L("လစာ ပေးပြီး မှတ်ရန်", "Mark salary paid")}
+              </p>
+              <p className="mt-0.5 text-xs text-[var(--dim)]">
+                {L(
+                  "Paid မှတ်လိုက်ရင် Salary Expense အဖြစ် အလိုအလျောက် ဝင်ပြီး P&L မှာ ပါပါမယ်။ Target Bonus က ၁၀ ရက်နေ့လောက်မှ ဖြည့်ရမှာဆို Bonus ဖြည့်ပြီးမှ Paid မှတ်ပါ။",
+                  "Marking paid writes a Salary expense into P&L automatically. If Target Bonus is filled around the 10th, mark paid after filling it.",
+                )}
+              </p>
+              <div className="mt-2 flex flex-wrap items-end gap-2">
+                <div>
+                  <label className={labelCls} htmlFor="hrm-paid-method">{L("ပေးချေနည်း", "Method")}</label>
+                  <select
+                    id="hrm-paid-method"
+                    value={method}
+                    onChange={(e) => setMethod(e.target.value)}
+                    className={`${inputCls} mt-1 w-auto`}
+                    aria-label={L("ပေးချေနည်း", "Method")}
+                  >
+                    {visiblePaymentMethods.map((m) => (
+                      <option key={m.code} value={m.code}>{m.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="hrm-paid-date">{L("ပေးတဲ့နေ့", "Paid date")}</label>
+                  <input
+                    id="hrm-paid-date"
+                    type="date"
+                    value={paidDate}
+                    onChange={(e) => setPaidDate(e.target.value)}
+                    className={`${inputCls} mt-1 w-auto`}
+                    aria-label={L("ပေးတဲ့နေ့", "Paid date")}
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => { setError(""); markPaid.mutate(); }}
+                  className={btnPrimary}
+                >
+                  {L(`Paid မှတ်မယ် (${ks(payslip.netPay ?? 0)})`, `Mark paid (${ks(payslip.netPay ?? 0)})`)}
+                </button>
+              </div>
+              <div className="mt-3 border-t border-[var(--border)] pt-2">
+                {confirmDelete ? (
+                  <span className="flex flex-wrap items-center gap-2 text-sm">
+                    <span className="font-semibold text-[var(--danger)]">
+                      {L("ဒီလစာစာရင်း ဖျက်မှာ သေချာလား?", "Delete this payslip?")}
+                    </span>
+                    <button type="button" disabled={busy} onClick={() => del.mutate()} className="rounded-lg bg-[var(--danger)] px-3 py-1.5 text-sm font-bold text-white">
+                      {L("ဖျက်မယ်", "Delete")}
+                    </button>
+                    <button type="button" onClick={() => setConfirmDelete(false)} className={btnGhost}>
+                      {L("မဖျက်တော့", "Keep")}
+                    </button>
+                  </span>
+                ) : (
+                  <button type="button" onClick={() => setConfirmDelete(true)} className="text-sm font-bold text-[var(--danger)]">
+                    {L("လစာစာရင်း ဖျက်မယ်", "Delete payslip")}
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="text-sm font-bold text-[var(--text)]">{L("Paid ပြန်ဖြုတ်ရန်", "Unmark paid")}</p>
+              <p className="mt-0.5 text-xs text-[var(--dim)]">
+                {L(
+                  "Bonus ထပ်ဖြည့်ဖို့ / ပြင်ဖို့ Paid ပြန်ဖြုတ်ရင် Salary Expense လည်း ပြန်ပျက်ပါမယ် — ပြင်ပြီးမှ Paid ပြန်မှတ်ပါ။",
+                  "Unmarking deletes the Salary expense too — edit (e.g. add Target Bonus), then mark paid again.",
+                )}
+              </p>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => { setError(""); unmark.mutate(); }}
+                className={`${btnGhost} mt-2`}
+              >
+                {L("Paid ပြန်ဖြုတ်မယ်", "Unmark paid")}
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="mt-3 rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-semibold text-[var(--danger)]">{error}</p>
+      )}
+    </Sheet>
+  );
+}
+
+function MySalaryList({ data, compact }: { data?: HrmHome; compact?: boolean }) {
+  const L = useL();
+  const [period] = useState(currentPeriod());
+  const home = useHrmHome(period);
+  const d = data ?? home.data;
+  const [detail, setDetail] = useState<Payslip | null>(null);
+
+  if (!d)
+    return (
+      <p className="py-6 text-center text-[var(--dim)]">
+        {home.isError
+          ? home.error instanceof Error
+            ? home.error.message
+            : "Error"
+          : L("ဖွင့်နေပါတယ်…", "Loading…")}
+      </p>
+    );
+  return (
+    <div className={compact ? "mt-3" : "mt-4"}>
+      {!compact && (
+        <p className="text-sm text-[var(--dim)]">
+          {L("ကိုယ့်လစာပဲ ပြထားပါတယ် — သူများလစာ မမြင်ရပါ။", "Only your own salary is shown.")}
+        </p>
+      )}
+      {d.myPayslips.length === 0 ? (
+        <p className="mt-3 rounded-xl bg-[var(--surface)] px-4 py-8 text-center text-[var(--dim)]">
+          {L("လစာစာရင်း မရှိသေးပါ", "No payslips yet")}
+        </p>
+      ) : (
+        <ul className="mt-3 space-y-2">
+          {d.myPayslips.map((p) => (
+            <li key={p.id} className={`${cardCls} !p-3`}>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <div>
+                  <p className="font-bold text-[var(--text)]">
+                    {L("လစာလ", "Month")} {periodLabel(p.period)}
+                  </p>
+                  <p className="text-xs text-[var(--dim)]">
+                    {L("လာရက်", "Present")} {num(p.presentDays)}/{num(p.workDaysPerMonth)}
+                    {p.fineTotal > 0 && ` · Fine ${ks(p.fineTotal)}`}
+                  </p>
+                </div>
+                <div className="ml-auto flex items-center gap-2">
+                  <StatusBadge status={p.status} />
+                  <span className="text-base font-extrabold tabular-nums text-[var(--text)]">
+                    {ks(p.netPay ?? 0)}
+                  </span>
+                  <button type="button" onClick={() => setDetail(p)} className={btnGhost}>
+                    Payslip
+                  </button>
+                </div>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {detail && (
+        <PayslipDetail
+          payslip={detail}
+          canManage={false}
+          onClose={() => setDetail(null)}
+          onChanged={() => setDetail(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+function SalarySetupView({ data, period }: { data: HrmHome; period: string }) {
+  const L = useL();
+  const { viewerAuth } = useAuth();
+  const qc = useQueryClient();
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [error, setError] = useState("");
+  const [draft, setDraft] = useState({ basic: "", transport: "", attendance: "", otLevel: "junior" as "junior" | "senior" });
+
+  const save = useMutation({
+    mutationFn: async (userId: number) =>
+      await api.saveEmployeeSalarySetup({
+        userId,
+        basic: Number(draft.basic) || 0,
+        transportationAllowance: Number(draft.transport) || 0,
+        attendanceAllowance: Number(draft.attendance) || 0,
+        otLevel: draft.otLevel,
+        viewerAuth,
+      }),
+    onSuccess: () => {
+      setError("");
+      setEditingId(null);
+      qc.invalidateQueries({ queryKey: ["hrmHome"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  const openEdit = (emp: Employee) => {
+    setEditingId(emp.id);
+    setDraft({
+      basic: String(emp.basic ?? 0),
+      transport: String(emp.transportationAllowance ?? data.rules.defaultTransportation),
+      attendance: String(emp.attendanceAllowance ?? data.rules.defaultAttendance),
+      otLevel: emp.otLevel,
+    });
+  };
+
+  return (
+    <div className="mt-4">
+      <p className="text-sm text-[var(--dim)]">
+        {L(
+          `ဝန်ထမ်းတစ်ယောက်ချင်း Basic, Transportation, Attendance နဲ့ OT အဆင့် (Junior/Senior) သတ်မှတ်ပါ။ လက်ရှိ Transportation ${ks(data.rules.defaultTransportation)}, Attendance ${ks(data.rules.defaultAttendance)} ပေးနေပါတယ်။`,
+          `Set each employee's Basic, Transportation, Attendance and OT tier. Current defaults: Transportation ${ks(data.rules.defaultTransportation)}, Attendance ${ks(data.rules.defaultAttendance)}.`,
+        )}
+      </p>
+      {error && (
+        <p role="alert" className="mt-2 rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-semibold text-[var(--danger)]">{error}</p>
+      )}
+      <ul className="mt-3 space-y-2">
+        {data.employees.map((emp) => (
+          <li key={emp.id} className={`${cardCls} !p-3`}>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <div className="min-w-0">
+                <p className="font-bold text-[var(--text)]">
+                  {emp.name}
+                  {!emp.isActive && (
+                    <span className="ml-2 text-xs font-semibold text-[var(--dim)]">{L("(အလုပ်ထွက်ပြီး)", "(inactive)")}</span>
+                  )}
+                </p>
+                <p className="text-xs tabular-nums text-[var(--dim)]">
+                  Basic {emp.basic === null ? L("မထည့်ရသေး", "not set") : ks(emp.basic)} · Transportation{" "}
+                  {ks(emp.transportationAllowance ?? 0)} · Attendance {ks(emp.attendanceAllowance ?? 0)} ·{" "}
+                  {emp.otLevel === "senior" ? "Senior" : "Junior"} OT
+                </p>
+              </div>
+              <button type="button" onClick={() => openEdit(emp)} className={`${btnGhost} ml-auto`}>
+                {L("ပြင်မယ်", "Edit")}
+              </button>
+            </div>
+            {editingId === emp.id && (
+              <div className="mt-3 border-t border-[var(--border)] pt-3">
+                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                  <NumField label="Basic (Ks)" value={draft.basic} onChange={(v) => setDraft({ ...draft, basic: v })} />
+                  <NumField label="Transportation (Ks)" value={draft.transport} onChange={(v) => setDraft({ ...draft, transport: v })} />
+                  <NumField label="Attendance (Ks)" value={draft.attendance} onChange={(v) => setDraft({ ...draft, attendance: v })} />
+                  <div>
+                    <label className={labelCls} htmlFor={`hrm-ot-${emp.id}`}>OT {L("အဆင့်", "tier")}</label>
+                    <select
+                      id={`hrm-ot-${emp.id}`}
+                      value={draft.otLevel}
+                      onChange={(e) => setDraft({ ...draft, otLevel: e.target.value as "junior" | "senior" })}
+                      className={`${inputCls} mt-1`}
+                      aria-label={`OT ${L("အဆင့်", "tier")}`}
+                    >
+                      <option value="junior">Junior — Time {ks(data.rules.juniorTimeOtRate)} / Day {ks(data.rules.juniorDayOtRate)}</option>
+                      <option value="senior">Senior — Time {ks(data.rules.seniorTimeOtRate)} / Day {ks(data.rules.seniorDayOtRate)}</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="mt-2.5 flex gap-2">
+                  <button type="button" disabled={save.isPending} onClick={() => save.mutate(emp.id)} className={btnPrimary}>
+                    {save.isPending ? L("သိမ်းနေပါတယ်…", "Saving…") : L("သိမ်းမယ်", "Save")}
+                  </button>
+                  <button type="button" onClick={() => setEditingId(null)} className={btnGhost}>
+                    {L("မလုပ်တော့", "Cancel")}
+                  </button>
+                </div>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+      <p className="mt-2 text-xs text-[var(--dim)]">
+        {L(`လက်ရှိလ ${periodLabel(period)} payslip တွေ ပြင်သိမ်းရင် setup အသစ် ပါသွားပါမယ်။`, `Re-saving a ${periodLabel(period)} payslip picks up the new setup.`)}
+      </p>
+    </div>
+  );
+}
+
+function RulesView({ data, period }: { data: HrmHome; period: string }) {
+  const L = useL();
+  const { viewerAuth } = useAuth();
+  const qc = useQueryClient();
+  const r = data.rules;
+  const [form, setForm] = useState<Record<keyof Rules, string> | null>(null);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+  const values: Record<keyof Rules, string> =
+    form ??
+    (Object.fromEntries(
+      Object.entries(r).map(([k, v]) => [k, String(v)]),
+    ) as Record<keyof Rules, string>);
+  const set = (k: keyof Rules) => (v: string) => {
+    setSaved(false);
+    setForm({ ...values, [k]: v });
+  };
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.saveHrmRules({
+        lateRatePerMin: Number(values.lateRatePerMin) || 0,
+        earlyOutRatePerMin: Number(values.earlyOutRatePerMin) || 0,
+        workDaysPerMonth: Number(values.workDaysPerMonth) || 26,
+        transportationMinPercent: Number(values.transportationMinPercent) || 0,
+        juniorTimeOtRate: Number(values.juniorTimeOtRate) || 0,
+        juniorDayOtRate: Number(values.juniorDayOtRate) || 0,
+        seniorTimeOtRate: Number(values.seniorTimeOtRate) || 0,
+        seniorDayOtRate: Number(values.seniorDayOtRate) || 0,
+        defaultTransportation: Number(values.defaultTransportation) || 0,
+        defaultAttendance: Number(values.defaultAttendance) || 0,
+        viewerAuth,
+      }),
+    onSuccess: () => {
+      setError("");
+      setSaved(true);
+      setForm(null);
+      qc.invalidateQueries({ queryKey: ["hrmHome"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  const summary: [string, string][] = [
+    [L("Late နှုတ်", "Late deduction"), `${num(r.lateRatePerMin)} Ks/min`],
+    [L("Time out (အစောပြန်) နှုတ်", "Time out deduction"), `${num(r.earlyOutRatePerMin)} Ks/min`],
+    [L("တစ်လ အလုပ်ရက်", "Work days / month"), `${num(r.workDaysPerMonth)} ${L("ရက်", "days")}`],
+    ["Transportation", `${L("လာရက်", "present")} ≥ ${num(r.transportationMinPercent)}% (${L("အနည်းဆုံး", "min")} ${Math.ceil((r.workDaysPerMonth * r.transportationMinPercent) / 100)} ${L("ရက်", "days")})`],
+    ["Attendance", L("တစ်ရက်မှ မပျက်မှ ရမယ် (လစာနဲ့ ခွင့်ယူလည်း ပျောက်မယ်)", "Only with zero absent/leave days")],
+    ["Unpaid Leave", `Basic ÷ ${num(r.workDaysPerMonth)} × ${L("ရက်", "days")}`],
+    ["Junior OT", `Time ${ks(r.juniorTimeOtRate)}/hr · Day ${ks(r.juniorDayOtRate)}/hr`],
+    ["Senior OT", `Time ${ks(r.seniorTimeOtRate)}/hr · Day ${ks(r.seniorDayOtRate)}/hr`],
+    ["OT", L("၃၀ မိနစ် အပိုင်းလိုက် (၃၀ အောက် ၀ · ၃၀–၅၀ က ၃၀ မိနစ် · ၅၀ ကျော် ၁ နာရီ), အလုပ်ချိန် ၈ နာရီ ထမင်းစား ၁ နာရီ နှုတ်ပြီး", "30-min blocks (under 30 = 0, 30–50 = 30 min, over 50 = 1 hr), beyond 8 worked hours, lunch deducted")],
+    ["Day OT", L("ကိုယ့်ပိတ်ရက် လာဆင်းတာ — attendance စာရွက်မှာ OT မှတ်ထားပြီး တစ်ပတ် ၇ ရက် ဆက်တိုက်ဆင်းမှ", "Working one's own off day — sheet-marked OT in a 7-consecutive-day week")],
+  ];
+
+  return (
+    <div className="mt-4 space-y-4">
+      <section className={cardCls} aria-label="HRM Rules">
+        <h2 className="text-base font-extrabold text-[var(--text)]">{L("လစာ စည်းကမ်းများ", "Payroll rules")}</h2>
+        <dl className="mt-2 space-y-1.5 text-sm">
+          {summary.map(([k, v]) => (
+            <div key={k} className="flex flex-wrap gap-x-3">
+              <dt className="w-44 shrink-0 font-bold text-[var(--text)]">{k}</dt>
+              <dd className="min-w-0 flex-1 text-[var(--dim)]">{v}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+      {data.canManage && (
+        <section className={cardCls} aria-label={L("HRM Rules ပြင်ရန်", "Edit HRM rules")}>
+          <h2 className="text-base font-extrabold text-[var(--text)]">{L("နှုန်းတွေ ပြင်ရန်", "Edit rates")}</h2>
+          <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+            <NumField label={L("Late ၁ မိနစ် (Ks)", "Late per min (Ks)")} value={values.lateRatePerMin} onChange={set("lateRatePerMin")} />
+            <NumField label={L("Time out ၁ မိနစ် (Ks)", "Time out per min (Ks)")} value={values.earlyOutRatePerMin} onChange={set("earlyOutRatePerMin")} />
+            <NumField label={L("တစ်လ အလုပ်ရက်", "Work days / month")} value={values.workDaysPerMonth} onChange={set("workDaysPerMonth")} />
+            <NumField label={L("Transportation အနည်းဆုံး %", "Transportation min %")} value={values.transportationMinPercent} onChange={set("transportationMinPercent")} />
+            <NumField label="Junior Time OT /hr" value={values.juniorTimeOtRate} onChange={set("juniorTimeOtRate")} />
+            <NumField label="Junior Day OT /hr" value={values.juniorDayOtRate} onChange={set("juniorDayOtRate")} />
+            <NumField label="Senior Time OT /hr" value={values.seniorTimeOtRate} onChange={set("seniorTimeOtRate")} />
+            <NumField label="Senior Day OT /hr" value={values.seniorDayOtRate} onChange={set("seniorDayOtRate")} />
+            <NumField label={L("Transportation ပုံမှန် (Ks)", "Default Transportation (Ks)")} value={values.defaultTransportation} onChange={set("defaultTransportation")} />
+            <NumField label={L("Attendance ပုံမှန် (Ks)", "Default Attendance (Ks)")} value={values.defaultAttendance} onChange={set("defaultAttendance")} />
+          </div>
+          {error && (
+            <p role="alert" className="mt-3 rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-semibold text-[var(--danger)]">{error}</p>
+          )}
+          <div className="mt-3 flex items-center gap-3">
+            <button type="button" disabled={save.isPending} onClick={() => save.mutate()} className={btnPrimary}>
+              {save.isPending ? L("သိမ်းနေပါတယ်…", "Saving…") : L("သိမ်းမယ်", "Save")}
+            </button>
+            {saved && <span className="text-sm font-bold text-[var(--ok)]">{L("သိမ်းပြီးပါပြီ ✓", "Saved ✓")}</span>}
+          </div>
+          <p className="mt-2 text-xs text-[var(--dim)]">
+            {L(
+              `နှုန်းပြောင်းရင် သိမ်းပြီးသား payslip တွေ မပြောင်းပါ — ပြင်သိမ်းတဲ့ payslip ကမှ နှုန်းအသစ် ပါသွားပါမယ်။ (${periodLabel(period)})`,
+              `Saved payslips keep their rates — re-saving a payslip applies the new rates. (${periodLabel(period)})`,
+            )}
+          </p>
+        </section>
+      )}
+    </div>
+  );
+}

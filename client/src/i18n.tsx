@@ -378,6 +378,8 @@ const STRINGS: Record<string, Entry> = {
   "exp.editRow": { my: "ပြင်မယ်", en: "Edit" },
   // ----- Stationery -----
   "tab.stationery": { my: "Stationery", en: "Stationery" },
+  // ----- HRM (payroll) -----
+  "tab.hrm": { my: "HRM", en: "HRM" },
   // ----- Settings -----
   "tab.settings": { my: "Settings", en: "Settings" },
   "set.title": { my: "Settings", en: "Settings" },

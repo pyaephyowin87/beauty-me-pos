@@ -9,6 +9,7 @@ import { useLang } from "./i18n";
 import { useLocations, type BizLocation } from "./locations";
 import { fmtDateTime, ks, num, type PaymentMethodEntry } from "./lib";
 import { DataTable, Td, Th } from "./DataTable";
+import { MySalarySection } from "./HrmScreen";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -53,6 +54,9 @@ export function SettingsScreen() {
   return (
     <div className="mx-auto max-w-3xl space-y-4 px-3 py-4 pb-28 sm:px-4">
       <h1 className="text-xl font-extrabold text-[var(--text)]">{t("set.title")}</h1>
+      {/* Own salary (Pyae, 2026-12-12): only the logged-in account's
+          payslips, behind the same HRM password gate. */}
+      <MySalarySection />
       <BusinessSection />
       <LocationsSection />
       <ShippingSection />

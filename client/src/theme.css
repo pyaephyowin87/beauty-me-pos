@@ -107,6 +107,7 @@ html {
   .receipt-sheet, .receipt-sheet *,
   .transfer-sheet, .transfer-sheet *,
   .invoice-sheet, .invoice-sheet *,
+  .payslip-sheet, .payslip-sheet *,
   .packing-sheet, .packing-sheet * {
     visibility: visible;
   }
@@ -123,6 +124,14 @@ html {
   /* Wholesale A5 voucher: fill the A5 page (named @page above). */
   .receipt-sheet.paper-a5 {
     page: a5-voucher;
+    width: 100%;
+    max-width: none !important;
+    box-shadow: none !important;
+  }
+  /* Payslip (HRM): full page width sheet. */
+  .payslip-sheet {
+    position: absolute;
+    inset: 0 auto auto 0;
     width: 100%;
     max-width: none !important;
     box-shadow: none !important;

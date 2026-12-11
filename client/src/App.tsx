@@ -26,9 +26,10 @@ import { ReportsScreen } from "./ReportsScreen";
 import { ContactsScreen } from "./ContactsScreen";
 import { UsersScreen } from "./UsersScreen";
 import { SettingsScreen } from "./SettingsScreen";
+import { HrmScreen } from "./HrmScreen";
 import { LocationsProvider } from "./locations";
 
-type Tab = "home" | "sell" | "sales" | "products" | "stock" | "adjustment" | "purchase" | "mlm" | "expense" | "stationery" | "reports" | "contacts" | "users" | "settings";
+type Tab = "home" | "sell" | "sales" | "products" | "stock" | "adjustment" | "purchase" | "mlm" | "expense" | "stationery" | "reports" | "contacts" | "users" | "hrm" | "settings";
 
 const iconProps = {
   width: 22,
@@ -145,6 +146,14 @@ const ICONS: Record<Tab, ReactNode> = {
       <path d="M15.5 16.5h4" />
     </svg>
   ),
+  hrm: (
+    <svg {...iconProps}>
+      <circle cx="9" cy="8" r="3.2" />
+      <path d="M3.5 20c.8-3 2.9-4.5 5.5-4.5s4.7 1.5 5.5 4.5" />
+      <path d="M16.5 5.5a3.2 3.2 0 0 1 0 5.4" />
+      <path d="M17.8 15.7c1.6.7 2.6 2.1 3 4.3" />
+    </svg>
+  ),
   settings: (
     <svg {...iconProps}>
       <circle cx="12" cy="12" r="3.2" />
@@ -199,6 +208,11 @@ const TAB_ACCESS: Record<Tab, string[] | null> = {
   reports: ["reports.view", "reports.voucher_edit_history"],
   contacts: ["customers.view", "suppliers.view"],
   users: ["users.view", "roles.view"],
+  // HRM (Pyae, 2026-12-12): own-salary view is seeded to every role,
+  // so every staff login gets the tab and sees only their own
+  // payslips; view_all/manage/fine widen it. Entering always re-asks
+  // the account's own password (HrmScreen gate).
+  hrm: ["hrm.my_salary", "hrm.view_all", "hrm.manage", "hrm.fine"],
   settings: ["settings.access"],
 };
 
@@ -216,6 +230,7 @@ const TABS: { id: Tab; labelKey: string }[] = [
   { id: "reports", labelKey: "tab.reports" },
   { id: "contacts", labelKey: "tab.contacts" },
   { id: "users", labelKey: "tab.users" },
+  { id: "hrm", labelKey: "tab.hrm" },
   { id: "settings", labelKey: "tab.settings" },
 ];
 
@@ -529,6 +544,7 @@ function Shell({
           />
         )}
         {activeTab === "users" && canUsers && <UsersScreen />}
+        {activeTab === "hrm" && <HrmScreen />}
         {activeTab === "settings" && canSettings && <SettingsScreen />}
       </main>
 

@@ -873,6 +873,19 @@ export const staffUsers = pgTable("staff_users", {
   allowLogin: booleanInt("allow_login").notNull().$defaultFn(() => true),
   isActive: booleanInt("is_active").notNull().$defaultFn(() => true),
   basicSalary: integer("basic_salary"), // MMK per month, nullable
+  // HRM salary setup (Pyae, 2026-12-12): OT tier + the two fixed
+  // allowances. Defaults are the shop's current figures —
+  // Transportation 30,000, Attendance 30,000 — editable per employee
+  // in HRM → ဝန်ထမ်း လစာ သတ်မှတ်. Basic stays basic_salary above.
+  otLevel: text("ot_level", { enum: ["junior", "senior"] })
+    .notNull()
+    .default("junior"),
+  transportationAllowance: integer("transportation_allowance")
+    .notNull()
+    .default(30000),
+  attendanceAllowance: integer("attendance_allowance")
+    .notNull()
+    .default(30000),
   joinDate: text("join_date"), // YYYY-MM-DD or null
   bankName: text("bank_name").notNull().default(""),
   bankAccountName: text("bank_account_name").notNull().default(""),
@@ -1320,6 +1333,91 @@ export const websiteOrders = pgTable("website_orders", {
   confirmedAt: timestampMs("confirmed_at"),
   cancelledBy: text("cancelled_by").notNull().default(""),
   cancelledAt: timestampMs("cancelled_at"),
+  updatedAt: timestampMs("updated_at")
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// HRM payslips (Pyae, 2026-12-12): ONE row per staff user per salary
+// month (period "YYYY-MM"). Inputs are read off the fingerprint
+// attendance sheet by hand (present days, unpaid/paid leave days, Late
+// minutes, Time out = early-leave minutes, Time OT minutes, Day OT
+// minutes — Day OT only for sheet-marked OT days in a 7-consecutive-day
+// week) plus manual Target Bonus (filled ~the 10th, after dues settle),
+// free extra earning/deduction lines, Fine lines (reason required, who
+// entered it stamped) and a final Adjustment to round net pay to a
+// thousand. Every computed amount is calculated SERVER-side on save
+// from the snapshotted rates on the row (late/early per-minute, work
+// days, transportation %, OT hourly rates) so a later rules change
+// never rewrites a saved payslip; a manager save refreshes the snapshot
+// to the current HRM rules, a Fine-only save keeps it. Rules (Pyae):
+// Late/Time out 50 Ks/min (only what the fingerprint list shows);
+// Unpaid Leave = Basic ÷ 26 × days; Attendance allowance lost entirely
+// with any absent or paid-leave day; Transportation only at ≥80% of 26
+// days present (≥21 days); OT in 30-minute blocks, floor with >50 min
+// rounding up to the hour; Senior Time OT 3,000 / Day OT 5,000 per hour,
+// Junior 2,000 / 3,000 (8-hour workday, 1-hour lunch deducted before OT
+// is counted — the entered OT minutes are already beyond that).
+// Status draft → paid: marking paid writes ONE Salary expense row
+// (expense_id) so payroll lands in P&L; unmarking deletes it. A paid
+// payslip is locked until unmarked.
+export const payslips = pgTable("payslips", {
+  id: integer("id").primaryKey().generatedByDefaultAsIdentity(),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => staffUsers.id),
+  period: text("period").notNull(), // YYYY-MM
+  // Snapshot of the employee setup + rules at save time.
+  basic: integer("basic").notNull().default(0),
+  transportationAllowance: integer("transportation_allowance").notNull().default(30000),
+  attendanceAllowance: integer("attendance_allowance").notNull().default(30000),
+  otLevel: text("ot_level", { enum: ["junior", "senior"] }).notNull().default("junior"),
+  lateRatePerMin: integer("late_rate_per_min").notNull().default(50),
+  earlyOutRatePerMin: integer("early_out_rate_per_min").notNull().default(50),
+  workDaysPerMonth: integer("work_days_per_month").notNull().default(26),
+  transportationMinPercent: integer("transportation_min_percent").notNull().default(80),
+  timeOtRatePerHour: integer("time_ot_rate_per_hour").notNull().default(2000),
+  dayOtRatePerHour: integer("day_ot_rate_per_hour").notNull().default(3000),
+  // Attendance-sheet inputs.
+  presentDays: doublePrecision("present_days").notNull().default(0),
+  unpaidLeaveDays: doublePrecision("unpaid_leave_days").notNull().default(0),
+  paidLeaveDays: doublePrecision("paid_leave_days").notNull().default(0),
+  lateMinutes: integer("late_minutes").notNull().default(0),
+  earlyOutMinutes: integer("early_out_minutes").notNull().default(0),
+  timeOtMinutes: integer("time_ot_minutes").notNull().default(0),
+  dayOtMinutes: integer("day_ot_minutes").notNull().default(0),
+  // Manual money inputs.
+  targetBonus: integer("target_bonus").notNull().default(0),
+  // JSON arrays: [{label, amount}] / [{amount, reason, by, at}]
+  extraEarningsJson: text("extra_earnings_json").notNull().default("[]"),
+  extraDeductionsJson: text("extra_deductions_json").notNull().default("[]"),
+  finesJson: text("fines_json").notNull().default("[]"),
+  adjustment: integer("adjustment").notNull().default(0), // ±, round to 1,000
+  note: text("note").notNull().default(""),
+  // Server-computed amounts (never client-sent).
+  transportationPaid: integer("transportation_paid").notNull().default(0),
+  attendancePaid: integer("attendance_paid").notNull().default(0),
+  timeOtPaidMinutes: integer("time_ot_paid_minutes").notNull().default(0),
+  dayOtPaidMinutes: integer("day_ot_paid_minutes").notNull().default(0),
+  timeOtAmount: integer("time_ot_amount").notNull().default(0),
+  dayOtAmount: integer("day_ot_amount").notNull().default(0),
+  lateDeduction: integer("late_deduction").notNull().default(0),
+  earlyOutDeduction: integer("early_out_deduction").notNull().default(0),
+  unpaidLeaveDeduction: integer("unpaid_leave_deduction").notNull().default(0),
+  fineTotal: integer("fine_total").notNull().default(0),
+  totalEarnings: integer("total_earnings").notNull().default(0),
+  totalDeductions: integer("total_deductions").notNull().default(0),
+  netPay: integer("net_pay").notNull().default(0),
+  status: text("status", { enum: ["draft", "paid"] }).notNull().default("draft"),
+  paidAt: timestampMs("paid_at"),
+  paidMethod: text("paid_method").notNull().default(""),
+  paidBy: text("paid_by").notNull().default(""),
+  expenseId: integer("expense_id").references(() => expenses.id),
+  createdBy: text("created_by").notNull().default(""),
+  updatedBy: text("updated_by").notNull().default(""),
+  createdAt: timestampMs("created_at")
+    .notNull()
+    .$defaultFn(() => new Date()),
   updatedAt: timestampMs("updated_at")
     .notNull()
     .$defaultFn(() => new Date()),

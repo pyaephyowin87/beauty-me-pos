@@ -274,6 +274,13 @@
       "when": 1796997807880,
       "tag": "0039_add_sale_customer_note",
       "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1797015745693,
+      "tag": "0040_add_hrm_payroll_payslips",
+      "breakpoints": true
     }
   ]
 }

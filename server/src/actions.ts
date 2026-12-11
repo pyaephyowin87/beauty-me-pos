@@ -1120,6 +1120,27 @@ const PERMISSION_SECTIONS: {
     ],
   },
   {
+    section: "hrm",
+    label: "HRM (လစာ)",
+    keys: [
+      // HRM payroll (Pyae, 2026-12-12). Entering HRM always asks the
+      // logged-in account's own password again (verifyHrmPassword),
+      // whatever the role. hrm.my_salary = own payslips only (seeded
+      // to every role once; untick to close it for a role).
+      // hrm.view_all = every employee's payslips (read). hrm.manage =
+      // salary setup, HRM rules, payslip create/edit/delete, mark
+      // paid. hrm.fine = Fine lines only (Manager seeded — Pyae:
+      // "Fine Manager လည်း ထည့်လို့ရမယ်"); a Fine-only login never
+      // sees salary amounts, only names + fines. Default off for
+      // view_all/manage on every non-Admin role (Admin always holds
+      // every key).
+      { key: "hrm.my_salary", label: "ကိုယ့်လစာ ကိုယ်ကြည့်ရန် (My Salary)" },
+      { key: "hrm.view_all", label: "ဝန်ထမ်းအားလုံး လစာ ကြည့်ရန်" },
+      { key: "hrm.manage", label: "လစာ တွက်/ပြင်/ပေးရန် (Payroll Manage)" },
+      { key: "hrm.fine", label: "Fine ထည့်ရန်" },
+    ],
+  },
+  {
     section: "settings",
     label: "Settings",
     keys: [{ key: "settings.access", label: "Settings ဝင်ရန်" }],
@@ -1169,10 +1190,15 @@ const BUILTIN_ADMIN_NAME = "Admin";
 /** Manager's exact permission set (Pyae, 2026-12-09 — "ဒါပဲရတော့မယ်
  * manager က", confirmed against his screenshot of the role he had just
  * trimmed himself: 10 permissions; the retired stock.report key is
- * now the three stock-report keys, so 12). Everything else is Admin-only in
+ * now the three stock-report keys, so 14 with the HRM Fine + My Salary keys). Everything else is Admin-only in
  * practice: no cost/profit view, no Purchase, no voucher void, no
  * transfer approval, no user/role management, no Settings. */
 const MANAGER_PERMISSIONS = [
+  // Fine entry (Pyae, 2026-12-12 — managers may add fines) + own
+  // salary view; NOT hrm.view_all / hrm.manage, so a Manager never
+  // sees other people's salary amounts.
+  "hrm.fine",
+  "hrm.my_salary",
   "sell.view",
   "sell.add",
   "stock.view",
@@ -1185,7 +1211,7 @@ const MANAGER_PERMISSIONS = [
   "customers.edit",
 ];
 const MANAGER_DESCRIPTION =
-  "ရောင်း / stock / expense / customer နဲ့ Stock Report ၃ ခုပဲ ရတယ် (ခွင့်ပြုချက် ၁၂ ခု) — အရင်းဈေး·အမြတ် မမြင်ရ၊ Purchase လုပ်မရ၊ ဘောင်ချာ ပယ်ဖျက်မရ၊ Transfer approve လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ (အဲ့ဒါတွေ Admin ပဲ)";
+  "ရောင်း / stock / expense / customer နဲ့ Stock Report ၃ ခုပဲ ရတယ် (ခွင့်ပြုချက် ၁၄ ခု) — အရင်းဈေး·အမြတ် မမြင်ရ၊ Purchase လုပ်မရ၊ ဘောင်ချာ ပယ်ဖျက်မရ၊ Transfer approve လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ (အဲ့ဒါတွေ Admin ပဲ)";
 const STOCK_KEEPER_DESCRIPTION =
   "ဂိုဒေါင်/stock တာဝန်ခံ — stock ကြည့်/ရွှေ့/လက်ခံ နဲ့ Stock Report ၃ ခုပဲ၊ Purchase လုပ်မရ (Admin ပဲ)";
 
@@ -1204,6 +1230,7 @@ const STOCK_KEEPER_DESCRIPTION =
  * anyway), stock.* (no transfer create / receive; approval is
  * Admin-only), users.* / roles.* / settings.access. */
 const ACCOUNT_PERMISSIONS = [
+  "hrm.my_salary",
   "sell.view",
   "sell.payment",
   "stationery.issue",
@@ -1216,7 +1243,7 @@ const ACCOUNT_PERMISSIONS = [
   "customers.view",
 ];
 const ACCOUNT_DESCRIPTION =
-  "စာရင်းကိုင် — အရောင်း Payment၊ Stationery (ထုတ်/ဝယ်/ရေတွက်/ပစ္စည်း စီမံ)၊ Expense နဲ့ Sell Payment / Expense Report ပဲ ရတယ် (ခွင့်ပြုချက် ၁၁ ခု) — အဝယ် Payment က Admin ပဲ၊ Purchase ကြည့်မရ၊ ရောင်းမရ၊ ဘောင်ချာ ပြင်/ပယ်ဖျက်မရ၊ အရင်းဈေး·အမြတ် မမြင်ရ၊ Transfer လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ";
+  "စာရင်းကိုင် — အရောင်း Payment၊ Stationery (ထုတ်/ဝယ်/ရေတွက်/ပစ္စည်း စီမံ)၊ Expense နဲ့ Sell Payment / Expense Report ပဲ ရတယ် (ခွင့်ပြုချက် ၁၂ ခု) — အဝယ် Payment က Admin ပဲ၊ Purchase ကြည့်မရ၊ ရောင်းမရ၊ ဘောင်ချာ ပြင်/ပယ်ဖျက်မရ၊ အရင်းဈေး·အမြတ် မမြင်ရ၊ Transfer လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ";
 
 /** Starter roles, seeded once when the roles table is empty. Admin-only
  * rule (Pyae, 2026-12-09): except for Admin, nobody sees cost prices /
@@ -1239,12 +1266,13 @@ const SEED_ROLES: { name: string; description: string; permissions: string[] }[]
   {
     name: "Cashier",
     description: "Counter အရောင်း — ရောင်းရန် နဲ့ ပစ္စည်း/customer ကြည့်ရုံပဲ",
-    permissions: ["sell.view", "sell.add", "products.view", "customers.view", "customers.add"],
+    permissions: ["hrm.my_salary", "sell.view", "sell.add", "products.view", "customers.view", "customers.add"],
   },
   {
     name: "Stock Keeper",
     description: STOCK_KEEPER_DESCRIPTION,
     permissions: [
+      "hrm.my_salary",
       "stock.view",
       "stock.transfer",
       "stock.transfer_receive",
@@ -1257,7 +1285,7 @@ const SEED_ROLES: { name: string; description: string; permissions: string[] }[]
   {
     name: "Wholesale Staff",
     description: "လက်ကားအရောင်း — wholesale ရောင်းရန် နဲ့ stock ကြည့်ရန်",
-    permissions: ["sell.view", "sell.add", "products.view", "stock.view", "customers.view", "customers.add"],
+    permissions: ["hrm.my_salary", "sell.view", "sell.add", "products.view", "stock.view", "customers.view", "customers.add"],
   },
   {
     name: "Account",
@@ -1319,6 +1347,15 @@ const ACCOUNT_ROLE_FLAG = "role_account_added_2026_12_09";
  * from ever overriding a later Roles-editor change. */
 const REPORT_PERMISSIONS_FLAG = "roles_report_permissions_2026_12_09";
 
+/** One-time flag for HRM permissions (Pyae, 2026-12-12): stored roles
+ * predate the hrm.* keys, so every role gains hrm.my_salary (own
+ * salary view — staff must be able to see their own payslip) and the
+ * stored Manager role gains hrm.fine (managers may add fines) ONCE;
+ * hrm.view_all / hrm.manage stay Admin-only until Pyae ticks them in
+ * the Roles editor. The flag then stops this from ever overriding a
+ * later Roles-editor change. */
+const HRM_PERMISSIONS_FLAG = "roles_hrm_permissions_2026_12_12";
+
 async function setRoleFlag(ctx: Ctx, key: string): Promise<void> {
   const db = ctx.db<typeof schema>();
   await db
@@ -1351,6 +1388,7 @@ async function ensureSeedRoles(ctx: Ctx): Promise<void> {
     await setRoleFlag(ctx, ADMIN_ONLY_ROLES_FLAG);
     await setRoleFlag(ctx, ACCOUNT_ROLE_FLAG);
     await setRoleFlag(ctx, REPORT_PERMISSIONS_FLAG);
+    await setRoleFlag(ctx, HRM_PERMISSIONS_FLAG);
     return;
   }
   // No expense.manage backfill for the stored Manager role: the
@@ -1475,6 +1513,34 @@ async function ensureSeedRoles(ctx: Ctx): Promise<void> {
         .where(eq(schema.roles.id, r.id));
     }
     await setRoleFlag(ctx, REPORT_PERMISSIONS_FLAG);
+  }
+  // One-time HRM permission grant (Pyae, 2026-12-12): see
+  // HRM_PERMISSIONS_FLAG above.
+  const [hrmFlag] = await db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, HRM_PERMISSIONS_FLAG))
+    .limit(1);
+  if (!hrmFlag) {
+    const rows = await db.select().from(schema.roles);
+    for (const r of rows) {
+      let perms = parsePermissions(r.permissions);
+      if (r.name === BUILTIN_ADMIN_NAME) {
+        perms = [...ALL_PERMISSION_KEYS];
+      } else {
+        if (!perms.includes("hrm.my_salary")) perms.push("hrm.my_salary");
+        if (r.name === "Manager" && !perms.includes("hrm.fine"))
+          perms.push("hrm.fine");
+      }
+      await db
+        .update(schema.roles)
+        .set({
+          permissions: JSON.stringify([...new Set(perms)]),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.roles.id, r.id));
+    }
+    await setRoleFlag(ctx, HRM_PERMISSIONS_FLAG);
   }
 }
 
@@ -2011,6 +2077,433 @@ async function requirePermission(
       `${what} မရှိပါ — ${key} permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)`,
     );
 }
+
+// ---------- HRM payroll (Pyae, 2026-12-12) ----------
+//
+// Salary rules, exactly as Pyae set them:
+//   Earnings   Basic + Transportation + Attendance + Day OT + Time OT
+//              + Target Bonus (manual, filled ~the 10th after dues
+//              settle) + free extra earning lines.
+//   Deductions Late + Time out (early leave) + Unpaid Leave + Fine
+//              (reason required, who entered it stamped; Managers may
+//              add fines) + free extra deduction lines, then a final
+//              Adjustment to round net pay to a thousand figure.
+//   Late / Time out: 50 Ks per minute, ONLY the minutes the
+//     fingerprint attendance list itself shows (no device flag = no
+//     deduction; the POS never guesses lateness).
+//   Unpaid Leave = Basic ÷ 26 × days.
+//   Attendance allowance (30,000): lost ENTIRELY with any absent day,
+//     paid leave included; Late alone never loses it.
+//   Transportation (30,000): paid only at ≥80% of 26 days present
+//     (≥21 days); below that, nothing.
+//   OT: Senior Time 3,000 / Day 5,000 per hour, Junior Time 2,000 /
+//     Day 3,000. Workday 8 hours with 1-hour lunch deducted first, so
+//     entered OT minutes are already beyond 8 worked hours. Counted in
+//     30-minute blocks, floor with a >50-minute round-up: <30 = 0,
+//     30–50 = 30, >50 = 1 hour (per hour remainder). Day OT = working
+//     one's own off day; off days differ per person, so the attendance
+//     sheet's own "OT" marking is the source, and a week counts only
+//     when the person worked 7 consecutive days — the person entering
+//     Day OT minutes reads that off the sheet, the POS does not guess.
+//   Privacy: entering HRM re-asks the logged-in account's own password
+//     every time (verifyHrmPassword); staff see ONLY their own payslips
+//     (hrm.my_salary), all-employee payroll needs hrm.view_all /
+//     hrm.manage, and a Fine-only login (Manager) sees names + fines
+//     with every salary amount masked server-side.
+
+type HrmRules = {
+  lateRatePerMin: number;
+  earlyOutRatePerMin: number;
+  workDaysPerMonth: number;
+  transportationMinPercent: number;
+  juniorTimeOtRate: number;
+  juniorDayOtRate: number;
+  seniorTimeOtRate: number;
+  seniorDayOtRate: number;
+  defaultTransportation: number;
+  defaultAttendance: number;
+};
+
+const HRM_RULES_KEY = "hrm_rules";
+const HRM_DEFAULT_RULES: HrmRules = {
+  lateRatePerMin: 50,
+  earlyOutRatePerMin: 50,
+  workDaysPerMonth: 26,
+  transportationMinPercent: 80,
+  juniorTimeOtRate: 2000,
+  juniorDayOtRate: 3000,
+  seniorTimeOtRate: 3000,
+  seniorDayOtRate: 5000,
+  defaultTransportation: 30000,
+  defaultAttendance: 30000,
+};
+
+async function loadHrmRules(ctx: Ctx): Promise<HrmRules> {
+  const db = ctx.db<typeof schema>();
+  const [row] = await db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, HRM_RULES_KEY))
+    .limit(1);
+  if (!row) return { ...HRM_DEFAULT_RULES };
+  try {
+    const parsed = JSON.parse(row.value) as Partial<HrmRules>;
+    const out = { ...HRM_DEFAULT_RULES };
+    for (const k of Object.keys(out) as (keyof HrmRules)[]) {
+      const v = parsed[k];
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0) out[k] = v;
+    }
+    return out;
+  } catch {
+    return { ...HRM_DEFAULT_RULES };
+  }
+}
+
+/** OT paid minutes (Pyae, 2026-12-12): 30-minute blocks, floor with a
+ * >50-minute round-up — 20 min = 0, 40 = 30, 55 = 60, 1h40 = 1h30. */
+function otPaidMinutes(minutes: number): number {
+  const h = Math.floor(minutes / 60);
+  const r = minutes % 60;
+  if (r < 30) return h * 60;
+  if (r <= 50) return h * 60 + 30;
+  return (h + 1) * 60;
+}
+
+type MoneyLine = { label: string; amount: number };
+type FineLine = { amount: number; reason: string; by: string; at: string };
+
+function parseMoneyLines(raw: string): MoneyLine[] {
+  try {
+    const v = JSON.parse(raw) as unknown;
+    if (!Array.isArray(v)) return [];
+    return v.filter(
+      (x): x is MoneyLine =>
+        typeof x === "object" &&
+        x !== null &&
+        typeof (x as MoneyLine).label === "string" &&
+        typeof (x as MoneyLine).amount === "number",
+    );
+  } catch {
+    return [];
+  }
+}
+
+function parseFineLines(raw: string): FineLine[] {
+  try {
+    const v = JSON.parse(raw) as unknown;
+    if (!Array.isArray(v)) return [];
+    return v
+      .filter(
+        (x): x is FineLine =>
+          typeof x === "object" &&
+          x !== null &&
+          typeof (x as FineLine).amount === "number" &&
+          typeof (x as FineLine).reason === "string",
+      )
+      .map((x) => ({
+        amount: x.amount,
+        reason: x.reason,
+        by: typeof x.by === "string" ? x.by : "",
+        at: typeof x.at === "string" ? x.at : "",
+      }));
+  } catch {
+    return [];
+  }
+}
+
+/** Stamp Fine lines: a line identical (amount + reason) to an existing
+ * one keeps its original who/when; a new or changed line is stamped
+ * with the verified login name + now. The client never sends by/at. */
+function stampFines(
+  incoming: { amount: number; reason: string }[],
+  existing: FineLine[],
+  loginName: string,
+): FineLine[] {
+  const pool = [...existing];
+  const now = new Date().toISOString();
+  return incoming.map((f) => {
+    const i = pool.findIndex((e) => e.amount === f.amount && e.reason === f.reason);
+    if (i >= 0) {
+      const [kept] = pool.splice(i, 1);
+      if (kept) return kept;
+    }
+    return { amount: f.amount, reason: f.reason, by: loginName, at: now };
+  });
+}
+
+type PayslipSnapshot = {
+  basic: number;
+  transportationAllowance: number;
+  attendanceAllowance: number;
+  otLevel: "junior" | "senior";
+  lateRatePerMin: number;
+  earlyOutRatePerMin: number;
+  workDaysPerMonth: number;
+  transportationMinPercent: number;
+  timeOtRatePerHour: number;
+  dayOtRatePerHour: number;
+};
+
+type PayslipInputs = {
+  presentDays: number;
+  unpaidLeaveDays: number;
+  paidLeaveDays: number;
+  lateMinutes: number;
+  earlyOutMinutes: number;
+  timeOtMinutes: number;
+  dayOtMinutes: number;
+  targetBonus: number;
+  extraEarnings: MoneyLine[];
+  extraDeductions: MoneyLine[];
+  fines: FineLine[];
+  adjustment: number;
+};
+
+function snapshotFor(
+  user: typeof schema.staffUsers.$inferSelect,
+  rules: HrmRules,
+): PayslipSnapshot {
+  const senior = user.otLevel === "senior";
+  return {
+    basic: user.basicSalary ?? 0,
+    transportationAllowance: user.transportationAllowance,
+    attendanceAllowance: user.attendanceAllowance,
+    otLevel: senior ? "senior" : "junior",
+    lateRatePerMin: rules.lateRatePerMin,
+    earlyOutRatePerMin: rules.earlyOutRatePerMin,
+    workDaysPerMonth: rules.workDaysPerMonth,
+    transportationMinPercent: rules.transportationMinPercent,
+    timeOtRatePerHour: senior ? rules.seniorTimeOtRate : rules.juniorTimeOtRate,
+    dayOtRatePerHour: senior ? rules.seniorDayOtRate : rules.juniorDayOtRate,
+  };
+}
+
+function snapshotOfRow(row: typeof schema.payslips.$inferSelect): PayslipSnapshot {
+  return {
+    basic: row.basic,
+    transportationAllowance: row.transportationAllowance,
+    attendanceAllowance: row.attendanceAllowance,
+    otLevel: row.otLevel,
+    lateRatePerMin: row.lateRatePerMin,
+    earlyOutRatePerMin: row.earlyOutRatePerMin,
+    workDaysPerMonth: row.workDaysPerMonth,
+    transportationMinPercent: row.transportationMinPercent,
+    timeOtRatePerHour: row.timeOtRatePerHour,
+    dayOtRatePerHour: row.dayOtRatePerHour,
+  };
+}
+
+function inputsOfRow(row: typeof schema.payslips.$inferSelect): PayslipInputs {
+  return {
+    presentDays: row.presentDays,
+    unpaidLeaveDays: row.unpaidLeaveDays,
+    paidLeaveDays: row.paidLeaveDays,
+    lateMinutes: row.lateMinutes,
+    earlyOutMinutes: row.earlyOutMinutes,
+    timeOtMinutes: row.timeOtMinutes,
+    dayOtMinutes: row.dayOtMinutes,
+    targetBonus: row.targetBonus,
+    extraEarnings: parseMoneyLines(row.extraEarningsJson),
+    extraDeductions: parseMoneyLines(row.extraDeductionsJson),
+    fines: parseFineLines(row.finesJson),
+    adjustment: row.adjustment,
+  };
+}
+
+/** THE payroll calculation — server-side only, from the snapshotted
+ * setup/rates + entered inputs. The client mirrors it for preview. */
+function computePayslip(snap: PayslipSnapshot, inp: PayslipInputs) {
+  const workDays = snap.workDaysPerMonth > 0 ? snap.workDaysPerMonth : 26;
+  const transportationPaid =
+    inp.presentDays * 100 >= workDays * snap.transportationMinPercent
+      ? snap.transportationAllowance
+      : 0;
+  const attendancePaid =
+    inp.unpaidLeaveDays <= 0 &&
+    inp.paidLeaveDays <= 0 &&
+    inp.presentDays >= workDays
+      ? snap.attendanceAllowance
+      : 0;
+  const timeOtPaidMinutes = otPaidMinutes(inp.timeOtMinutes);
+  const dayOtPaidMinutes = otPaidMinutes(inp.dayOtMinutes);
+  const timeOtAmount = Math.round((timeOtPaidMinutes / 60) * snap.timeOtRatePerHour);
+  const dayOtAmount = Math.round((dayOtPaidMinutes / 60) * snap.dayOtRatePerHour);
+  const lateDeduction = inp.lateMinutes * snap.lateRatePerMin;
+  const earlyOutDeduction = inp.earlyOutMinutes * snap.earlyOutRatePerMin;
+  const unpaidLeaveDeduction = Math.round((snap.basic / workDays) * inp.unpaidLeaveDays);
+  const fineTotal = inp.fines.reduce((s, f) => s + f.amount, 0);
+  const extraEarnTotal = inp.extraEarnings.reduce((s, l) => s + l.amount, 0);
+  const extraDedTotal = inp.extraDeductions.reduce((s, l) => s + l.amount, 0);
+  const totalEarnings =
+    snap.basic +
+    transportationPaid +
+    attendancePaid +
+    timeOtAmount +
+    dayOtAmount +
+    inp.targetBonus +
+    extraEarnTotal;
+  const totalDeductions =
+    lateDeduction + earlyOutDeduction + unpaidLeaveDeduction + fineTotal + extraDedTotal;
+  const netPay = totalEarnings - totalDeductions + inp.adjustment;
+  return {
+    transportationPaid,
+    attendancePaid,
+    timeOtPaidMinutes,
+    dayOtPaidMinutes,
+    timeOtAmount,
+    dayOtAmount,
+    lateDeduction,
+    earlyOutDeduction,
+    unpaidLeaveDeduction,
+    fineTotal,
+    totalEarnings,
+    totalDeductions,
+    netPay,
+  };
+}
+
+const hrmRulesOut = z.object({
+  lateRatePerMin: z.number(),
+  earlyOutRatePerMin: z.number(),
+  workDaysPerMonth: z.number(),
+  transportationMinPercent: z.number(),
+  juniorTimeOtRate: z.number(),
+  juniorDayOtRate: z.number(),
+  seniorTimeOtRate: z.number(),
+  seniorDayOtRate: z.number(),
+  defaultTransportation: z.number(),
+  defaultAttendance: z.number(),
+});
+
+const moneyLineOut = z.object({ label: z.string(), amount: z.number() });
+const fineLineOut = z.object({
+  amount: z.number(),
+  reason: z.string(),
+  by: z.string(),
+  at: z.string(),
+});
+
+/** One payslip as the client sees it. Money fields are nullable: a
+ * Fine-only login (Manager without hrm.view_all) receives them as null
+ * with amountsMasked true — names, attendance inputs and fines only. */
+const payslipOut = z.object({
+  id: z.number(),
+  userId: z.number(),
+  userName: z.string(),
+  roleName: z.string(),
+  period: z.string(),
+  status: z.enum(["draft", "paid"]),
+  amountsMasked: z.boolean(),
+  basic: z.number().nullable(),
+  transportationAllowance: z.number().nullable(),
+  attendanceAllowance: z.number().nullable(),
+  otLevel: z.enum(["junior", "senior"]),
+  lateRatePerMin: z.number(),
+  earlyOutRatePerMin: z.number(),
+  workDaysPerMonth: z.number(),
+  transportationMinPercent: z.number(),
+  timeOtRatePerHour: z.number().nullable(),
+  dayOtRatePerHour: z.number().nullable(),
+  presentDays: z.number(),
+  unpaidLeaveDays: z.number(),
+  paidLeaveDays: z.number(),
+  lateMinutes: z.number(),
+  earlyOutMinutes: z.number(),
+  timeOtMinutes: z.number(),
+  dayOtMinutes: z.number(),
+  targetBonus: z.number().nullable(),
+  extraEarnings: z.array(moneyLineOut),
+  extraDeductions: z.array(moneyLineOut),
+  fines: z.array(fineLineOut),
+  adjustment: z.number().nullable(),
+  note: z.string(),
+  transportationPaid: z.number().nullable(),
+  attendancePaid: z.number().nullable(),
+  timeOtPaidMinutes: z.number(),
+  dayOtPaidMinutes: z.number(),
+  timeOtAmount: z.number().nullable(),
+  dayOtAmount: z.number().nullable(),
+  lateDeduction: z.number().nullable(),
+  earlyOutDeduction: z.number().nullable(),
+  unpaidLeaveDeduction: z.number().nullable(),
+  fineTotal: z.number(),
+  totalEarnings: z.number().nullable(),
+  totalDeductions: z.number().nullable(),
+  netPay: z.number().nullable(),
+  paidAt: z.string().nullable(),
+  paidMethod: z.string(),
+  paidBy: z.string(),
+  createdBy: z.string(),
+  updatedBy: z.string(),
+  updatedAt: z.string(),
+});
+
+type PayslipOut = z.infer<typeof payslipOut>;
+
+function toPayslipOut(
+  row: typeof schema.payslips.$inferSelect,
+  userName: string,
+  roleName: string,
+  maskAmounts: boolean,
+): PayslipOut {
+  const m = (n: number) => (maskAmounts ? null : n);
+  return {
+    id: row.id,
+    userId: row.userId,
+    userName,
+    roleName,
+    period: row.period,
+    status: row.status,
+    amountsMasked: maskAmounts,
+    basic: m(row.basic),
+    transportationAllowance: m(row.transportationAllowance),
+    attendanceAllowance: m(row.attendanceAllowance),
+    otLevel: row.otLevel,
+    lateRatePerMin: row.lateRatePerMin,
+    earlyOutRatePerMin: row.earlyOutRatePerMin,
+    workDaysPerMonth: row.workDaysPerMonth,
+    transportationMinPercent: row.transportationMinPercent,
+    timeOtRatePerHour: m(row.timeOtRatePerHour),
+    dayOtRatePerHour: m(row.dayOtRatePerHour),
+    presentDays: row.presentDays,
+    unpaidLeaveDays: row.unpaidLeaveDays,
+    paidLeaveDays: row.paidLeaveDays,
+    lateMinutes: row.lateMinutes,
+    earlyOutMinutes: row.earlyOutMinutes,
+    timeOtMinutes: row.timeOtMinutes,
+    dayOtMinutes: row.dayOtMinutes,
+    targetBonus: m(row.targetBonus),
+    extraEarnings: maskAmounts ? [] : parseMoneyLines(row.extraEarningsJson),
+    extraDeductions: maskAmounts ? [] : parseMoneyLines(row.extraDeductionsJson),
+    fines: parseFineLines(row.finesJson),
+    adjustment: m(row.adjustment),
+    note: maskAmounts ? "" : row.note,
+    transportationPaid: m(row.transportationPaid),
+    attendancePaid: m(row.attendancePaid),
+    timeOtPaidMinutes: row.timeOtPaidMinutes,
+    dayOtPaidMinutes: row.dayOtPaidMinutes,
+    timeOtAmount: m(row.timeOtAmount),
+    dayOtAmount: m(row.dayOtAmount),
+    lateDeduction: m(row.lateDeduction),
+    earlyOutDeduction: m(row.earlyOutDeduction),
+    unpaidLeaveDeduction: m(row.unpaidLeaveDeduction),
+    fineTotal: row.fineTotal,
+    totalEarnings: m(row.totalEarnings),
+    totalDeductions: m(row.totalDeductions),
+    netPay: m(row.netPay),
+    paidAt: row.paidAt ? row.paidAt.toISOString() : null,
+    paidMethod: row.paidMethod,
+    paidBy: row.paidBy,
+    createdBy: row.createdBy,
+    updatedBy: row.updatedBy,
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+const hrmPeriod = z
+  .string()
+  .regex(/^\d{4}-(0[1-9]|1[0-2])$/, "လက YYYY-MM ပုံစံ ဖြစ်ရပါမယ်");
+
 
 // ---------- customer phone normalization + import (2026-12-08) ----------
 //
@@ -16372,4 +16865,682 @@ export const Actions = {
       };
     },
   }),
+  verifyHrmPassword: defineAction({
+    description:
+      "HRM re-authentication gate (Pyae, 2026-12-12): entering the HRM section asks the logged-in account's OWN password again, every time — staff viewing only their own salary and managers/admin viewing payroll alike, and leaving HRM and coming back asks again (the client keeps the unlock only while the HRM screen is mounted and fetches no salary data before this passes). The entered secret is verified server-side against the verified login's stored password hash; an account with no password set falls back to its 4-digit PIN so PIN-only staff are not locked out of their own salary. Setup mode (no staff users yet) passes — there is nobody to re-authenticate and no salary data exists.",
+    request: z.object({
+      secret: z.string().min(1).max(200),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      if (await inSetupMode(ctx)) return { ok: true };
+      const login = await verifiedLoginUser(ctx, args.viewerAuth);
+      if (!login)
+        throw new Error("Login session ကုန်သွားပါပြီ — Logout လုပ်ပြီး ပြန် Login ဝင်ပါ");
+      const db = ctx.db<typeof schema>();
+      const [u] = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.id, login.id))
+        .limit(1);
+      if (!u) throw new Error("Login session ကုန်သွားပါပြီ — Logout လုပ်ပြီး ပြန် Login ဝင်ပါ");
+      if (!u.passwordHash && !u.pinHash)
+        throw new Error(
+          "ဒီ account အတွက် Password / PIN မသတ်မှတ်ရသေးပါ — Admin ကို Users tab မှာ သတ်မှတ်ခိုင်းပါ",
+        );
+      const okPassword = u.passwordHash
+        ? await verifySecret(args.secret, u.passwordHash)
+        : false;
+      const okPin =
+        !okPassword && u.pinHash
+          ? await verifySecret(args.secret, u.pinHash)
+          : false;
+      if (!okPassword && !okPin)
+        throw new Error("Password မှားနေပါတယ် — ကိုယ့် account ရဲ့ Password ပြန်ရိုက်ပါ");
+      return { ok: true };
+    },
+  }),
+
+  getHrmHome: defineAction({
+    description:
+      "Everything the HRM section shows after the password re-auth gate (Pyae, 2026-12-12): the current HRM rules (Late/Time out per-minute rates, 26 work days, Transportation 80% rule, Junior/Senior Time OT + Day OT hourly rates, default 30,000 allowances), the employee salary-setup list and the chosen month's payslips when the login may see them, and ALWAYS the login's own payslips (newest month first) when it holds hrm.my_salary — staff only ever receive their own salary rows, enforced here from the verified login, never from a client-sent user id. A Fine-only login (Manager with hrm.fine but no hrm.view_all/hrm.manage) receives employee names + the month's payslips with every salary amount masked null (amountsMasked) so fines can be entered without seeing pay. Flags say what this login may do; every write re-checks its permission server-side.",
+    request: z.object({ period: hrmPeriod, viewerAuth }),
+    response: z.object({
+      period: z.string(),
+      rules: hrmRulesOut,
+      me: z.object({ id: z.number(), name: z.string() }).nullable(),
+      canMySalary: z.boolean(),
+      canViewAll: z.boolean(),
+      canManage: z.boolean(),
+      canFine: z.boolean(),
+      employees: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          roleName: z.string(),
+          isActive: z.boolean(),
+          basic: z.number().nullable(),
+          transportationAllowance: z.number().nullable(),
+          attendanceAllowance: z.number().nullable(),
+          otLevel: z.enum(["junior", "senior"]),
+        }),
+      ),
+      payslips: z.array(payslipOut),
+      myPayslips: z.array(payslipOut),
+    }),
+    async handler(ctx, args) {
+      const perms = await viewerPermissions(ctx, args.viewerAuth);
+      const login = await verifiedLoginUser(ctx, args.viewerAuth);
+      const setup = await inSetupMode(ctx);
+      const canManage = perms.has("hrm.manage");
+      const canViewAll = canManage || perms.has("hrm.view_all");
+      const canFine = canManage || perms.has("hrm.fine");
+      const canMySalary = canManage || canViewAll || perms.has("hrm.my_salary");
+      if (!setup && !canMySalary && !canFine)
+        throw new Error(
+          "HRM ဝင်ခွင့် မရှိပါ — hrm.my_salary permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
+        );
+      const db = ctx.db<typeof schema>();
+      const rules = await loadHrmRules(ctx);
+      const users = await db
+        .select()
+        .from(schema.staffUsers)
+        .orderBy(asc(schema.staffUsers.name));
+      const roleRows = await db.select().from(schema.roles);
+      const roleNameOf = (roleId: number | null) =>
+        roleRows.find((r) => r.id === roleId)?.name ?? "";
+      const userById = new Map(users.map((u) => [u.id, u]));
+      const showEmployees = canViewAll || canFine;
+      const employees = showEmployees
+        ? users.map((u) => ({
+            id: u.id,
+            name: u.name,
+            roleName: roleNameOf(u.roleId),
+            isActive: u.isActive,
+            basic: canViewAll ? u.basicSalary : null,
+            transportationAllowance: canViewAll ? u.transportationAllowance : null,
+            attendanceAllowance: canViewAll ? u.attendanceAllowance : null,
+            otLevel: u.otLevel,
+          }))
+        : [];
+      let payslips: PayslipOut[] = [];
+      if (showEmployees) {
+        const rows = await db
+          .select()
+          .from(schema.payslips)
+          .where(eq(schema.payslips.period, args.period));
+        payslips = rows
+          .map((r) => {
+            const u = userById.get(r.userId);
+            return toPayslipOut(r, u?.name ?? `#${r.userId}`, roleNameOf(u?.roleId ?? null), !canViewAll);
+          })
+          .sort((a, b) => a.userName.localeCompare(b.userName));
+      }
+      let myPayslips: PayslipOut[] = [];
+      if (login && canMySalary) {
+        const rows = await db
+          .select()
+          .from(schema.payslips)
+          .where(eq(schema.payslips.userId, login.id))
+          .orderBy(desc(schema.payslips.period))
+          .limit(36);
+        const me = userById.get(login.id);
+        myPayslips = rows.map((r) =>
+          toPayslipOut(r, login.name, roleNameOf(me?.roleId ?? null), false),
+        );
+      }
+      return {
+        period: args.period,
+        rules,
+        me: login ? { id: login.id, name: login.name } : null,
+        canMySalary,
+        canViewAll,
+        canManage,
+        canFine,
+        employees,
+        payslips,
+        myPayslips,
+      };
+    },
+  }),
+
+  saveEmployeeSalarySetup: defineAction({
+    description:
+      "Sets one employee's salary setup in HRM (Pyae, 2026-12-12): Basic salary, Transportation allowance, Attendance allowance and OT tier (junior/senior — decides the Time OT / Day OT hourly rates). Stored on the staff user record, so the Users tab Basic and HRM never disagree; existing payslips keep their snapshot until re-saved. Permission-gated: hrm.manage (Admin always).",
+    request: z.object({
+      userId: z.number().int().positive(),
+      basic: z.number().int().min(0).max(100000000),
+      transportationAllowance: z.number().int().min(0).max(100000000),
+      attendanceAllowance: z.number().int().min(0).max(100000000),
+      otLevel: z.enum(["junior", "senior"]),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "hrm.manage", "လစာ သတ်မှတ်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [u] = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.id, args.userId))
+        .limit(1);
+      if (!u) throw new Error("ဝန်ထမ်း မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပြီး စမ်းပါ");
+      await db
+        .update(schema.staffUsers)
+        .set({
+          basicSalary: args.basic,
+          transportationAllowance: args.transportationAllowance,
+          attendanceAllowance: args.attendanceAllowance,
+          otLevel: args.otLevel,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.staffUsers.id, args.userId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  saveHrmRules: defineAction({
+    description:
+      "Edits the HRM payroll rules (Pyae, 2026-12-12): Late and Time out (early leave) deduction per minute (50 Ks now), work days per month (26 — the Unpaid Leave divisor and the Transportation 80% base), Transportation minimum attendance percent (80), Junior/Senior Time OT and Day OT hourly rates (2,000/3,000 and 3,000/5,000), and the default Transportation / Attendance allowances (30,000 each) new employees start with. Saved payslips keep their snapshotted rates; a payslip re-save picks the new rules up. Permission-gated: hrm.manage (Admin always).",
+    request: z.object({
+      lateRatePerMin: z.number().int().min(0).max(100000),
+      earlyOutRatePerMin: z.number().int().min(0).max(100000),
+      workDaysPerMonth: z.number().int().min(1).max(31),
+      transportationMinPercent: z.number().int().min(0).max(100),
+      juniorTimeOtRate: z.number().int().min(0).max(1000000),
+      juniorDayOtRate: z.number().int().min(0).max(1000000),
+      seniorTimeOtRate: z.number().int().min(0).max(1000000),
+      seniorDayOtRate: z.number().int().min(0).max(1000000),
+      defaultTransportation: z.number().int().min(0).max(100000000),
+      defaultAttendance: z.number().int().min(0).max(100000000),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), rules: hrmRulesOut }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "hrm.manage", "HRM rule ပြင်ခွင့်");
+      const rules: HrmRules = {
+        lateRatePerMin: args.lateRatePerMin,
+        earlyOutRatePerMin: args.earlyOutRatePerMin,
+        workDaysPerMonth: args.workDaysPerMonth,
+        transportationMinPercent: args.transportationMinPercent,
+        juniorTimeOtRate: args.juniorTimeOtRate,
+        juniorDayOtRate: args.juniorDayOtRate,
+        seniorTimeOtRate: args.seniorTimeOtRate,
+        seniorDayOtRate: args.seniorDayOtRate,
+        defaultTransportation: args.defaultTransportation,
+        defaultAttendance: args.defaultAttendance,
+      };
+      const db = ctx.db<typeof schema>();
+      await db
+        .insert(schema.appSettings)
+        .values({ key: HRM_RULES_KEY, value: JSON.stringify(rules) })
+        .onConflictDoUpdate({
+          target: schema.appSettings.key,
+          set: { value: JSON.stringify(rules) },
+        });
+      ctx.invalidateQueries();
+      return { ok: true as const, rules };
+    },
+  }),
+
+  createPayslipsForMonth: defineAction({
+    description:
+      "Creates draft payslips for every ACTIVE employee who does not have one yet for the chosen month (YYYY-MM), snapshotting each employee's salary setup (Basic / Transportation / Attendance / OT tier) and the current HRM rules. Attendance inputs start at zero — present days, leave, Late/Time out minutes and OT minutes are then entered per person from the fingerprint attendance sheet, so nothing is paid on guessed attendance. Employees who already have a payslip that month are skipped. Permission-gated: hrm.manage (Admin always).",
+    request: z.object({ period: hrmPeriod, viewerAuth }),
+    response: z.object({ ok: z.literal(true), created: z.number() }),
+    async handler(ctx, args): Promise<{ ok: true; created: number }> {
+      await requirePermission(ctx, args.viewerAuth, "hrm.manage", "လစာစာရင်း ဆောက်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const rules = await loadHrmRules(ctx);
+      const loginName = await verifiedLoginName(ctx, args.viewerAuth);
+      const users = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.isActive, true));
+      const existing = await db
+        .select({ userId: schema.payslips.userId })
+        .from(schema.payslips)
+        .where(eq(schema.payslips.period, args.period));
+      const have = new Set(existing.map((r) => r.userId));
+      const emptyInputs: PayslipInputs = {
+        presentDays: 0,
+        unpaidLeaveDays: 0,
+        paidLeaveDays: 0,
+        lateMinutes: 0,
+        earlyOutMinutes: 0,
+        timeOtMinutes: 0,
+        dayOtMinutes: 0,
+        targetBonus: 0,
+        extraEarnings: [],
+        extraDeductions: [],
+        fines: [],
+        adjustment: 0,
+      };
+      let created = 0;
+      for (const u of users) {
+        if (have.has(u.id)) continue;
+        const snap = snapshotFor(u, rules);
+        const amounts = computePayslip(snap, emptyInputs);
+        await db.insert(schema.payslips).values({
+          userId: u.id,
+          period: args.period,
+          ...snap,
+          ...amounts,
+          createdBy: loginName,
+          updatedBy: loginName,
+        });
+        created++;
+      }
+      ctx.invalidateQueries();
+      return { ok: true, created };
+    },
+  }),
+
+  savePayslip: defineAction({
+    description:
+      "Creates or edits one employee's payslip for a month (Pyae, 2026-12-12) from the fingerprint attendance sheet inputs: present days, unpaid leave days, paid leave days, Late minutes and Time out (early leave) minutes exactly as the device list shows them, Time OT minutes and Day OT minutes (Day OT only for sheet-marked OT days in a 7-consecutive-day week), manual Target Bonus (filled later, ~the 10th), free extra earning/deduction lines (label + amount), Fine lines (amount + REQUIRED reason; who entered each fine is stamped server-side from the login) and the final Adjustment (±, to round net pay to a thousand). All amounts are computed SERVER-side: Transportation only at ≥80% of 26 days present, Attendance allowance lost with any absent/paid-leave day, Unpaid Leave = Basic ÷ 26 × days, Late/Time out per-minute, OT in 30-minute blocks (floor, >50 min rounds up) at the employee's Junior/Senior rates. The salary setup + rules snapshot refreshes on every save. A PAID payslip is locked — unmark paid first. Permission-gated: hrm.manage (Admin always); Fine-only logins use savePayslipFines instead.",
+    request: z.object({
+      payslipId: z.number().int().positive().optional(),
+      userId: z.number().int().positive(),
+      period: hrmPeriod,
+      presentDays: z.number().min(0).max(31),
+      unpaidLeaveDays: z.number().min(0).max(31),
+      paidLeaveDays: z.number().min(0).max(31),
+      lateMinutes: z.number().int().min(0).max(100000),
+      earlyOutMinutes: z.number().int().min(0).max(100000),
+      timeOtMinutes: z.number().int().min(0).max(100000),
+      dayOtMinutes: z.number().int().min(0).max(100000),
+      targetBonus: z.number().int().min(0).max(100000000),
+      extraEarnings: z
+        .array(
+          z.object({
+            label: z.string().trim().min(1).max(80),
+            amount: z.number().int().min(1).max(100000000),
+          }),
+        )
+        .max(20)
+        .default([]),
+      extraDeductions: z
+        .array(
+          z.object({
+            label: z.string().trim().min(1).max(80),
+            amount: z.number().int().min(1).max(100000000),
+          }),
+        )
+        .max(20)
+        .default([]),
+      fines: z
+        .array(
+          z.object({
+            amount: z.number().int().min(1).max(100000000),
+            reason: z.string().trim().min(1).max(200),
+          }),
+        )
+        .max(20)
+        .default([]),
+      adjustment: z.number().int().min(-1000000).max(1000000).default(0),
+      note: z.string().trim().max(300).default(""),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), payslip: payslipOut }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "hrm.manage", "လစာ တွက်/ပြင်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const rules = await loadHrmRules(ctx);
+      const loginName = await verifiedLoginName(ctx, args.viewerAuth);
+      const [user] = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.id, args.userId))
+        .limit(1);
+      if (!user) throw new Error("ဝန်ထမ်း မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပြီး စမ်းပါ");
+      let existing: typeof schema.payslips.$inferSelect | undefined;
+      if (args.payslipId) {
+        const [row] = await db
+          .select()
+          .from(schema.payslips)
+          .where(eq(schema.payslips.id, args.payslipId))
+          .limit(1);
+        if (!row) throw new Error("လစာစာရင်း မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပြီး စမ်းပါ");
+        if (row.userId !== args.userId || row.period !== args.period)
+          throw new Error("လစာစာရင်း ဝန်ထမ်း/လ မကိုက်ပါ — စာရင်းကို ပြန်ဖွင့်ပြီး စမ်းပါ");
+        existing = row;
+      } else {
+        const [row] = await db
+          .select()
+          .from(schema.payslips)
+          .where(
+            and(
+              eq(schema.payslips.userId, args.userId),
+              eq(schema.payslips.period, args.period),
+            ),
+          )
+          .limit(1);
+        existing = row;
+      }
+      if (existing && existing.status === "paid")
+        throw new Error(
+          "ဒီလစာ ပေးပြီးသားပါ — ပြင်ချင်ရင် Paid အရင် ပြန်ဖြုတ်ပါ (Expense လည်း ပြန်ပျက်ပါမယ်)",
+        );
+      const snap = snapshotFor(user, rules);
+      const inputs: PayslipInputs = {
+        presentDays: args.presentDays,
+        unpaidLeaveDays: args.unpaidLeaveDays,
+        paidLeaveDays: args.paidLeaveDays,
+        lateMinutes: args.lateMinutes,
+        earlyOutMinutes: args.earlyOutMinutes,
+        timeOtMinutes: args.timeOtMinutes,
+        dayOtMinutes: args.dayOtMinutes,
+        targetBonus: args.targetBonus,
+        extraEarnings: args.extraEarnings,
+        extraDeductions: args.extraDeductions,
+        fines: stampFines(
+          args.fines,
+          existing ? parseFineLines(existing.finesJson) : [],
+          loginName,
+        ),
+        adjustment: args.adjustment,
+      };
+      const amounts = computePayslip(snap, inputs);
+      const values = {
+        userId: args.userId,
+        period: args.period,
+        ...snap,
+        presentDays: inputs.presentDays,
+        unpaidLeaveDays: inputs.unpaidLeaveDays,
+        paidLeaveDays: inputs.paidLeaveDays,
+        lateMinutes: inputs.lateMinutes,
+        earlyOutMinutes: inputs.earlyOutMinutes,
+        timeOtMinutes: inputs.timeOtMinutes,
+        dayOtMinutes: inputs.dayOtMinutes,
+        targetBonus: inputs.targetBonus,
+        extraEarningsJson: JSON.stringify(inputs.extraEarnings),
+        extraDeductionsJson: JSON.stringify(inputs.extraDeductions),
+        finesJson: JSON.stringify(inputs.fines),
+        adjustment: inputs.adjustment,
+        note: args.note,
+        ...amounts,
+        updatedBy: loginName,
+        updatedAt: new Date(),
+      };
+      let savedId: number;
+      if (existing) {
+        await db
+          .update(schema.payslips)
+          .set(values)
+          .where(eq(schema.payslips.id, existing.id));
+        savedId = existing.id;
+      } else {
+        const ins = await db
+          .insert(schema.payslips)
+          .values({ ...values, createdBy: loginName })
+          .returning({ id: schema.payslips.id });
+        savedId = ins[0]?.id ?? 0;
+      }
+      const [saved] = await db
+        .select()
+        .from(schema.payslips)
+        .where(eq(schema.payslips.id, savedId))
+        .limit(1);
+      if (!saved) throw new Error("လစာစာရင်း သိမ်းလို့ မရပါ — ပြန်စမ်းပါ");
+      const roleName = user.roleId
+        ? ((await db.select().from(schema.roles).where(eq(schema.roles.id, user.roleId)).limit(1))[0]?.name ?? "")
+        : "";
+      ctx.invalidateQueries();
+      return { ok: true as const, payslip: toPayslipOut(saved, user.name, roleName, false) };
+    },
+  }),
+
+  savePayslipFines: defineAction({
+    description:
+      "Edits ONLY the Fine lines of one draft payslip (Pyae, 2026-12-12 — managers may add fines): each fine needs an amount and a reason, and who entered a new/changed fine is stamped server-side from the verified login (unchanged fines keep their original stamp). Totals recompute from the payslip's stored snapshot and inputs — nothing else on the payslip can change through this action, and a Fine-only login's response keeps every salary amount masked. A PAID payslip is locked. Permission-gated: hrm.fine or hrm.manage (Admin always).",
+    request: z.object({
+      // Either an existing payslip, or userId + period to start that
+      // month's draft payslip with just the fines (a Manager can record
+      // a fine before payroll creates the month's payslips; the draft
+      // snapshots the salary setup server-side and the fine survives
+      // the later payroll edit).
+      payslipId: z.number().int().positive().optional(),
+      userId: z.number().int().positive().optional(),
+      period: hrmPeriod.optional(),
+      fines: z
+        .array(
+          z.object({
+            amount: z.number().int().min(1).max(100000000),
+            reason: z.string().trim().min(1).max(200),
+          }),
+        )
+        .max(20),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), payslip: payslipOut }),
+    async handler(ctx, args) {
+      const perms = await viewerPermissions(ctx, args.viewerAuth);
+      if (!perms.has("hrm.fine") && !perms.has("hrm.manage"))
+        throw new Error(
+          "Fine ထည့်ခွင့် မရှိပါ — hrm.fine permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
+        );
+      const db = ctx.db<typeof schema>();
+      let [row] = args.payslipId
+        ? await db
+            .select()
+            .from(schema.payslips)
+            .where(eq(schema.payslips.id, args.payslipId))
+            .limit(1)
+        : args.userId && args.period
+          ? await db
+              .select()
+              .from(schema.payslips)
+              .where(
+                and(
+                  eq(schema.payslips.userId, args.userId),
+                  eq(schema.payslips.period, args.period),
+                ),
+              )
+              .limit(1)
+          : [];
+      if (!row && args.userId && args.period) {
+        const [emp] = await db
+          .select()
+          .from(schema.staffUsers)
+          .where(eq(schema.staffUsers.id, args.userId))
+          .limit(1);
+        if (!emp) throw new Error("ဝန်ထမ်း မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပြီး စမ်းပါ");
+        const rules = await loadHrmRules(ctx);
+        const snap = snapshotFor(emp, rules);
+        const emptyInputs: PayslipInputs = {
+          presentDays: 0,
+          unpaidLeaveDays: 0,
+          paidLeaveDays: 0,
+          lateMinutes: 0,
+          earlyOutMinutes: 0,
+          timeOtMinutes: 0,
+          dayOtMinutes: 0,
+          targetBonus: 0,
+          extraEarnings: [],
+          extraDeductions: [],
+          fines: [],
+          adjustment: 0,
+        };
+        const loginName0 = await verifiedLoginName(ctx, args.viewerAuth);
+        const ins = await db
+          .insert(schema.payslips)
+          .values({
+            userId: emp.id,
+            period: args.period,
+            ...snap,
+            ...computePayslip(snap, emptyInputs),
+            createdBy: loginName0,
+            updatedBy: loginName0,
+          })
+          .returning({ id: schema.payslips.id });
+        const [created] = await db
+          .select()
+          .from(schema.payslips)
+          .where(eq(schema.payslips.id, ins[0]?.id ?? 0))
+          .limit(1);
+        row = created;
+      }
+      if (!row) throw new Error("လစာစာရင်း မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပြီး စမ်းပါ");
+      if (row.status === "paid")
+        throw new Error("ဒီလစာ ပေးပြီးသားပါ — Fine ပြင်လို့ မရတော့ပါ");
+      const loginName = await verifiedLoginName(ctx, args.viewerAuth);
+      const inputs = inputsOfRow(row);
+      inputs.fines = stampFines(args.fines, inputs.fines, loginName);
+      const amounts = computePayslip(snapshotOfRow(row), inputs);
+      await db
+        .update(schema.payslips)
+        .set({
+          finesJson: JSON.stringify(inputs.fines),
+          ...amounts,
+          updatedBy: loginName,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.payslips.id, row.id));
+      const [saved] = await db
+        .select()
+        .from(schema.payslips)
+        .where(eq(schema.payslips.id, row.id))
+        .limit(1);
+      if (!saved) throw new Error("Fine သိမ်းလို့ မရပါ — ပြန်စမ်းပါ");
+      const [user] = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.id, row.userId))
+        .limit(1);
+      const mask = !perms.has("hrm.manage") && !perms.has("hrm.view_all");
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        payslip: toPayslipOut(saved, user?.name ?? `#${row.userId}`, "", mask),
+      };
+    },
+  }),
+
+  deletePayslip: defineAction({
+    description:
+      "Deletes one DRAFT payslip (a paid payslip must be unmarked first, which also removes its Salary expense). Permission-gated: hrm.manage (Admin always).",
+    request: z.object({
+      payslipId: z.number().int().positive(),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "hrm.manage", "လစာစာရင်း ဖျက်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.payslips)
+        .where(eq(schema.payslips.id, args.payslipId))
+        .limit(1);
+      if (!row) throw new Error("လစာစာရင်း မတွေ့ပါ");
+      if (row.status === "paid")
+        throw new Error("ပေးပြီးသား လစာကို ဖျက်လို့ မရပါ — Paid အရင် ပြန်ဖြုတ်ပါ");
+      await db.delete(schema.payslips).where(eq(schema.payslips.id, row.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  markPayslipPaid: defineAction({
+    description:
+      "Marks one draft payslip PAID (Pyae, 2026-12-12): stamps paid date/method/who from the login and writes ONE Salary expense row for the net pay in the same flow, so payroll lands in the Expense list, Expense Report and P&L automatically. The payslip then locks — edits need unmarkPayslipPaid first (which deletes that expense). Net pay must be above zero. Permission-gated: hrm.manage (Admin always).",
+    request: z.object({
+      payslipId: z.number().int().positive(),
+      method: paymentMethod,
+      paidDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "hrm.manage", "လစာ ပေးခွင့်");
+      await requirePaymentMethod(ctx, args.method);
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.payslips)
+        .where(eq(schema.payslips.id, args.payslipId))
+        .limit(1);
+      if (!row) throw new Error("လစာစာရင်း မတွေ့ပါ");
+      if (row.status === "paid") throw new Error("ဒီလစာ ပေးပြီးသားပါ");
+      if (row.netPay <= 0)
+        throw new Error("Net Pay က 0 အောက် ဖြစ်နေပါတယ် — လစာစာရင်း အရင် ပြန်စစ်ပါ");
+      const [user] = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.id, row.userId))
+        .limit(1);
+      await ensureExpenseCategories(ctx);
+      await db
+        .insert(schema.expenseCategories)
+        .values({ name: "Salary" })
+        .onConflictDoNothing({ target: schema.expenseCategories.name });
+      const ins = await db
+        .insert(schema.expenses)
+        .values({
+          category: "Salary",
+          amount: row.netPay,
+          method: args.method,
+          note: `လစာ ${row.period} — ${user?.name ?? `#${row.userId}`}`,
+          expenseDate: args.paidDate,
+        })
+        .returning({ id: schema.expenses.id });
+      const loginName = await verifiedLoginName(ctx, args.viewerAuth);
+      await db
+        .update(schema.payslips)
+        .set({
+          status: "paid",
+          paidAt: new Date(`${args.paidDate}T12:00:00`),
+          paidMethod: args.method,
+          paidBy: loginName,
+          expenseId: ins[0]?.id ?? null,
+          updatedBy: loginName,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.payslips.id, row.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  unmarkPayslipPaid: defineAction({
+    description:
+      "Unmarks a PAID payslip back to draft (e.g. Target Bonus filled in around the 10th after salary went out): deletes the Salary expense row written at payment so P&L never double-counts, clears the paid stamps, and unlocks editing. Marking paid again writes a fresh expense at the new net pay. Permission-gated: hrm.manage (Admin always).",
+    request: z.object({
+      payslipId: z.number().int().positive(),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(ctx, args.viewerAuth, "hrm.manage", "လစာ Paid ပြန်ဖြုတ်ခွင့်");
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.payslips)
+        .where(eq(schema.payslips.id, args.payslipId))
+        .limit(1);
+      if (!row) throw new Error("လစာစာရင်း မတွေ့ပါ");
+      if (row.status !== "paid") throw new Error("ဒီလစာ Paid မဖြစ်သေးပါ");
+      if (row.expenseId !== null)
+        await db.delete(schema.expenses).where(eq(schema.expenses.id, row.expenseId));
+      const loginName = await verifiedLoginName(ctx, args.viewerAuth);
+      await db
+        .update(schema.payslips)
+        .set({
+          status: "draft",
+          paidAt: null,
+          paidMethod: "",
+          paidBy: "",
+          expenseId: null,
+          updatedBy: loginName,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.payslips.id, row.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
 } satisfies ActionsModule;

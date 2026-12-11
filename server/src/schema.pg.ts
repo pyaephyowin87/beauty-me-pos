@@ -919,11 +919,15 @@ export const salePayments = pgTable("sale_payments", {
 // Activity log for one voucher (Sell Details → Activities): the voucher's
 // creation plus every payment add / edit / delete, each carrying the
 // payment-status transition it caused (due → partial → paid), plus
-// voucher edits ("edited" — updateSale, with the total change in the
-// note). Written by completeSale / voidSale / updateSale / the sale
-// payment actions in the same flow as the change itself — never edited
-// afterwards. `by_whom` is the staff name entered on the form or, for
-// voucher edits, the logged-in user's name.
+// voucher edits ("edited" — updateSale, with the item-level change
+// detail in the note). Written by completeSale / voidSale / updateSale /
+// the sale payment actions in the same flow as the change itself —
+// never edited afterwards. `by_whom` is the verified logged-in user's
+// name. Voucher-edit audit trail (Pyae, 2026-12-11): an "edited" row
+// also carries who ASKED for the edit (လုပ်ခိုင်းသူ — picked from the
+// active staff list, id + name snapshot) and the short reason
+// (အကြောင်းရင်း), both required at edit-save so the notebook record
+// can never be forgotten; other actions leave them empty.
 export const saleActivities = pgTable("sale_activities", {
   id: integer("id").primaryKey().generatedByDefaultAsIdentity(),
   saleId: integer("sale_id")
@@ -944,6 +948,11 @@ export const saleActivities = pgTable("sale_activities", {
     .default("added"),
   byWhom: text("by_whom").notNull().default(""),
   note: text("note").notNull().default(""),
+  // Voucher-edit audit (migration 0035): requested-by staff pick +
+  // reason, required by updateSale; empty on every other action.
+  requestedByUserId: integer("requested_by_user_id"),
+  requestedByName: text("requested_by_name").notNull().default(""),
+  editReason: text("edit_reason").notNull().default(""),
   statusFrom: text("status_from"), // payment status before (due/partial/paid) or null
   statusTo: text("status_to"), // payment status after, or null
   createdAt: timestampMs("created_at")

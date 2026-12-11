@@ -91,6 +91,13 @@ export function EditSaleModal({
     queryKey: ["customers", 2000],
     queryFn: () => api.listCustomers({ limit: 2000, viewerAuth }),
   });
+  // Requested-by (လုပ်ခိုင်းသူ) picker source: active staff, picked
+  // from the list — never typed (Pyae, 2026-12-11 audit trail).
+  const editStaffQuery = useQuery({
+    queryKey: ["voucherEditStaff"],
+    queryFn: () => api.listVoucherEditStaff({ viewerAuth }),
+  });
+  const editStaff = editStaffQuery.data?.staff ?? [];
 
   const sale = detail.data?.sale;
   const location = (sale?.location ?? "retail") as SaleLocation;
@@ -142,6 +149,11 @@ export function EditSaleModal({
   const [sourcePage, setSourcePage] = useState("");
   const [prodQuery, setProdQuery] = useState("");
   const [prodOpen, setProdOpen] = useState(false);
+  // Audit trail (Pyae, 2026-12-11): who asked for this edit + why —
+  // both REQUIRED before save (the server refuses without them too),
+  // so the record is written at edit time, never forgotten.
+  const [requestedByUserId, setRequestedByUserId] = useState<number | "">("");
+  const [editReason, setEditReason] = useState("");
   const [saveError, setSaveError] = useState("");
   const prodInputRef = useRef<HTMLInputElement>(null);
 
@@ -318,6 +330,10 @@ export function EditSaleModal({
             : shippingFee,
         sourceChannel,
         sourcePage: sourceChannel === "messenger" ? sourcePage : "",
+        // trySave blocks until both are filled; the server refuses
+        // a missing/inactive pick or an empty reason as well.
+        requestedByUserId: requestedByUserId === "" ? 0 : requestedByUserId,
+        editReason: editReason.trim(),
         viewerAuth,
       }),
     onSuccess: () => {
@@ -330,6 +346,14 @@ export function EditSaleModal({
 
   const trySave = () => {
     setSaveError("");
+    if (requestedByUserId === "") {
+      setSaveError("လုပ်ခိုင်းသူ ကို ဝန်ထမ်း စာရင်းထဲက ရွေးပေးပါ — မရွေးရင် သိမ်းလို့ မရပါ");
+      return;
+    }
+    if (!editReason.trim()) {
+      setSaveError("အကြောင်းရင်း ရေးပေးပါ — မရေးရင် သိမ်းလို့ မရပါ");
+      return;
+    }
     if (lines.length === 0) {
       setSaveError("ပစ္စည်း အနည်းဆုံး တစ်ခု ပါရပါမယ်");
       return;
@@ -808,6 +832,77 @@ export function EditSaleModal({
                 ပြောင်းသွားရင် Paid / Due က payment မှတ်တမ်းတွေနဲ့
                 အလိုအလျောက် ပြန်ညှိသွားပါမယ်။
               </p>
+            </div>
+
+            {/* Audit trail — required before save (Pyae, 2026-12-11):
+                who asked for this edit (picked from active staff) +
+                the short reason. The system auto-records what changed,
+                when, and who edited (login name); these two are the
+                only parts staff fill, and save is blocked without
+                them (client here, server in updateSale). */}
+            <div className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] p-3">
+              <p className="text-sm font-bold text-[var(--text)]">
+                မှတ်တမ်း — မဖြစ်မနေ ဖြည့်ပါ
+              </p>
+              <p className="mt-0.5 text-xs text-[var(--dim)]">
+                ဘာ ပြင်တယ် · ဘယ်အချိန် · ဘယ်သူ ပြင်တယ် (login နာမည်) ကို
+                system က အလိုအလျောက် မှတ်ပေးပါမယ်။ အောက် ၂ ခုပဲ
+                ဖြည့်ပေးပါ — မဖြည့်ရင် သိမ်းလို့ မရပါ။
+              </p>
+              <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                <div>
+                  <label className={labelCls} htmlFor="edit-requested-by">
+                    လုပ်ခိုင်းသူ *
+                  </label>
+                  <select
+                    id="edit-requested-by"
+                    value={requestedByUserId}
+                    onChange={(e) =>
+                      setRequestedByUserId(
+                        e.target.value === "" ? "" : Number(e.target.value),
+                      )
+                    }
+                    aria-label="လုပ်ခိုင်းသူ ရွေးရန်"
+                    aria-required="true"
+                    className={inputCls}
+                  >
+                    <option value="">— ဝန်ထမ်း ရွေးပါ —</option>
+                    {editStaff.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.name}
+                      </option>
+                    ))}
+                  </select>
+                  {editStaffQuery.isPending && (
+                    <p className="mt-1 text-xs text-[var(--dim)]">ဝန်ထမ်း စာရင်း ဖွင့်နေပါတယ်…</p>
+                  )}
+                  {editStaffQuery.isError && (
+                    <p className="mt-1 text-xs font-semibold text-[var(--danger)]">
+                      ဝန်ထမ်း စာရင်း ဖွင့်လို့ မရပါ — ပြန်စမ်းကြည့်ပါ
+                    </p>
+                  )}
+                  {!editStaffQuery.isPending && !editStaffQuery.isError && editStaff.length === 0 && (
+                    <p className="mt-1 text-xs font-semibold text-[var(--danger)]">
+                      Active ဝန်ထမ်း မရှိသေးပါ — Users မှာ ဝန်ထမ်း အရင် ထည့်ပါ
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="edit-reason">
+                    အကြောင်းရင်း *
+                  </label>
+                  <input
+                    id="edit-reason"
+                    {...FIELDS.updateSale.editReason}
+                    value={editReason}
+                    onChange={(e) => setEditReason(e.target.value)}
+                    placeholder="ဥပမာ customer ဈေး မှားတယ် / item မှားထည့်မိတယ်"
+                    aria-label="အကြောင်းရင်း"
+                    aria-required="true"
+                    className={inputCls}
+                  />
+                </div>
+              </div>
             </div>
 
             {saveError && (

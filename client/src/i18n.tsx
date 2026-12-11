@@ -202,6 +202,7 @@ const STRINGS: Record<string, Entry> = {
   "ropt.supplierCustomer": { my: "Supplier & Customer Report", en: "Supplier & Customer Report" },
   "ropt.expense": { my: "Expense Report", en: "Expense Report" },
   "ropt.activity": { my: "Activity Log", en: "Activity Log" },
+  "ropt.voucherEditHistory": { my: "ဘောင်ချာ ပြင်ဆင်မှု မှတ်တမ်း (Voucher Edit History)", en: "Voucher Edit History" },
   "pnl.totalSales": { my: "Total Sales (ရောင်းအား)", en: "Total Sales" },
   "pnl.closingStock": { my: "Closing stock (By purchase price)", en: "Closing stock (by purchase price)" },
   "pnl.cogs": { my: "COGS (ကုန်ကျစရိတ်)", en: "COGS" },

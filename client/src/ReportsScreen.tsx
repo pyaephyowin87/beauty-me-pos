@@ -33,7 +33,8 @@ type ReportId =
   | "sellPayment"
   | "supplierCustomer"
   | "expense"
-  | "activity";
+  | "activity"
+  | "voucherEditHistory";
 
 /** Each report's own permission key (Pyae, 2026-12-09): the dropdown
  * lists only the reports the logged-in role is ticked for in the
@@ -52,6 +53,10 @@ const REPORT_OPTIONS: { id: ReportId; labelKey: string; permission: string }[] =
   { id: "supplierCustomer", labelKey: "ropt.supplierCustomer", permission: "reports.supplier_customer" },
   { id: "expense", labelKey: "ropt.expense", permission: "reports.expense" },
   { id: "activity", labelKey: "ropt.activity", permission: "reports.activity" },
+  // Voucher Edit History (Pyae, 2026-12-11): view-only, its OWN
+  // toggle — opens with that toggle alone (no reports.view needed)
+  // and never shows the full Activity Log.
+  { id: "voucherEditHistory", labelKey: "ropt.voucherEditHistory", permission: "reports.voucher_edit_history" },
 ];
 
 // Reports that consume the sale-location filter (stock / expiry /
@@ -66,6 +71,7 @@ const LOCATION_REPORTS: ReportId[] = [
   "sellPayment",
   "supplierCustomer",
   "activity",
+  "voucherEditHistory",
 ];
 
 const WEEKDAY_LABELS: Record<number, string> = {
@@ -804,7 +810,17 @@ export function ReportsScreen() {
   // checkboxes). If the selected one is not allowed (e.g. Manager
   // lands here with Profit & Loss preselected), fall back to the
   // first allowed report instead of showing a refused screen.
-  const allowedOptions = REPORT_OPTIONS.filter((o) => can(o.permission));
+  // Every report except Voucher Edit History needs reports.view
+  // (the tab gate the server also enforces) plus its own key;
+  // Voucher Edit History opens on its own toggle alone.
+  const allowedOptions = REPORT_OPTIONS.filter((o) =>
+    o.id === "voucherEditHistory"
+      ? can(o.permission)
+      : can("reports.view") && can(o.permission),
+  );
+  // Activity Log type filter (Pyae, 2026-12-11): all activities, or
+  // voucher edits only.
+  const [activityType, setActivityType] = useState<"all" | "edited">("all");
   const reportId: ReportId | undefined = allowedOptions.some((o) => o.id === selectedId)
     ? selectedId
     : allowedOptions[0]?.id;
@@ -833,6 +849,7 @@ export function ReportsScreen() {
     ].includes(reportId);
   const needStock = reportId !== undefined && ["stock", "expiry"].includes(reportId);
   const needAdj = reportId === "adjustment";
+  const needVoucherHistory = reportId === "voucherEditHistory";
 
   const report = useQuery({
     queryKey: ["report", reportId, range.fromMs, range.toMs, locFilter, isAdmin ? "admin" : "staff"],
@@ -888,6 +905,18 @@ export function ReportsScreen() {
     enabled: needAdj,
   });
 
+  const voucherHistory = useQuery({
+    queryKey: ["voucherEditHistory", range.fromMs, range.toMs, locFilter],
+    queryFn: () =>
+      api.listVoucherEditHistory({
+        fromMs: range.fromMs,
+        toMs: range.toMs,
+        location: locArg,
+        viewerAuth,
+      }),
+    enabled: needVoucherHistory,
+  });
+
   const r = report.data;
   const h = hub.data;
   const s = stock.data;
@@ -941,7 +970,8 @@ export function ReportsScreen() {
     );
   }
 
-  const queryError = report.error ?? hub.error ?? stock.error ?? adjustments.error;
+  const queryError =
+    report.error ?? hub.error ?? stock.error ?? adjustments.error ?? voucherHistory.error;
 
   return (
     <div className="mx-auto max-w-[1800px] px-3 pb-28 pt-3 sm:px-4 lg:px-6 lg:pb-8">
@@ -2143,77 +2173,206 @@ export function ReportsScreen() {
       {/* ---------- Activity Log ---------- */}
       {reportId === "activity" && (
         <>
+          {/* Activity type filter (Pyae, 2026-12-11): all activities,
+              or voucher edits only. */}
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-[var(--dim)]">Activity အမျိုးအစား</span>
+            <div className="flex rounded-lg bg-[var(--surface-alt)] p-0.5" role="group" aria-label="Activity အမျိုးအစား ရွေးရန်">
+              {(
+                [
+                  ["all", "အားလုံး"],
+                  ["edited", "Voucher edit (ဘောင်ချာ ပြင်)"],
+                ] as ["all" | "edited", string][]
+              ).map(([v, label]) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setActivityType(v)}
+                  aria-pressed={activityType === v}
+                  className={`rounded-md px-3.5 py-1.5 text-sm font-semibold ${activityType === v ? "bg-[var(--surface)] text-[var(--text)]" : "text-[var(--dim)]"}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
           {hub.isPending && <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>}
           {h &&
-            (h.activities.length === 0 ? (
-              <EmptyNote text="ဒီကာလမှာ activity မရှိသေးပါ" />
-            ) : (
-              (() => {
-                const rows = h.activities.filter((a) =>
+            (() => {
+              const rows = h.activities.filter(
+                (a) =>
+                  (activityType === "all" || a.action === "edited") &&
                   match(
                     ACTIVITY_LABELS[a.action] ?? a.action,
                     a.voucherNo,
                     a.customerName,
                     a.byWhom,
+                    a.requestedByName,
+                    a.editReason,
                     a.note,
                     fmtDateTime(a.createdAt),
                   ),
-                );
-                if (rows.length === 0) return <EmptyNote text={t("common.noResults")} />;
+              );
+              if (rows.length === 0)
                 return (
-                  <>
-                    <ExportButtons
-                      data={{
-                        label: "Activity Log",
-                        filename: "activity-log",
-                        headers: ["Date", "Action", "Invoice No", "Customer name", "By", "Status Change", "Note"],
-                        rows: rows.map((a) => [
-                          fmtDateTime(a.createdAt),
-                          ACTIVITY_LABELS[a.action] ?? a.action,
-                          a.voucherNo,
-                          a.customerName,
-                          a.byWhom,
-                          a.statusFrom && a.statusTo ? `${a.statusFrom} → ${a.statusTo}` : "",
-                          a.note,
-                        ]),
-                      }}
-                    />
-                    <DataTable ariaLabel="Activity Log" minWidth={980}>
-                      <thead>
-                        <tr>
-                          <Th>Date</Th>
-                          <Th>Action</Th>
-                          <Th>Invoice No</Th>
-                          <Th>Customer name</Th>
-                          <Th>By</Th>
-                          <Th>Status Change</Th>
-                          <Th>Note</Th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {rows.map((a) => (
-                          <tr key={a.id}>
-                            <Td className="whitespace-nowrap text-[13px]">{fmtDateTime(a.createdAt)}</Td>
-                            <Td className="min-w-44 font-semibold">
-                              {ACTIVITY_LABELS[a.action] ?? a.action}
-                            </Td>
-                            <Td className="whitespace-nowrap">{a.voucherNo || "—"}</Td>
-                            <Td className="min-w-36">{a.customerName || "—"}</Td>
-                            <Td className="whitespace-nowrap">{a.byWhom || "—"}</Td>
-                            <Td className="whitespace-nowrap">
-                              {a.statusFrom && a.statusTo
-                                ? `${a.statusFrom} → ${a.statusTo}`
-                                : "—"}
-                            </Td>
-                            <Td className="min-w-40 text-[13px] text-[var(--dim)]">{a.note || "—"}</Td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </DataTable>
-                  </>
+                  <EmptyNote
+                    text={
+                      activityType === "edited"
+                        ? "ဒီကာလမှာ voucher edit မရှိသေးပါ"
+                        : h.activities.length === 0
+                          ? "ဒီကာလမှာ activity မရှိသေးပါ"
+                          : t("common.noResults")
+                    }
+                  />
                 );
-              })()
-            ))}
+              return (
+                <>
+                  <ExportButtons
+                    data={{
+                      label: "Activity Log",
+                      filename: "activity-log",
+                      headers: ["Date", "Action", "Invoice No", "Customer name", "By", "Requested by (လုပ်ခိုင်းသူ)", "Reason (အကြောင်းရင်း)", "Status Change", "Note"],
+                      rows: rows.map((a) => [
+                        fmtDateTime(a.createdAt),
+                        ACTIVITY_LABELS[a.action] ?? a.action,
+                        a.voucherNo,
+                        a.customerName,
+                        a.byWhom,
+                        a.requestedByName,
+                        a.editReason,
+                        a.statusFrom && a.statusTo ? `${a.statusFrom} → ${a.statusTo}` : "",
+                        a.note,
+                      ]),
+                    }}
+                  />
+                  <DataTable ariaLabel="Activity Log" minWidth={1240}>
+                    <thead>
+                      <tr>
+                        <Th>Date</Th>
+                        <Th>Action</Th>
+                        <Th>Invoice No</Th>
+                        <Th>Customer name</Th>
+                        <Th>By</Th>
+                        <Th>လုပ်ခိုင်းသူ</Th>
+                        <Th>အကြောင်းရင်း</Th>
+                        <Th>Status Change</Th>
+                        <Th>Note</Th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {rows.map((a) => (
+                        <tr key={a.id}>
+                          <Td className="whitespace-nowrap text-[13px]">{fmtDateTime(a.createdAt)}</Td>
+                          <Td className="min-w-44 font-semibold">
+                            {ACTIVITY_LABELS[a.action] ?? a.action}
+                          </Td>
+                          <Td className="whitespace-nowrap">{a.voucherNo || "—"}</Td>
+                          <Td className="min-w-36">{a.customerName || "—"}</Td>
+                          <Td className="whitespace-nowrap">{a.byWhom || "—"}</Td>
+                          <Td className="whitespace-nowrap">{a.requestedByName || "—"}</Td>
+                          <Td className="min-w-36 text-[13px]">{a.editReason || "—"}</Td>
+                          <Td className="whitespace-nowrap">
+                            {a.statusFrom && a.statusTo
+                              ? `${a.statusFrom} → ${a.statusTo}`
+                              : "—"}
+                          </Td>
+                          <Td className="min-w-64 whitespace-pre-line break-words text-[13px] text-[var(--dim)]">{a.note || "—"}</Td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </DataTable>
+                </>
+              );
+            })()}
+        </>
+      )}
+
+      {/* ---------- Voucher Edit History (view-only, own toggle) ---------- */}
+      {reportId === "voucherEditHistory" && (
+        <>
+          {voucherHistory.isPending && (
+            <p className="py-10 text-center text-[var(--dim)]">{t("reports.loading")}</p>
+          )}
+          {voucherHistory.data &&
+            (() => {
+              const rows = voucherHistory.data.rows.filter((a) =>
+                match(
+                  a.voucherNo,
+                  a.customerName,
+                  a.editedBy,
+                  a.requestedByName,
+                  a.editReason,
+                  a.detail,
+                  fmtDateTime(a.createdAt),
+                ),
+              );
+              if (rows.length === 0)
+                return (
+                  <EmptyNote
+                    text={
+                      voucherHistory.data.rows.length === 0
+                        ? "ဒီကာလမှာ voucher edit မရှိသေးပါ"
+                        : t("common.noResults")
+                    }
+                  />
+                );
+              return (
+                <>
+                  <ExportButtons
+                    data={{
+                      label: "Voucher Edit History",
+                      filename: "voucher-edit-history",
+                      headers: ["Date", "Invoice No", "Customer name", "Location", "Edited by (ပြင်တဲ့သူ)", "Requested by (လုပ်ခိုင်းသူ)", "Reason (အကြောင်းရင်း)", "Item changes"],
+                      rows: rows.map((a) => [
+                        fmtDateTime(a.createdAt),
+                        a.voucherNo,
+                        a.customerName,
+                        a.location ? locLabel(a.location) : "",
+                        a.editedBy,
+                        a.requestedByName,
+                        a.editReason,
+                        a.detail,
+                      ]),
+                    }}
+                  />
+                  <DataTable ariaLabel="Voucher Edit History" minWidth={1180}>
+                    <thead>
+                      <tr>
+                        <Th>Date</Th>
+                        <Th>Invoice No</Th>
+                        <Th>Customer name</Th>
+                        <Th>ပြင်တဲ့သူ</Th>
+                        <Th>လုပ်ခိုင်းသူ</Th>
+                        <Th>အကြောင်းရင်း</Th>
+                        <Th>Item ပြောင်းလဲမှု အသေးစိတ်</Th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {rows.map((a) => (
+                        <tr key={a.id}>
+                          <Td className="whitespace-nowrap text-[13px]">{fmtDateTime(a.createdAt)}</Td>
+                          <Td className="whitespace-nowrap font-semibold">
+                            {a.voucherNo || "—"}
+                            {a.location && (
+                              <span className="block text-xs font-normal text-[var(--dim)]">
+                                {locLabel(a.location)}
+                              </span>
+                            )}
+                          </Td>
+                          <Td className="min-w-36">{a.customerName || "—"}</Td>
+                          <Td className="whitespace-nowrap">{a.editedBy || "—"}</Td>
+                          <Td className="whitespace-nowrap">{a.requestedByName || "—"}</Td>
+                          <Td className="min-w-40 text-[13px]">{a.editReason || "—"}</Td>
+                          <Td className="min-w-72 whitespace-pre-line break-words text-[13px] text-[var(--dim)]">
+                            {a.detail || "—"}
+                          </Td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </DataTable>
+                </>
+              );
+            })()}
         </>
       )}
     </div>

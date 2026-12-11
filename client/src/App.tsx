@@ -187,7 +187,11 @@ const TAB_ACCESS: Record<Tab, string[] | null> = {
   ],
   // reports.view opens the tab; each report inside has its own
   // reports.* checkbox (the dropdown lists only ticked reports).
-  reports: ["reports.view"],
+  // Voucher Edit History (2026-12-11) is the one exception: its own
+  // toggle alone opens the tab (view-only, that report only) so a
+  // supervisor/editor without reports.view can still review edits —
+  // the full Activity Log stays behind reports.activity.
+  reports: ["reports.view", "reports.voucher_edit_history"],
   contacts: ["customers.view", "suppliers.view"],
   users: ["users.view", "roles.view"],
   settings: ["settings.access"],

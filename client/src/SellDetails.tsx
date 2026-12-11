@@ -574,8 +574,25 @@ export function SellDetailsModal({
                         {a.action === "voided" && (
                           <span className="font-bold text-[var(--danger)]">ဘောင်ချာ ပယ်ဖျက်ပြီး — stock ပြန်ဝင်ပြီး</span>
                         )}
-                        {a.note && <span>· {a.note}</span>}
+                        {a.note && a.action !== "edited" && <span>· {a.note}</span>}
                         </span>
+                        {/* Voucher-edit audit detail (Pyae, 2026-12-11):
+                            item-level changes (multiline), who asked
+                            for the edit, and why. */}
+                        {a.action === "edited" && (
+                          <span className="mt-1 block">
+                            {(a.requestedByName || a.editReason) && (
+                              <span className="block font-semibold text-[var(--text)]">
+                                {a.requestedByName && <>လုပ်ခိုင်းသူ: {a.requestedByName}</>}
+                                {a.requestedByName && a.editReason && " · "}
+                                {a.editReason && <>အကြောင်းရင်း: {a.editReason}</>}
+                              </span>
+                            )}
+                            {a.note && (
+                              <span className="block whitespace-pre-line break-words">{a.note}</span>
+                            )}
+                          </span>
+                        )}
                       </Td>
                     </tr>
                   ))}

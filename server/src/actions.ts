@@ -435,6 +435,14 @@ async function logSaleActivity(
   statusFrom: SalePayStatus | null,
   statusTo: SalePayStatus | null,
   note = "",
+  // Voucher-edit audit trail (Pyae, 2026-12-11): who asked for the
+  // edit + why — only updateSale passes these; every other action
+  // leaves them empty.
+  editAudit?: {
+    requestedByUserId: number;
+    requestedByName: string;
+    editReason: string;
+  },
 ): Promise<void> {
   const db = ctx.db<typeof schema>();
   await db.insert(schema.saleActivities).values({
@@ -442,9 +450,83 @@ async function logSaleActivity(
     action,
     byWhom,
     note,
+    requestedByUserId: editAudit?.requestedByUserId ?? null,
+    requestedByName: editAudit?.requestedByName ?? "",
+    editReason: editAudit?.editReason ?? "",
     statusFrom,
     statusTo,
   });
+}
+
+/** Item-level voucher-edit detail (Pyae, 2026-12-11 — the notebook
+ * replacement): what updateSale changed, line by line — items added /
+ * removed, qty / unit price / item discount old → new, voucher
+ * discount old → new, and the total change. Stored as the "edited"
+ * activity's note (multiline) so Sell Details, the Activity Log and
+ * the Voucher Edit History report all read the same record. */
+type EditDiffLine = {
+  optionId: number;
+  label: string;
+  qty: number;
+  unitPrice: number;
+  lineDiscount: number;
+};
+function voucherEditDetail(
+  oldLines: EditDiffLine[],
+  newLines: EditDiffLine[],
+  oldDiscount: number,
+  newDiscount: number,
+  oldTotal: number,
+  newTotal: number,
+): string {
+  const ksFmt = (n: number) => `${n.toLocaleString("en-US")} Ks`;
+  const merge = (lines: EditDiffLine[]) => {
+    const m = new Map<number, EditDiffLine>();
+    for (const l of lines) {
+      const prev = m.get(l.optionId);
+      if (prev) {
+        prev.qty += l.qty;
+        prev.lineDiscount += l.lineDiscount;
+      } else m.set(l.optionId, { ...l });
+    }
+    return m;
+  };
+  const oldBy = merge(oldLines);
+  const newBy = merge(newLines);
+  const out: string[] = [];
+  for (const [optionId, n] of newBy) {
+    const o = oldBy.get(optionId);
+    if (!o) {
+      out.push(
+        `+ ထည့်: ${n.label} ×${n.qty} @ ${ksFmt(n.unitPrice)}${n.lineDiscount > 0 ? ` (item discount ${ksFmt(n.lineDiscount)})` : ""}`,
+      );
+      continue;
+    }
+    const changes: string[] = [];
+    if (o.qty !== n.qty) changes.push(`အရေအတွက် ${o.qty} → ${n.qty}`);
+    if (o.unitPrice !== n.unitPrice)
+      changes.push(`ဈေး ${ksFmt(o.unitPrice)} → ${ksFmt(n.unitPrice)}`);
+    if (o.lineDiscount !== n.lineDiscount)
+      changes.push(
+        `item discount ${ksFmt(o.lineDiscount)} → ${ksFmt(n.lineDiscount)}`,
+      );
+    if (changes.length > 0) out.push(`~ ပြင်: ${n.label} — ${changes.join(" · ")}`);
+  }
+  for (const [optionId, o] of oldBy) {
+    if (!newBy.has(optionId))
+      out.push(
+        `− ဖြုတ်: ${o.label} ×${o.qty} @ ${ksFmt(o.unitPrice)}${o.lineDiscount > 0 ? ` (item discount ${ksFmt(o.lineDiscount)})` : ""}`,
+      );
+  }
+  if (oldDiscount !== newDiscount)
+    out.push(`Voucher discount: ${ksFmt(oldDiscount)} → ${ksFmt(newDiscount)}`);
+  if (out.length === 0)
+    out.push("Item / ဈေး / discount ပြောင်းလဲမှု မရှိ (အခြား အချက်အလက်ပဲ ပြင်ထားသည်)");
+  const diff = newTotal - oldTotal;
+  out.push(
+    `စုစုပေါင်း: ${ksFmt(oldTotal)} → ${ksFmt(newTotal)}${diff !== 0 ? ` (${diff > 0 ? "+" : "−"}${ksFmt(Math.abs(diff))})` : ""}`,
+  );
+  return out.join("\n");
 }
 
 /** Who rang up a sale: the stored created_by, falling back to the
@@ -649,6 +731,15 @@ const PERMISSION_SECTIONS: {
       { key: "reports.sell_payment", label: "Sell Payment Report ကြည့်ရန်" },
       { key: "reports.supplier_customer", label: "Supplier & Customer Report ကြည့်ရန်" },
       { key: "reports.activity", label: "Activity Log ကြည့်ရန်" },
+      // Voucher Edit History (Pyae, 2026-12-11): its OWN toggle,
+      // default off for every non-Admin role (Admin always holds
+      // every key). View-only: it opens only the voucher-edit
+      // history report — never the full Activity Log above and
+      // never voucher editing itself (sell.edit stays separate).
+      {
+        key: "reports.voucher_edit_history",
+        label: "Voucher edit history ကြည့်ခွင့် (ဘောင်ချာ ပြင်ဆင်မှု မှတ်တမ်း)",
+      },
       { key: "reports.expense", label: "Expense Report ကြည့်ရန်" },
     ],
   },
@@ -7308,9 +7399,104 @@ export const Actions = {
     },
   }),
 
+  listVoucherEditStaff: defineAction({
+    description:
+      "Lists the ACTIVE staff users for the voucher-edit form's requested-by (လုပ်ခိုင်းသူ) dropdown (Pyae, 2026-12-11): id + name only, every location (the person who asked for an edit may be Retail, Wholesale or Admin) — picked, never typed; updateSale re-validates the pick server-side. Permission-gated: sell.edit (the same gate as editing a voucher; setup mode open).",
+    request: z.object({ viewerAuth }),
+    response: z.object({
+      staff: z.array(z.object({ id: z.number(), name: z.string() })),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "sell.edit", "ဘောင်ချာ ပြင်ခွင့်");
+      const staff = await activeStaff(ctx);
+      return { staff: staff.map((u) => ({ id: u.id, name: u.name })) };
+    },
+  }),
+
+  listVoucherEditHistory: defineAction({
+    description:
+      "Voucher Edit History report (ဘောင်ချာ ပြင်ဆင်မှု မှတ်တမ်း, Pyae 2026-12-11): ONLY the voucher-edit activities in the period, newest first — voucher no, customer, location, date/time, who edited (verified login name), who asked for the edit (လုပ်ခိုင်းသူ), the reason (အကြောင်းရင်း) and the item-level change detail. View-only and separately permission-gated: the login must hold reports.voucher_edit_history (its own Roles toggle, default off for every non-Admin role; Admin always holds it) — reports.view is NOT required, so the toggle alone opens this report, and it grants neither the full Activity Log (reports.activity) nor voucher editing (sell.edit). Toggle-holders see ALL voucher edits, so a supervisor can review the editor's work.",
+    request: z.object({
+      fromMs: z.number().int().min(0),
+      toMs: z.number().int().min(0),
+      location: saleLocation.optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      rows: z.array(
+        z.object({
+          id: z.number(),
+          saleId: z.number(),
+          voucherNo: z.string(),
+          customerName: z.string(),
+          location: z.string(),
+          editedBy: z.string(),
+          requestedByName: z.string(),
+          editReason: z.string(),
+          detail: z.string(),
+          statusFrom: z.string().nullable(),
+          statusTo: z.string().nullable(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "reports.voucher_edit_history",
+        "Voucher edit history ကြည့်ခွင့်",
+      );
+      const db = ctx.db<typeof schema>();
+      const actRows = await db
+        .select()
+        .from(schema.saleActivities)
+        .where(
+          and(
+            eq(schema.saleActivities.action, "edited"),
+            gte(schema.saleActivities.createdAt, new Date(args.fromMs)),
+            lt(schema.saleActivities.createdAt, new Date(args.toMs)),
+          ),
+        )
+        .orderBy(desc(schema.saleActivities.id))
+        .limit(500);
+      const saleIds = [...new Set(actRows.map((a) => a.saleId))];
+      const saleById = new Map<number, typeof schema.sales.$inferSelect>();
+      if (saleIds.length > 0) {
+        const ss = await db
+          .select()
+          .from(schema.sales)
+          .where(inArray(schema.sales.id, saleIds));
+        for (const sale of ss) saleById.set(sale.id, sale);
+      }
+      return {
+        rows: actRows
+          .filter((a) => {
+            if (!args.location) return true;
+            const sale = saleById.get(a.saleId);
+            return sale ? sale.location === args.location : false;
+          })
+          .map((a) => ({
+            id: a.id,
+            saleId: a.saleId,
+            voucherNo: saleById.get(a.saleId)?.voucherNo ?? "",
+            customerName: saleById.get(a.saleId)?.customerName ?? "",
+            location: saleById.get(a.saleId)?.location ?? "",
+            editedBy: a.byWhom,
+            requestedByName: a.requestedByName,
+            editReason: a.editReason,
+            detail: a.note,
+            statusFrom: a.statusFrom,
+            statusTo: a.statusTo,
+            createdAt: a.createdAt.toISOString(),
+          })),
+      };
+    },
+  }),
+
   updateSale: defineAction({
     description:
-      "Edits a completed voucher (the Edit action in the Sales list / Sell Details): replaces its lines (products, qty, per-voucher unit price, item discount), customer, the voucher's Facebook name snapshot (customerFacebookName — omitted keeps the snapshot, or re-snapshots from the newly picked customer; clearing the customer to Walk-In clears it; a non-empty value also fills the customer record when it has none), voucher discount, sell note, staff note, Shipping Details and delivery fee (ပို့ခ, never part of the total; omitted shipping fields keep the voucher's current values; Source channel + Messenger Page (omitted keeps the voucher's current Source, so a legacy voucher stays unset unless staff picks one); clearing the customer attaches the voucher to the shared Walk-In customer). The original stock deductions are restored to their exact batches first, then the new lines are re-deducted FIFO at the SAME sale location, and totals / COGS / profit are recomputed from the real batch costs. Permission-gated: the login in viewerAuth must hold the sell.edit permission (the Admin role always does). Voided vouchers cannot be edited. Payments are never touched — the counter payment and every recorded sale payment stay exactly as they are, so Paid / Due / payment status simply follow the new total against the same recorded payments. Discount type/value (voucher + per line) are stored as display metadata exactly as entered; sending an empty type keeps a legacy voucher's legacy discount display.",
+      "Edits a completed voucher (the Edit action in the Sales list / Sell Details): replaces its lines (products, qty, per-voucher unit price, item discount), customer, the voucher's Facebook name snapshot (customerFacebookName — omitted keeps the snapshot, or re-snapshots from the newly picked customer; clearing the customer to Walk-In clears it; a non-empty value also fills the customer record when it has none), voucher discount, sell note, staff note, Shipping Details and delivery fee (ပို့ခ, never part of the total; omitted shipping fields keep the voucher's current values; Source channel + Messenger Page (omitted keeps the voucher's current Source, so a legacy voucher stays unset unless staff picks one); clearing the customer attaches the voucher to the shared Walk-In customer). The original stock deductions are restored to their exact batches first, then the new lines are re-deducted FIFO at the SAME sale location, and totals / COGS / profit are recomputed from the real batch costs. Permission-gated: the login in viewerAuth must hold the sell.edit permission (the Admin role always does). Voided vouchers cannot be edited. Payments are never touched — the counter payment and every recorded sale payment stay exactly as they are, so Paid / Due / payment status simply follow the new total against the same recorded payments. Discount type/value (voucher + per line) are stored as display metadata exactly as entered; sending an empty type keeps a legacy voucher's legacy discount display. Audit trail (2026-12-11): requestedByUserId (who asked for the edit, picked from active staff) and editReason are REQUIRED — the save is refused without either — and every edit auto-writes an 'edited' activity carrying the item-level changes (added/removed, qty/price/discount old → new, total change), the editor (verified login name), the requested-by name snapshot and the reason.",
     privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       saleId: z.number().int().positive(),
@@ -7358,6 +7544,14 @@ export const Actions = {
       // Staff cleared the customer field in voucher edit → the voucher
       // goes to the shared Walk-In customer (never customerless).
       clearCustomer: z.boolean().default(false),
+      // Voucher-edit audit trail (Pyae, 2026-12-11) — REQUIRED, no
+      // defaults: who asked for this edit (လုပ်ခိုင်းသူ, a staff user
+      // id picked from the active staff list, re-validated below)
+      // and the short reason (အကြောင်းရင်း). Missing either one
+      // refuses the save here AND in the edit form, so the record
+      // is written at edit time and can never be forgotten.
+      requestedByUserId: z.number().int().positive(),
+      editReason: z.string().trim().min(1).max(500),
       viewerAuth,
     }),
     response: z.object({
@@ -7380,6 +7574,19 @@ export const Actions = {
       if (!sale) throw new Error("ဘောင်ချာ မတွေ့ပါ");
       if (sale.status !== "completed")
         throw new Error("ပယ်ဖျက်ပြီးသား ဘောင်ချာကို ပြင်လို့ မရပါ");
+
+      // Audit trail gate (Pyae, 2026-12-11): the requested-by pick
+      // must be a current ACTIVE staff member (any location — the
+      // person who asked may be Retail, Wholesale or Admin); the
+      // reason's non-empty check is in the request schema. Both are
+      // refused here before anything is written.
+      const requestedBy = (await activeStaff(ctx)).find(
+        (u) => u.id === args.requestedByUserId,
+      );
+      if (!requestedBy)
+        throw new Error(
+          "လုပ်ခိုင်းသူ ကို ဝန်ထမ်း စာရင်းထဲက ရွေးပေးပါ — ရွေးထားတဲ့သူက active ဝန်ထမ်း မဟုတ်ပါ၊ စာရင်းထဲက ပြန်ရွေးပေးပါ",
+        );
 
       // The original deductions, per batch — they are restored before the
       // new lines are planned, so the new plan can use them again.
@@ -7700,15 +7907,51 @@ export const Actions = {
       );
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
+      // Audit trail (Pyae, 2026-12-11): the item-level detail is
+      // computed from the OLD lines (captured before the replace)
+      // vs the new merged lines, and stored with the editor
+      // (verified login name), the requested-by pick and the reason.
       await logSaleActivity(
         ctx,
         sale.id,
         "edited",
-        // Editor = verified login name (Pyae, 2026-12-11).
         await verifiedLoginName(ctx, args.viewerAuth),
         statusFrom,
         salePayStatus(total, paidBefore),
-        `Total ${sale.total.toLocaleString("en-US")} Ks → ${total.toLocaleString("en-US")} Ks`,
+        voucherEditDetail(
+          oldItems.map((it) => ({
+            optionId: it.optionId,
+            label: it.optionName
+              ? `${it.productName} — ${it.optionName}`
+              : it.productName,
+            qty: it.qty,
+            unitPrice: it.unitPrice,
+            lineDiscount: it.lineDiscount,
+          })),
+          lines.map((l) => {
+            const info = optionInfo.get(l.optionId);
+            return {
+              optionId: l.optionId,
+              label: info
+                ? info.optionName
+                  ? `${info.productName} — ${info.optionName}`
+                  : info.productName
+                : `Option ${l.optionId}`,
+              qty: l.qty,
+              unitPrice: l.unitPrice,
+              lineDiscount: l.lineDiscount,
+            };
+          }),
+          sale.discount,
+          args.discount,
+          sale.total,
+          total,
+        ),
+        {
+          requestedByUserId: requestedBy.id,
+          requestedByName: requestedBy.name,
+          editReason: args.editReason,
+        },
       );
       // Website sync: Retail deductions were restored + re-deducted.
       if (sale.location === "retail")
@@ -8066,6 +8309,9 @@ export const Actions = {
           action: z.string(),
           byWhom: z.string(),
           note: z.string(),
+          // Voucher-edit audit (2026-12-11): set on "edited" rows.
+          requestedByName: z.string(),
+          editReason: z.string(),
           statusFrom: z.string().nullable(),
           statusTo: z.string().nullable(),
           createdAt: z.string(),
@@ -8123,6 +8369,8 @@ export const Actions = {
         action: a.action,
         byWhom: a.byWhom,
         note: a.note,
+        requestedByName: a.requestedByName,
+        editReason: a.editReason,
         statusFrom: a.statusFrom,
         statusTo: a.statusTo,
         createdAt: a.createdAt.toISOString(),
@@ -8136,6 +8384,8 @@ export const Actions = {
           action: "added",
           byWhom: "",
           note: "",
+          requestedByName: "",
+          editReason: "",
           statusFrom: null,
           statusTo: s.paymentMethod === "credit" ? "due" : "paid",
           createdAt: s.createdAt.toISOString(),
@@ -10077,6 +10327,8 @@ export const Actions = {
           action: z.string(),
           byWhom: z.string(),
           note: z.string(),
+          requestedByName: z.string(),
+          editReason: z.string(),
           statusFrom: z.string().nullable(),
           statusTo: z.string().nullable(),
           createdAt: z.string(),
@@ -10441,6 +10693,8 @@ export const Actions = {
           action: a.action,
           byWhom: a.byWhom,
           note: a.note,
+          requestedByName: a.requestedByName,
+          editReason: a.editReason,
           statusFrom: a.statusFrom,
           statusTo: a.statusTo,
           createdAt: a.createdAt.toISOString(),
@@ -11662,7 +11916,13 @@ export const Actions = {
           id: r.id,
           name: r.name,
           description: r.description,
-          permissions: parsePermissions(r.permissions),
+          // Admin always holds every key (incl. keys added after the
+          // role was seeded, e.g. reports.voucher_edit_history) —
+          // report it that way so the Roles editor shows them ticked.
+          permissions:
+            r.name === BUILTIN_ADMIN_NAME
+              ? [...ALL_PERMISSION_KEYS]
+              : parsePermissions(r.permissions),
           userCount: countByRole.get(r.id) ?? 0,
           isBuiltinAdmin: r.name === BUILTIN_ADMIN_NAME,
           createdAt: r.createdAt.toISOString(),

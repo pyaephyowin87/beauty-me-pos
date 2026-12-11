@@ -12,7 +12,7 @@ loadDraft,
 loadSaleLocation,
 normalizePhone,
 num,
-priceAtLoc,
+sellingPrice,
 saveDraft,
 saveSaleLocation,
 stockAtLoc,
@@ -381,7 +381,7 @@ export function SellScreen() {
   function addToCart(f: FlatOption) {
     const stock = stockAtLoc(f.option, location);
     if (stock <= 0) return;
-    const price = priceAtLoc(f.option, location);
+    const price = sellingPrice(f.option);
     setCart((prev) => {
       const existing = prev.find((l) => l.optionId === f.option.id);
       if (existing) {
@@ -1780,7 +1780,7 @@ function SellPicker({
                           out ? "font-semibold text-[var(--danger)]" : "text-[var(--dim)]"
                         }`}
                       >
-                        Price: {num(priceAtLoc(f.option, location))} - {num(stock)}
+                        Price: {num(sellingPrice(f.option))} - {num(stock)}
                         Pc(s){out ? " · ကုန်ပြီ" : ""}
                       </span>
                     </button>

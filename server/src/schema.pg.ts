@@ -86,8 +86,9 @@
 // kind is "sale" and only deducts batches in that same location. Stock
 // moves between locations with transfers (FIFO out of the source, new
 // batches in the destination keeping cost + expiry). Options carry a
-// retail price and an optional wholesale price (0 = fall back to the
-// retail price). Location columns are plain text codes validated
+// ONE retail price (Pyae, 2026-12-11: no wholesale price — wholesale
+// sales discount off retail; the legacy wholesale_price column below
+// is kept only so old rows keep loading and is never read or written). Location columns are plain text codes validated
 // against the registry in the actions — the STOCK_LOCATIONS /
 // SALE_LOCATIONS constants below are only the never-deactivatable
 // built-ins (the seed set also carries mlm_warehouse).
@@ -194,7 +195,7 @@ export const productOptions = pgTable("product_options", {
   sku: text("sku").notNull().default(""),
   barcode: text("barcode").notNull().default(""),
   price: integer("price").notNull().default(0), // MMK retail selling price
-  wholesalePrice: integer("wholesale_price").notNull().default(0), // 0 = use retail price
+  wholesalePrice: integer("wholesale_price").notNull().default(0), // LEGACY, unused since 2026-12-11 — never read/written
   // Weight of ONE unit in kg (Pyae, 2026-12-03): transfer shipping is
   // allocated into item cost BY WEIGHT, so each option needs its unit
   // weight. 0 = not entered yet (the transfer form asks for it inline

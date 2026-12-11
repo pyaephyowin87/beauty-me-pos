@@ -23,7 +23,6 @@ type OptionDraft = {
   sku: string;
   barcode: string;
   price: number | "";
-  wholesalePrice: number | "";
   // Unit weight in kg — transfer shipping is allocated into item cost
   // by weight, so every option needs one (0/blank = not entered yet).
   weightKg: number | "";
@@ -54,7 +53,7 @@ const emptyDraft = (): Draft => ({
   lowStockThreshold: 5,
   active: true,
   paused: false,
-  options: [{ name: "", sku: "", barcode: "", price: "", wholesalePrice: "", weightKg: "" }],
+  options: [{ name: "", sku: "", barcode: "", price: "", weightKg: "" }],
 });
 
 function toDraft(p: Product): Draft {
@@ -74,7 +73,6 @@ function toDraft(p: Product): Draft {
       sku: o.sku,
       barcode: o.barcode,
       price: o.price,
-      wholesalePrice: o.wholesalePrice || "",
       weightKg: o.weightKg || "",
     })),
   };
@@ -82,9 +80,10 @@ function toDraft(p: Product): Draft {
 
 // ---------- Excel / CSV bulk import ----------
 //
-// Columns (header row, case-insensitive; extra columns are ignored):
-//   name*, brand, category, option, sku, barcode, price*, wholesale_price,
-//   description
+// Columns (header row, case-insensitive; extra columns are ignored —
+// an old template's wholesale_price column included, Pyae 2026-12-11:
+// there is no wholesale price, only the one retail price):
+//   name*, brand, category, option, sku, barcode, price*, description
 // Rows sharing a product name become options of ONE product.
 // ALL-OR-NOTHING (Pyae's rule): if ANY row is flagged — name missing,
 // price missing/invalid, SKU repeated inside the file, or SKU already in
@@ -102,7 +101,6 @@ type ImportRow = {
   sku: string;
   barcode: string;
   price: number | null;
-  wholesalePrice: number;
   description: string;
   error: string | null;
 };
@@ -116,10 +114,10 @@ type ImportResult = {
 // staff copying the template fill both columns with the real barcode
 // number instead of inventing a code.
 const TEMPLATE_CSV = [
-  "name,brand,category,option,sku,barcode,price,wholesale_price,description",
-  'Anua Heartleaf 77 Soothing Toner 250ml,Anua,Toner,,8809640731433,8809640731433,45000,39000,"Soothing toner with 77% heartleaf extract — for sensitive skin"',
-  "Kundal Honey & Macadamia Shampoo 500ml,Kundal,Shampoo,White Musk,8809560230011,8809560230011,32000,27000,Nature shampoo with honey and macadamia",
-  "Kundal Honey & Macadamia Shampoo 500ml,Kundal,Shampoo,Cherry Blossom,8809560230028,8809560230028,32000,27000,Nature shampoo with honey and macadamia",
+  "name,brand,category,option,sku,barcode,price,description",
+  'Anua Heartleaf 77 Soothing Toner 250ml,Anua,Toner,,8809640731433,8809640731433,45000,"Soothing toner with 77% heartleaf extract — for sensitive skin"',
+  "Kundal Honey & Macadamia Shampoo 500ml,Kundal,Shampoo,White Musk,8809560230011,8809560230011,32000,Nature shampoo with honey and macadamia",
+  "Kundal Honey & Macadamia Shampoo 500ml,Kundal,Shampoo,Cherry Blossom,8809560230028,8809560230028,32000,Nature shampoo with honey and macadamia",
 ].join("\n");
 
 const COLUMN_ALIASES: Record<string, string[]> = {
@@ -130,7 +128,6 @@ const COLUMN_ALIASES: Record<string, string[]> = {
   sku: ["sku"],
   barcode: ["barcode"],
   price: ["price", "retail", "retail price"],
-  wholesalePrice: ["wholesale", "wholesale price", "wholesaleprice"],
   description: ["description", "desc"],
 };
 
@@ -227,7 +224,6 @@ function buildImportRows(grid: unknown[][], catalogProducts: Product[]): ImportR
     const name = cellText(get(cells, "name"));
     const sku = cellText(get(cells, "sku"));
     const priceRaw = parseMoney(get(cells, "price"));
-    const wholesaleRaw = parseMoney(get(cells, "wholesalePrice"));
     const price =
       priceRaw === null ? null : Math.round(priceRaw);
     let error: string | null = null;
@@ -257,7 +253,6 @@ function buildImportRows(grid: unknown[][], catalogProducts: Product[]): ImportR
       sku,
       barcode: cellText(get(cells, "barcode")),
       price,
-      wholesalePrice: wholesaleRaw === null || wholesaleRaw < 0 ? 0 : Math.round(wholesaleRaw),
       description: cellText(get(cells, "description")),
       error,
     });
@@ -270,9 +265,10 @@ function buildImportRows(grid: unknown[][], catalogProducts: Product[]): ImportR
 // Separate mode from the product import above: the export lists every
 // option of one brand (or all brands) with its SKU, an option_id (so
 // options without a SKU can still be matched), name/option for reading,
-// and the current retail + wholesale prices. Pyae edits ONLY the price
-// columns in Excel and re-imports; SKU is the key — rows are matched by
-// option_id, then SKU, and only the two prices change.
+// and the current retail price (the ONE price — an old sheet's
+// wholesale_price column is ignored like any extra column). Pyae edits
+// ONLY the price column in Excel and re-imports; SKU is the key — rows
+// are matched by option_id, then SKU, and only that price changes.
 // ALL-OR-NOTHING, NO SKIPPING (Pyae's final rule, same as the product
 // import): if ANY row has an unknown SKU (not in the catalog) or a
 // duplicate SKU in the file, the WHOLE file is refused — no price
@@ -287,8 +283,6 @@ type PriceRow = {
   label: string; // "Product — Option" from the catalog match (or the file)
   oldPrice: number | null;
   newPrice: number | null;
-  oldWholesalePrice: number | null;
-  newWholesalePrice: number | null; // null = cell blank → keep current
   status: "changed" | "unchanged" | "error";
   error: string | null;
 };
@@ -301,8 +295,6 @@ type PriceResult = {
     name: string;
     oldPrice: number;
     newPrice: number;
-    oldWholesalePrice: number;
-    newWholesalePrice: number;
   }[];
 };
 
@@ -317,7 +309,7 @@ function csvEscape(v: string | number): string {
 }
 
 function buildPriceExportCsv(products: Product[], brand: string): string {
-  const lines = ["sku,option_id,name,brand,option,price,wholesale_price"];
+  const lines = ["sku,option_id,name,brand,option,price"];
   for (const p of products) {
     if (brand && p.brand !== brand) continue;
     for (const o of p.options) {
@@ -329,7 +321,6 @@ function buildPriceExportCsv(products: Product[], brand: string): string {
           csvEscape(p.brand),
           csvEscape(o.name),
           o.price,
-          o.wholesalePrice,
         ].join(","),
       );
     }
@@ -377,9 +368,6 @@ function buildPriceRows(grid: unknown[][], catalogProducts: Product[]): PriceRow
     const fileOption = cellText(get(cells, "option"));
     const newPriceRaw = parseMoney(get(cells, "price"));
     const newPrice = newPriceRaw === null ? null : Math.round(newPriceRaw);
-    const wsText = cellText(get(cells, "wholesalePrice"));
-    const wsRaw = wsText === "" ? null : parseMoney(wsText);
-    const newWholesalePrice = wsRaw === null ? null : Math.round(wsRaw);
 
     const match =
       (optionId !== null ? byId.get(optionId) : undefined) ??
@@ -393,8 +381,6 @@ function buildPriceRows(grid: unknown[][], catalogProducts: Product[]): PriceRow
         label: fileOption ? `${fileName} — ${fileOption}` : fileName || "—",
         oldPrice: null,
         newPrice,
-        oldWholesalePrice: null,
-        newWholesalePrice,
         status: "error",
         error: sku
           ? "SKU မတွေ့ပါ — catalog မှာ မရှိတဲ့ SKU ပါ"
@@ -413,8 +399,6 @@ function buildPriceRows(grid: unknown[][], catalogProducts: Product[]): PriceRow
       seenOptionIds.set(option.id, rowNo);
       if (newPrice === null || newPrice < 0) {
         error = "ရောင်းဈေး မပါပါ / မမှန်ပါ";
-      } else if (wsText !== "" && (newWholesalePrice === null || newWholesalePrice < 0)) {
-        error = "Wholesale ဈေး မမှန်ပါ";
       }
     }
     if (error) {
@@ -425,15 +409,12 @@ function buildPriceRows(grid: unknown[][], catalogProducts: Product[]): PriceRow
         label,
         oldPrice: option.price,
         newPrice,
-        oldWholesalePrice: option.wholesalePrice,
-        newWholesalePrice,
         status: "error",
         error,
       });
       continue;
     }
-    const effWholesale = newWholesalePrice ?? option.wholesalePrice;
-    const changed = newPrice !== option.price || effWholesale !== option.wholesalePrice;
+    const changed = newPrice !== option.price;
     out.push({
       rowNo,
       sku: option.sku,
@@ -441,8 +422,6 @@ function buildPriceRows(grid: unknown[][], catalogProducts: Product[]): PriceRow
       label,
       oldPrice: option.price,
       newPrice,
-      oldWholesalePrice: option.wholesalePrice,
-      newWholesalePrice: effWholesale,
       status: changed ? "changed" : "unchanged",
       error: null,
     });
@@ -676,7 +655,6 @@ export function ProductsScreen({
           sku: o.sku.trim(),
           barcode: o.barcode.trim(),
           price: Number(o.price) || 0,
-          wholesalePrice: Number(o.wholesalePrice) || 0,
           weightKg: Number(o.weightKg) || 0,
         })),
         viewerAuth,
@@ -803,7 +781,6 @@ export function ProductsScreen({
           sku: r.sku,
           barcode: r.barcode,
           price: r.price ?? 0,
-          wholesalePrice: r.wholesalePrice,
           description: r.description,
         })),
         viewerAuth,
@@ -922,7 +899,6 @@ export function ProductsScreen({
           sku: r.sku,
           optionId: r.optionId ?? undefined,
           price: r.newPrice ?? 0,
-          wholesalePrice: r.newWholesalePrice ?? 0,
         })),
         viewerAuth,
       }),
@@ -1117,12 +1093,13 @@ export function ProductsScreen({
 
       {/* Products list — table like Stock (Pyae, 2026-12-09): ONE row
           per product option — Action (Edit), photo thumb + name,
-          SKU/barcode, brand, category, Retail price, Wholesale price,
+          SKU/barcode, brand, category, Retail price (the one price —
+          no wholesale price, Pyae 2026-12-11),
           total stock (view-only; per-location detail lives in Stock),
           nearest expiry (Pyae, 2026-12-11 — same badge cell as Stock,
           right after Total Stock, so expiry is glanceable here too).
           Admin logins also get a ဝယ်ဈေး (နောက်ဆုံး) column after
-          Wholesale Price (Pyae, 2026-12-11 — Admin could not see
+          Retail Price (Pyae, 2026-12-11 — Admin could not see
           cost here at all): the latest batch's cost, server-filled
           only for Admin, so the column simply does not exist for
           Manager / Cashier / photo-only logins (export included).
@@ -1155,7 +1132,6 @@ export function ProductsScreen({
                 "Brand",
                 "Category",
                 "Retail Price",
-                "Wholesale Price",
                 ...(showCost ? ["Purchase Price (Last Cost)"] : []),
                 "Total Stock",
                 "Expiry",
@@ -1170,7 +1146,6 @@ export function ProductsScreen({
                   p.brand,
                   p.category,
                   o.price,
-                  o.wholesalePrice,
                   ...(showCost ? [o.lastCost ?? ""] : []),
                   o.stock,
                   o.nextExpiry ? fmtDate(o.nextExpiry) : "",
@@ -1180,7 +1155,7 @@ export function ProductsScreen({
             }}
           />
           )}
-          <DataTable ariaLabel="Products" minWidth={showCost ? 1240 : 1100}>
+          <DataTable ariaLabel="Products" minWidth={showCost ? 1100 : 980}>
             <thead>
               <tr>
                 <Th>Action</Th>
@@ -1189,7 +1164,6 @@ export function ProductsScreen({
                 <Th>Brand</Th>
                 <Th>Category</Th>
                 <Th numeric>Retail Price</Th>
-                <Th numeric>Wholesale Price</Th>
                 {showCost && <Th numeric>ဝယ်ဈေး (နောက်ဆုံး)</Th>}
                 <Th numeric>Total Stock</Th>
                 <Th>Expiry</Th>
@@ -1271,7 +1245,6 @@ export function ProductsScreen({
                     <Td className="whitespace-nowrap">{p.brand || "—"}</Td>
                     <Td className="whitespace-nowrap">{p.category || "—"}</Td>
                     <Td numeric className="font-semibold">{ks(o.price)}</Td>
-                    <Td numeric>{o.wholesalePrice > 0 ? ks(o.wholesalePrice) : "—"}</Td>
                     {showCost && (
                       <Td numeric>{o.lastCost !== null ? ks(o.lastCost) : "—"}</Td>
                     )}
@@ -1522,12 +1495,11 @@ export function ProductsScreen({
                       <p className="text-[13px] text-[var(--dim)]">
                         Shade / အမျိုးအစား မရှိရင် option တစ်ခုပဲ ထားပါ — SKU နဲ့ barcode က stock control အတွက်ပါ။
                       </p>
-                      <DataTable ariaLabel="Product options" minWidth={980}>
+                      <DataTable ariaLabel="Product options" minWidth={840}>
                         <thead>
                           <tr>
                             <Th>Option နာမည်</Th>
                             <Th numeric>Retail ဈေး Ks *</Th>
-                            <Th numeric>Wholesale ဈေး</Th>
                             <Th numeric>အလေးချိန် kg (၁ ခု)</Th>
                             <Th>SKU</Th>
                             <Th>Barcode</Th>
@@ -1542,9 +1514,6 @@ export function ProductsScreen({
                             </Td>
                             <Td numeric>
                               <input {...FIELDS.saveProduct.options.price} value={o.price} type="number" inputMode="numeric" onChange={(e) => setDraft({ ...draft, options: draft.options.map((x, xi) => xi === i ? { ...x, price: e.target.value === "" ? "" : Number(e.target.value) } : x) })} placeholder="Retail ဈေး Ks *" aria-label={`Option ${i + 1} Retail ရောင်းဈေး`} className="w-32 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-right text-sm font-bold tabular-nums text-[var(--text)]" />
-                            </Td>
-                            <Td numeric>
-                              <input {...FIELDS.saveProduct.options.wholesalePrice} value={o.wholesalePrice} type="number" inputMode="numeric" onChange={(e) => setDraft({ ...draft, options: draft.options.map((x, xi) => xi === i ? { ...x, wholesalePrice: e.target.value === "" ? "" : Number(e.target.value) } : x) })} placeholder="Wholesale ဈေး (မရှိရင် Retail ဈေး)" aria-label={`Option ${i + 1} Wholesale ရောင်းဈေး`} className="w-36 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-right text-sm tabular-nums text-[var(--text)]" />
                             </Td>
                             <Td numeric>
                               <input {...FIELDS.saveProduct.options.weightKg} value={o.weightKg} type="number" inputMode="decimal" step="0.01" onChange={(e) => setDraft({ ...draft, options: draft.options.map((x, xi) => xi === i ? { ...x, weightKg: e.target.value === "" ? "" : Number(e.target.value) } : x) })} placeholder="အလေးချိန် kg (၁ ခု) — ပို့ခ ခွဲဖို့" aria-label={`Option ${i + 1} အလေးချိန် kg`} className="w-32 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-right text-sm tabular-nums text-[var(--text)]" />
@@ -1571,7 +1540,7 @@ export function ProductsScreen({
                             ...draft,
                             options: [
                               ...draft.options,
-                              { name: "", sku: "", barcode: "", price: "", wholesalePrice: "", weightKg: "" },
+                              { name: "", sku: "", barcode: "", price: "", weightKg: "" },
                             ],
                           })
                         }
@@ -1725,7 +1694,7 @@ export function ProductsScreen({
               </h2>
               <p className="mt-0.5 text-[13px] text-[var(--dim)]">
                 Column တွေ — name*, brand, category, option, sku, barcode, price*,
-                wholesale_price, description။ နာမည်တူတဲ့ အတန်းတွေက ပစ္စည်းတစ်ခုရဲ့
+                description။ နာမည်တူတဲ့ အတန်းတွေက ပစ္စည်းတစ်ခုရဲ့
                 option တွေ ဖြစ်သွားပါမယ်။ Stock အရေအတွက် မပါပါ — stock ကို Purchase
                 ကနေ သွင်းရပါမယ်။ <span className="font-semibold text-[var(--text)]">စည်းမျဉ်း — SKU တစ်ခုခု ထပ်နေရင် (ဖိုင်ထဲမှာ ဖြစ်ဖြစ်၊ ရှိပြီးသားနဲ့ ဖြစ်ဖြစ်) ဖိုင်တစ်ခုလုံး မထည့်ပါ၊ တစ်ခုမှ မဝင်ပါ။</span>
               </p>
@@ -1806,8 +1775,8 @@ export function ProductsScreen({
                       အမှား မရှိပါ — အတန်းအားလုံး တစ်ခါတည်း ဝင်ပါမယ်။
                     </p>
                   )}
-                  <DataTable ariaLabel="Import preview" minWidth={760}>
-                    <thead><tr><Th numeric>အတန်း</Th><Th>Product</Th><Th>Option</Th><Th>SKU</Th><Th>Barcode</Th><Th numeric>ဈေး</Th><Th numeric>Wholesale</Th><Th>အမှား</Th></tr></thead>
+                  <DataTable ariaLabel="Import preview" minWidth={660}>
+                    <thead><tr><Th numeric>အတန်း</Th><Th>Product</Th><Th>Option</Th><Th>SKU</Th><Th>Barcode</Th><Th numeric>ဈေး</Th><Th>အမှား</Th></tr></thead>
                     <tbody>
                     {importRows.map((r) => (
                       <tr key={r.rowNo}>
@@ -1817,7 +1786,6 @@ export function ProductsScreen({
                         <Td className="whitespace-nowrap">{r.sku || "—"}</Td>
                         <Td className="whitespace-nowrap">{r.barcode || "—"}</Td>
                         <Td numeric>{r.price !== null ? ks(r.price) : "ဈေး မပါ"}</Td>
-                        <Td numeric>{r.wholesalePrice > 0 ? ks(r.wholesalePrice) : "—"}</Td>
                         <Td className="min-w-40 font-semibold text-[var(--danger)]">{r.error || "—"}</Td>
                       </tr>
                     ))}
@@ -1885,8 +1853,8 @@ export function ProductsScreen({
                 ဈေး Update — Export → Excel မှာ ပြင် → ပြန်တင်
               </h2>
               <p className="mt-0.5 text-[13px] text-[var(--dim)]">
-                ၁။ Brand ရွေးပြီး ဈေးစာရင်း ထုတ်ပါ။ ၂။ Excel မှာ price နဲ့
-                wholesale_price column တွေပဲ ပြင်ပါ (sku နဲ့ option_id ကို
+                ၁။ Brand ရွေးပြီး ဈေးစာရင်း ထုတ်ပါ။ ၂။ Excel မှာ price
+                column ပဲ ပြင်ပါ (sku နဲ့ option_id ကို
                 မပြောင်းပါနဲ့)။ ၃။ ပြင်ပြီးသား ဖိုင်ကို ပြန်တင်ပါ — ဈေးပဲ
                 ပြောင်းပါမယ်၊ ပစ္စည်းအသစ် မထည့်ပါ။ <span className="font-semibold text-[var(--text)]">စည်းမျဉ်း — SKU တစ်ခုခု မတွေ့တာ / ထပ်နေတာ ပါရင် ဖိုင်တစ်ခုလုံး update မလုပ်ပါ၊ ဈေး တစ်ခုမှ မပြောင်းပါ။</span>
               </p>
@@ -1919,7 +1887,7 @@ export function ProductsScreen({
                   </button>
                 </div>
                 <p className="mt-1 text-[13px] text-[var(--dim)]">
-                  Export မှာ လက်ရှိ ရောင်းဈေး + wholesale ဈေး ပါပါတယ် — Excel
+                  Export မှာ လက်ရှိ ရောင်းဈေး ပါပါတယ် — Excel
                   မှာ ဖွင့်ပြီး ဈေးတွေ ပြင်လို့ရပါတယ်။
                 </p>
               </div>
@@ -2004,8 +1972,8 @@ export function ProductsScreen({
                       ဈေးပြောင်းပါမယ်။
                     </p>
                   )}
-                  <DataTable ariaLabel="ဈေး update preview" minWidth={820}>
-                    <thead><tr><Th numeric>အတန်း</Th><Th>Product</Th><Th>SKU</Th><Th numeric>Retail အဟောင်း</Th><Th numeric>Retail အသစ်</Th><Th numeric>Wholesale အဟောင်း</Th><Th numeric>Wholesale အသစ်</Th><Th>အမှား</Th></tr></thead>
+                  <DataTable ariaLabel="ဈေး update preview" minWidth={620}>
+                    <thead><tr><Th numeric>အတန်း</Th><Th>Product</Th><Th>SKU</Th><Th numeric>ဈေး အဟောင်း</Th><Th numeric>ဈေး အသစ်</Th><Th>အမှား</Th></tr></thead>
                     <tbody>
                     {priceRows.filter((r) => r.status !== "unchanged").map((r) => (
                       <tr key={r.rowNo}>
@@ -2014,8 +1982,6 @@ export function ProductsScreen({
                         <Td className="whitespace-nowrap">{r.sku || "—"}</Td>
                         <Td numeric>{r.status === "changed" ? ks(r.oldPrice ?? 0) : "—"}</Td>
                         <Td numeric className="font-bold">{r.status === "changed" ? ks(r.newPrice ?? 0) : "—"}</Td>
-                        <Td numeric>{r.status === "changed" && (r.newWholesalePrice ?? 0) !== (r.oldWholesalePrice ?? 0) ? ks(r.oldWholesalePrice ?? 0) : "—"}</Td>
-                        <Td numeric className="font-bold">{r.status === "changed" && (r.newWholesalePrice ?? 0) !== (r.oldWholesalePrice ?? 0) ? ks(r.newWholesalePrice ?? 0) : "—"}</Td>
                         <Td className="min-w-40 font-semibold text-[var(--danger)]">{r.error || "—"}</Td>
                       </tr>
                     ))}
@@ -2038,8 +2004,8 @@ export function ProductsScreen({
                       ` · မပြောင်းတာ ${num(priceResult.unchanged)} ခု`}
                   </p>
                   {priceResult.changes.length > 0 && (
-                    <DataTable ariaLabel="ဈေးပြောင်းသွားတဲ့ ပစ္စည်းများ" minWidth={820}>
-                      <thead><tr><Th>Product</Th><Th>SKU</Th><Th numeric>Retail အဟောင်း</Th><Th numeric>Retail အသစ်</Th><Th numeric>Wholesale အဟောင်း</Th><Th numeric>Wholesale အသစ်</Th></tr></thead>
+                    <DataTable ariaLabel="ဈေးပြောင်းသွားတဲ့ ပစ္စည်းများ" minWidth={620}>
+                      <thead><tr><Th>Product</Th><Th>SKU</Th><Th numeric>ဈေး အဟောင်း</Th><Th numeric>ဈေး အသစ်</Th></tr></thead>
                       <tbody>
                       {priceResult.changes.map((c, i) => (
                         <tr key={i}>
@@ -2047,8 +2013,6 @@ export function ProductsScreen({
                           <Td className="whitespace-nowrap">{c.sku || "—"}</Td>
                           <Td numeric>{ks(c.oldPrice)}</Td>
                           <Td numeric className="font-bold">{ks(c.newPrice)}</Td>
-                          <Td numeric>{c.newWholesalePrice !== c.oldWholesalePrice ? ks(c.oldWholesalePrice) : "—"}</Td>
-                          <Td numeric className="font-bold">{c.newWholesalePrice !== c.oldWholesalePrice ? ks(c.newWholesalePrice) : "—"}</Td>
                         </tr>
                       ))}
                       </tbody>

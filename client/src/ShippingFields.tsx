@@ -74,6 +74,7 @@ export function ShippingFields({
   onOtherChange,
   onFeeChange,
   idPrefix,
+  placeholder,
 }: {
   methods: string[];
   choice: string;
@@ -83,6 +84,11 @@ export function ShippingFields({
   onOtherChange: (other: string) => void;
   onFeeChange: (fee: number | "") => void;
   idPrefix: string;
+  /** When set, the dropdown starts UNPICKED with this prompt as its
+   * empty option (website-order confirm, Pyae 2026-12-11: no default
+   * shipping, so a delivery can never silently become COLLECTION).
+   * The Sell screen leaves it unset and keeps its COLLECTION default. */
+  placeholder?: string;
 }) {
   const details = resolveShippingDetails(choice, other);
   const collection = choice !== SHIPPING_OTHER && isCollection(details);
@@ -107,6 +113,9 @@ export function ShippingFields({
             aria-label="Shipping Details ရွေးရန်"
             className={`mt-0.5 ${inputCls}`}
           >
+            {placeholder !== undefined && (
+              <option value="">{placeholder}</option>
+            )}
             {methods.map((m) => (
               <option key={m} value={m}>
                 {shippingMethodLabel(m)}
@@ -148,9 +157,11 @@ export function ShippingFields({
         </label>
       )}
       <p className="mt-1 text-xs text-[var(--dim)]">
-        {collection
-          ? "ဆိုင်လာယူတာမို့ ပို့ခ မရှိပါ"
-          : "ပို့ခက ကျသင့်ငွေ (Total) ထဲ မပါပါ — ပစ္စည်း ပို့တဲ့အခါ သီးသန့် ပေးရပါမယ်"}
+        {placeholder !== undefined && !choice
+          ? "ပို့တဲ့နည်း ရွေးပေးပါ — မရွေးရင် Confirm နှိပ်လို့မရပါ"
+          : collection
+            ? "ဆိုင်လာယူတာမို့ ပို့ခ မရှိပါ"
+            : "ပို့ခက ကျသင့်ငွေ (Total) ထဲ မပါပါ — ပစ္စည်း ပို့တဲ့အခါ သီးသန့် ပေးရပါမယ်"}
       </p>
     </div>
   );

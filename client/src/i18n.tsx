@@ -229,6 +229,33 @@ const STRINGS: Record<string, Entry> = {
   },
   "wo.loadError": { my: "Website order စာရင်း ဖွင့်လို့ မရပါ", en: "Could not load website orders" },
   "wo.statusAria": { my: "Website order အမျိုးအစား ရွေးရန်", en: "Choose website order group" },
+  "wo.adminFields": {
+    my: "Admin ဖြည့်ရန် — Confirm မနှိပ်ခင်",
+    en: "Admin fields — before confirming",
+  },
+  "wo.channel": { my: "Channel", en: "Channel" },
+  "wo.channelLocked": {
+    my: "Website order မို့ Channel က Website အဖြစ် auto ပါပါမယ် — ပြင်လို့ မရပါ",
+    en: "Channel is Website automatically for website orders — locked",
+  },
+  "wo.shippingPick": {
+    my: "Shipping ရွေးပါ…",
+    en: "Pick shipping…",
+  },
+  "wo.shippingRequired": {
+    my: "Shipping (ပို့တဲ့နည်း) ရွေးပြီးမှ Confirm နှိပ်လို့ရပါမယ်",
+    en: "Pick a shipping method before confirming",
+  },
+  "wo.sellNote": { my: "Sell note (မဖြည့်လည်းရ)", en: "Sell note (optional)" },
+  "wo.staffNote": { my: "Staff note (မဖြည့်လည်းရ)", en: "Staff note (optional)" },
+  "wo.sellNotePlaceholder": {
+    my: "ဥပမာ RT(KNO)",
+    en: "e.g. RT(KNO)",
+  },
+  "wo.staffNotePlaceholder": {
+    my: "ဥပမာ VIBER",
+    en: "e.g. VIBER",
+  },
   // ----- Reports -----
   "reports.pick": { my: "Report ရွေးရန်", en: "Choose report" },
   "reports.locationAria": { my: "နေရာ ရွေးရန်", en: "Choose location" },

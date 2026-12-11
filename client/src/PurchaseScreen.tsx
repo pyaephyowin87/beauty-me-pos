@@ -34,7 +34,7 @@ type PurchaseLine = {
   // Retail selling price, prefilled with the option's CURRENT price when
   // the product is picked (0 = the product has no price yet — type the
   // new one). Sent with the purchase; the server updates the option's
-  // retail price on save. Wholesale price is never touched here.
+  // retail price on save (the one selling price — no wholesale price).
   sellingPrice: number | "";
   expiryDate: string;
   // Unit weight in kg, prefilled with the option's saved weightKg (the

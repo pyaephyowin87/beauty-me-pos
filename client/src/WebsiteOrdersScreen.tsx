@@ -6,6 +6,12 @@ import { api, type ApiResponse } from "./api";
 import { fmtDateTime, ks, num } from "./lib";
 import { useAuth } from "./auth";
 import { useLang } from "./i18n";
+import { useLocations } from "./locations";
+import {
+  ShippingFields,
+  isCollection,
+  resolveShippingDetails,
+} from "./ShippingFields";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -24,10 +30,22 @@ type StatusFilter = "pending" | "confirmed" | "cancelled" | "all";
 // Opening this screen polls for new orders (the server no-ops while
 // the master switch is OFF), and ↻ polls again manually. Rendered
 // inside the Sales tab behind the sell.website_orders permission.
+//
+// Admin fields at confirm (Pyae, 2026-12-11): Channel shows Website
+// locked (auto, uneditable); Shipping must be picked from the
+// Settings registry (+ Other) with NO default — Confirm stays
+// disabled until picked, and the server refuses a blank pick too;
+// the delivery fee is pre-filled from the website order and editable
+// (COLLECTION locks it to 0, never in the total); Sell note is
+// pre-filled with the customer's website note, Staff note is its own
+// blank field — both ride the confirm onto the voucher, so staff
+// never re-edit the voucher just to add notes. Payment stays auto
+// (screenshot = Paid, COD = Due).
 export function WebsiteOrdersScreen() {
   const queryClient = useQueryClient();
   const { viewerAuth } = useAuth();
   const { t, lang } = useLang();
+  const { shippingMethods } = useLocations();
   const [filter, setFilter] = useState<StatusFilter>("pending");
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [notice, setNotice] = useState("");
@@ -35,6 +53,15 @@ export function WebsiteOrdersScreen() {
   const [cancelMode, setCancelMode] = useState(false);
   const [cancelReason, setCancelReason] = useState("");
   const [reasonError, setReasonError] = useState("");
+  // Admin confirm fields — seeded once per opened order (below):
+  // shipping starts UNPICKED, fee from the order, Sell note from the
+  // customer's website note, Staff note blank.
+  const [shippingChoice, setShippingChoice] = useState("");
+  const [shippingOther, setShippingOther] = useState("");
+  const [shippingFee, setShippingFee] = useState<number | "">("");
+  const [sellNote, setSellNote] = useState("");
+  const [staffNote, setStaffNote] = useState("");
+  const seededOrderId = useRef<number | null>(null);
 
   const list = useQuery({
     queryKey: ["websiteOrders", filter],
@@ -65,6 +92,23 @@ export function WebsiteOrdersScreen() {
   const enabled = list.data?.enabled ?? detail.data?.enabled ?? true;
   const pendingCount = list.data?.pendingCount ?? 0;
 
+  // Seed the Admin fields when a (different) order opens — once per
+  // order, so a background refetch never wipes what staff typed.
+  useEffect(() => {
+    if (!order || seededOrderId.current === order.id) return;
+    seededOrderId.current = order.id;
+    setShippingChoice("");
+    setShippingOther("");
+    setShippingFee(order.deliveryFee > 0 ? order.deliveryFee : "");
+    setSellNote(order.note);
+    setStaffNote("");
+  }, [order]);
+  const shippingDetails = resolveShippingDetails(
+    shippingChoice,
+    shippingOther,
+  );
+  const shippingPicked = shippingDetails.trim() !== "";
+
   const pollMut = useMutation({
     mutationFn: async (_manual: boolean) =>
       await api.pollWebsiteOrders({ viewerAuth }),
@@ -93,7 +137,18 @@ export function WebsiteOrdersScreen() {
 
   const confirmMut = useMutation({
     mutationFn: async (orderId: number) =>
-      await api.confirmWebsiteOrder({ orderId, viewerAuth }),
+      await api.confirmWebsiteOrder({
+        orderId,
+        shippingDetails,
+        shippingFee: isCollection(shippingDetails)
+          ? 0
+          : shippingFee === ""
+            ? 0
+            : Number(shippingFee),
+        sellNote: sellNote.trim(),
+        staffNote: staffNote.trim(),
+        viewerAuth,
+      }),
     onSuccess: (r) => {
       setError("");
       setCancelMode(false);
@@ -522,6 +577,92 @@ export function WebsiteOrdersScreen() {
               )}
 
               {order.status === "pending" && !cancelMode && (
+                <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-3">
+                  <h4 className="text-sm font-extrabold text-[var(--text)]">
+                    {t("wo.adminFields")}
+                  </h4>
+                  {/* Channel — locked Website, exactly like the Sell
+                      screen's Source picker but uneditable. */}
+                  <div className="mt-2">
+                    <p className="text-sm font-bold text-[var(--text)]">
+                      Source{" "}
+                      <span className="text-xs font-semibold text-[var(--dim)]">
+                        (ဘယ်က လာဝယ်တာလဲ)
+                      </span>
+                    </p>
+                    <label
+                      className="mt-1.5 block text-xs font-semibold text-[var(--dim)]"
+                      htmlFor="wo-source-channel"
+                    >
+                      {t("wo.channel")}
+                      <select
+                        id="wo-source-channel"
+                        value="website"
+                        disabled
+                        aria-label={`${t("wo.channel")} — Website`}
+                        className="mt-0.5 w-full rounded-md border border-[var(--border)] bg-[var(--surface-alt)] px-2.5 py-2 text-[var(--text)] opacity-80 sm:max-w-xs"
+                      >
+                        <option value="website">Website</option>
+                      </select>
+                    </label>
+                    <p className="mt-1 text-xs text-[var(--dim)]">
+                      {t("wo.channelLocked")}
+                    </p>
+                  </div>
+                  <div className="mt-3">
+                    <ShippingFields
+                      methods={shippingMethods}
+                      choice={shippingChoice}
+                      other={shippingOther}
+                      fee={shippingFee}
+                      onChoiceChange={setShippingChoice}
+                      onOtherChange={setShippingOther}
+                      onFeeChange={setShippingFee}
+                      idPrefix="wo"
+                      placeholder={t("wo.shippingPick")}
+                    />
+                  </div>
+                  <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                    <label
+                      className="text-xs font-semibold text-[var(--dim)]"
+                      htmlFor="wo-sell-note"
+                    >
+                      {t("wo.sellNote")}
+                      <input
+                        {...FIELDS.confirmWebsiteOrder.sellNote}
+                        id="wo-sell-note"
+                        value={sellNote}
+                        onChange={(e) => setSellNote(e.target.value)}
+                        placeholder={t("wo.sellNotePlaceholder")}
+                        aria-label="Sell note"
+                        className="mt-0.5 w-full rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-[var(--text)]"
+                      />
+                    </label>
+                    <label
+                      className="text-xs font-semibold text-[var(--dim)]"
+                      htmlFor="wo-staff-note"
+                    >
+                      {t("wo.staffNote")}
+                      <input
+                        {...FIELDS.confirmWebsiteOrder.staffNote}
+                        id="wo-staff-note"
+                        value={staffNote}
+                        onChange={(e) => setStaffNote(e.target.value)}
+                        placeholder={t("wo.staffNotePlaceholder")}
+                        aria-label="Staff note"
+                        className="mt-0.5 w-full rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-[var(--text)]"
+                      />
+                    </label>
+                  </div>
+                  {!shippingPicked && (
+                    <p className="mt-2 text-sm font-semibold text-[var(--warn)]">
+                      {t("wo.shippingRequired")}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {order.status === "pending" && !cancelMode && (
                 <div className="mt-4 flex flex-col gap-2 sm:flex-row">
                   <button
                     type="button"
@@ -530,7 +671,7 @@ export function WebsiteOrdersScreen() {
                       setNotice("");
                       confirmMut.mutate(order.id);
                     }}
-                    disabled={confirmMut.isPending}
+                    disabled={confirmMut.isPending || !shippingPicked}
                     className="flex-1 rounded-xl bg-[#1e7d4f] px-4 py-3 text-base font-extrabold text-white disabled:opacity-50"
                   >
                     {confirmMut.isPending

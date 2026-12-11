@@ -10,8 +10,8 @@
 //
 // Locations: stock lives in retail / wholesale / warehouse. A sale is made
 // from retail or wholesale and only deducts batches in that same location;
-// the price charged is the location's price (wholesale price, falling back
-// to the retail price when no wholesale price is set). Stock moves between
+// there is ONE price (the retail price, Pyae 2026-12-11 — no wholesale
+// price; wholesale sales discount off retail case by case). Stock moves between
 // locations via stock transfer documents (createTransfer): each transfer
 // line names the exact source batches it moves — shown grouped by expiry,
 // earliest-expiry (FIFO) first, and the user may pick only near-expiry
@@ -65,7 +65,6 @@ const optionOut = z.object({
   sku: z.string(),
   barcode: z.string(),
   price: z.number(),
-  wholesalePrice: z.number(),
   weightKg: z.number(),
   stock: z.number(),
   stockRetail: z.number(),
@@ -189,7 +188,6 @@ async function loadCatalog(ctx: Ctx, canViewCost = false): Promise<ProductOut[]>
           sku: o.sku,
           barcode: o.barcode,
           price: o.price,
-          wholesalePrice: o.wholesalePrice,
           weightKg: o.weightKg,
           stock: total,
           stockRetail: retail.stock,
@@ -2362,7 +2360,7 @@ async function isWebsiteSyncEnabled(ctx: Ctx): Promise<boolean> {
 //     name, brand, category, description, photo_base64,
 //     options: [{ name, sku, price }] } }
 //   Response: { ok, created, updated, skipped, errors }
-// price is the RETAIL price only — wholesale price is NEVER sent,
+// price is the RETAIL price only (the one price there is),
 // and qty is NEVER sent (stock status rides the per-SKU sync above).
 // The website creates the product when it does not know the SKU yet
 // and, for a product it already has, only fills EMPTY fields — so an
@@ -4046,21 +4044,51 @@ async function ensureWebsiteOrderScreenshot(
  * screenshot came with the order (a sale payment in the mapped
  * method) or Due for COD / no screenshot. Source=Website and the
  * website order no. are stamped on the voucher; the activity log
- * carries the confirming login's name automatically. Throws with a
- * staff-readable reason (unknown SKU, short Retail stock, totals
- * that do not reconcile) and leaves the order pending — nothing is
- * written until every line is validated. */
+ * carries the confirming login's name automatically.
+ *
+ * Admin fields at confirm (Pyae, 2026-12-11 — the fields staff used
+ * to fix by re-editing the voucher): Channel is locked to Website
+ * (stamped here, never sent by the client); Shipping Details MUST be
+ * picked by staff (Settings registry list, or Other free text) —
+ * no default, a blank pick refuses the confirm before anything is
+ * written, so a delivery can never silently become COLLECTION; the
+ * delivery fee arrives pre-filled from the website order and staff
+ * may correct it (COLLECTION forces 0; the fee never joins the
+ * total); Sell note arrives pre-filled with the customer's website
+ * note and Staff note starts blank — both land on the voucher in
+ * this one confirm, no voucher re-edit needed. Throws with a
+ * staff-readable reason (no shipping picked, unknown SKU, short
+ * Retail stock, totals that do not reconcile) and leaves the order
+ * pending — nothing is written until every line is validated. */
 async function confirmWebsiteOrderCore(
   ctx: Ctx,
   orderId: number,
   actorName: string,
+  fields: {
+    shippingDetails: string;
+    shippingFee?: number;
+    sellNote?: string;
+    staffNote?: string;
+  },
 ): Promise<{
   saleId: number;
   voucherNo: string;
   total: number;
   paid: boolean;
   paymentMethodCode: string;
+  sourceChannel: string;
+  websiteOrderNo: string;
+  shippingDetails: string;
+  shippingFee: number;
+  sellNote: string;
+  staffNote: string;
 }> {
+  // Shipping must be a conscious pick — refused up front, before the
+  // order is even read, so nothing can be half-written.
+  if (!fields.shippingDetails.trim())
+    throw new Error(
+      "Shipping (ပို့တဲ့နည်း) ရွေးပေးပါ — COLLECTION / ROYAL / KKL / SAFE / AWAY / DEF / Other တစ်ခုခု ရွေးပြီးမှ Confirm လုပ်လို့ရပါမယ်",
+    );
   const db = ctx.db<typeof schema>();
   const [order] = await db
     .select()
@@ -4282,15 +4310,19 @@ async function confirmWebsiteOrderCore(
       changeGiven: 0,
       shippingStatus: "ordered",
       createdBy: actorName,
-      sellNote: `Website order ${order.orderNo}`,
-      staffNote: order.note,
-      // Delivery fee rides separately (ပစ္စည်းရောက်မှ ပေးပါ) and is
-      // never in the total; a fee means it goes out for delivery
-      // (DEF default — staff can change Shipping Details on the
-      // voucher), no fee means collection.
+      // Sell note: what staff confirmed with (pre-filled from the
+      // customer's website note, editable; an explicit blank stays
+      // blank). Staff note: staff's own. The website order no. rides
+      // its own field below and prints from there.
+      sellNote: fields.sellNote ?? order.note,
+      staffNote: fields.staffNote ?? "",
+      // Shipping as staff picked it at confirm; the fee (pre-filled
+      // from the website order, staff-corrected) rides separately
+      // (ပစ္စည်းရောက်မှ ပေးပါ), never in the total, and COLLECTION
+      // forces it to 0 (normalizeShipping's standing rule).
       ...normalizeShipping(
-        order.deliveryFee > 0 ? "DEF" : "COLLECTION",
-        order.deliveryFee,
+        fields.shippingDetails,
+        fields.shippingFee ?? order.deliveryFee,
       ),
       sourceChannel: "website",
       sourcePage: "",
@@ -4392,7 +4424,23 @@ async function confirmWebsiteOrderCore(
     plans.map((p) => p.optionId),
   );
   ctx.invalidateQueries();
-  return { saleId, voucherNo, total, paid, paymentMethodCode };
+  const shipping = normalizeShipping(
+    fields.shippingDetails,
+    fields.shippingFee ?? order.deliveryFee,
+  );
+  return {
+    saleId,
+    voucherNo,
+    total,
+    paid,
+    paymentMethodCode,
+    sourceChannel: "website",
+    websiteOrderNo: order.orderNo,
+    shippingDetails: shipping.shippingDetails,
+    shippingFee: shipping.shippingFee,
+    sellNote: fields.sellNote ?? order.note,
+    staffNote: fields.staffNote ?? "",
+  };
 }
 
 const websiteOrderOut = z.object({
@@ -5129,8 +5177,8 @@ type PurchaseLineInput = {
  * importPurchase (Excel/CSV file): inserts the purchase header, one batch
  * + purchase_item per line in the destination location, and — when a line
  * carries a sellingPrice — updates that option's RETAIL price in the same
- * write (Pyae, 2026-12-01: the selling price is set right while buying;
- * the wholesale price is never touched here). A line may also carry a
+ * write (Pyae, 2026-12-01: the selling price is set right while buying).
+ * A line may also carry a
  * weightKg (Pyae, 2026-12-04): the unit weight typed on the purchase form
  * saves back to the product option via applyWeightOverrides, exactly like
  * a transfer line's weight, so the weight is recorded once at purchase
@@ -5462,7 +5510,7 @@ export const Actions = {
 
   getCatalog: defineAction({
     description:
-      "Lists all products with their options (variations), retail + wholesale selling prices, and live stock totals split by location (retail / wholesale / warehouse). Each option's lastCost (ဝယ်ဈေး — the most recently received batch's cost) is Admin-view only: filled in (with canViewCost true) only when viewerAuth verifies as an Admin-role login, null for every other login — Manager, Cashier and products.photo-only staff never receive a cost figure here. Callers that omit viewerAuth (Sell / Purchase / Stock pickers) always get null costs.",
+      "Lists all products with their options (variations), the retail selling price (the one price — no wholesale price), and live stock totals split by location (retail / wholesale / warehouse). Each option's lastCost (ဝယ်ဈေး — the most recently received batch's cost) is Admin-view only: filled in (with canViewCost true) only when viewerAuth verifies as an Admin-role login, null for every other login — Manager, Cashier and products.photo-only staff never receive a cost figure here. Callers that omit viewerAuth (Sell / Purchase / Stock pickers) always get null costs.",
     request: z.object({ viewerAuth }),
     response: z.object({
       canViewCost: z.boolean(),
@@ -5476,7 +5524,7 @@ export const Actions = {
 
   saveProduct: defineAction({
     description:
-      "Creates a product (with its options/variations) or updates an existing one, including the website description, the website paused flag (paused — pushed to the website by the Phase 2 sync when the master switch is ON), and each option's SKU, barcode, retail price, wholesale price and unit weight in kg (weightKg — used to allocate transfer shipping into item cost by weight; 0 = not entered yet). The product photo is set separately via setProductImage so the quick-add form stays one simple save. Permission-gated (Pyae, 2026-12-11): creating needs products.add, updating an existing product needs products.edit — a products.photo-only login can do neither (photo-only staff must never reach prices); the Admin role always holds both. When the website master switch is ON, every save also queues a product auto-create payload (name / brand / category / description / options with retail price — never wholesale price, never qty) so a new POS item appears on the website by itself; while OFF nothing is queued or sent.",
+      "Creates a product (with its options/variations) or updates an existing one, including the website description, the website paused flag (paused — pushed to the website by the Phase 2 sync when the master switch is ON), and each option's SKU, barcode, retail price (the one selling price — there is no wholesale price; wholesale sales discount off retail) and unit weight in kg (weightKg — used to allocate transfer shipping into item cost by weight; 0 = not entered yet). The product photo is set separately via setProductImage so the quick-add form stays one simple save. Permission-gated (Pyae, 2026-12-11): creating needs products.add, updating an existing product needs products.edit — a products.photo-only login can do neither (photo-only staff must never reach prices); the Admin role always holds both. When the website master switch is ON, every save also queues a product auto-create payload (name / brand / category / description / options with retail price — never qty) so a new POS item appears on the website by itself; while OFF nothing is queued or sent.",
     privileged: [
       websiteSyncContracts.pushWebsiteSync,
       websiteSyncContracts.pushWebsiteSyncProductCreate,
@@ -5498,7 +5546,6 @@ export const Actions = {
             sku: z.string().trim().max(100).default(""),
             barcode: z.string().trim().max(100).default(""),
             price: z.number().int().min(0).max(100000000),
-            wholesalePrice: z.number().int().min(0).max(100000000).default(0),
             weightKg: z.number().min(0).max(10000).default(0),
           }),
         )
@@ -5562,7 +5609,6 @@ export const Actions = {
               sku: opt.sku,
               barcode: opt.barcode,
               price: opt.price,
-              wholesalePrice: opt.wholesalePrice,
               weightKg: opt.weightKg,
             })
             .where(eq(schema.productOptions.id, opt.id));
@@ -5575,7 +5621,6 @@ export const Actions = {
               sku: opt.sku,
               barcode: opt.barcode,
               price: opt.price,
-              wholesalePrice: opt.wholesalePrice,
               weightKg: opt.weightKg,
             })
             .returning({ id: schema.productOptions.id });
@@ -5678,7 +5723,7 @@ export const Actions = {
 
   importProducts: defineAction({
     description:
-      "Bulk-imports NEW products from spreadsheet rows (Excel/CSV import): rows are grouped by product name (case-insensitive) into one product with its options, appended to an existing product of the same name when there is one. ALL-OR-NOTHING (Pyae's rule): if ANY row's SKU duplicates another row in the same file or already exists in the catalog, the whole file is refused — nothing is imported — and the error lists every duplicate SKU with its reason. Existing products are never updated by an import. Stock quantities are never imported; stock enters only via purchases. Permission-gated (Pyae, 2026-12-11): products.add, like creating a product by hand — a products.photo-only login is refused. Returns how many products/options were created.",
+      "Bulk-imports NEW products from spreadsheet rows (Excel/CSV import): rows are grouped by product name (case-insensitive) into one product with its options, appended to an existing product of the same name when there is one. ALL-OR-NOTHING (Pyae's rule): if ANY row's SKU duplicates another row in the same file or already exists in the catalog, the whole file is refused — nothing is imported — and the error lists every duplicate SKU with its reason. Existing products are never updated by an import. A legacy wholesale_price field on a row is ignored (there is no wholesale price). Stock quantities are never imported; stock enters only via purchases. Permission-gated (Pyae, 2026-12-11): products.add, like creating a product by hand — a products.photo-only login is refused. Returns how many products/options were created.",
     privileged: [
       websiteSyncContracts.pushWebsiteSync,
       websiteSyncContracts.pushWebsiteSyncProductCreate,
@@ -5694,7 +5739,6 @@ export const Actions = {
             sku: z.string().trim().max(100).default(""),
             barcode: z.string().trim().max(100).default(""),
             price: z.number().int().min(0).max(100000000),
-            wholesalePrice: z.number().int().min(0).max(100000000).default(0),
             description: z.string().trim().max(4000).default(""),
           }),
         )
@@ -5813,7 +5857,6 @@ export const Actions = {
               sku: row.sku,
               barcode: row.barcode,
               price: row.price,
-              wholesalePrice: row.wholesalePrice,
             })
             .returning({ id: schema.productOptions.id });
           const newOptionId = insOpt[0]?.id;
@@ -5836,7 +5879,7 @@ export const Actions = {
 
   updatePrices: defineAction({
     description:
-      "Bulk price update from a re-imported price sheet (the export → edit prices in Excel → re-import flow). SKU is the key: each row is matched to an existing option by SKU (or by option id for options without a SKU) and ONLY its retail price and wholesale price are updated — no products or options are created, and nothing else about the product changes. ALL-OR-NOTHING, no skipping (Pyae's final rule, same as importProducts): if ANY row's SKU is unknown (not in the catalog) or duplicated in the file, the whole file is refused — no price changes at all — and the error lists every problem SKU. Only SKUs present in the list get their price changed; rows whose prices equal the current prices are counted as unchanged. Permission-gated (Pyae, 2026-12-11): its own products.price_update toggle — price changes are Excel-only, so this never rides on products.edit, and a products.photo-only login is refused.",
+      "Bulk price update from a re-imported price sheet (the export → edit prices in Excel → re-import flow). SKU is the key: each row is matched to an existing option by SKU (or by option id for options without a SKU) and ONLY its retail price is updated (a legacy wholesale_price field is ignored — there is no wholesale price) — no products or options are created, and nothing else about the product changes. ALL-OR-NOTHING, no skipping (Pyae's final rule, same as importProducts): if ANY row's SKU is unknown (not in the catalog) or duplicated in the file, the whole file is refused — no price changes at all — and the error lists every problem SKU. Only SKUs present in the list get their price changed; rows whose prices equal the current prices are counted as unchanged. Permission-gated (Pyae, 2026-12-11): its own products.price_update toggle — price changes are Excel-only, so this never rides on products.edit, and a products.photo-only login is refused.",
     privileged: [
       websiteSyncContracts.pushWebsiteSync,
       websiteSyncContracts.pushWebsiteSyncProductCreate,
@@ -5848,7 +5891,6 @@ export const Actions = {
             sku: z.string().trim().max(100).default(""),
             optionId: z.number().int().positive().optional(),
             price: z.number().int().min(0).max(100000000),
-            wholesalePrice: z.number().int().min(0).max(100000000).default(0),
           }),
         )
         .min(1)
@@ -5864,8 +5906,6 @@ export const Actions = {
           name: z.string(),
           oldPrice: z.number(),
           newPrice: z.number(),
-          oldWholesalePrice: z.number(),
-          newWholesalePrice: z.number(),
         }),
       ),
     }),
@@ -5928,19 +5968,17 @@ export const Actions = {
         name: string;
         oldPrice: number;
         newPrice: number;
-        oldWholesalePrice: number;
-        newWholesalePrice: number;
       }[] = [];
       let unchanged = 0;
       const priceChangedOptionIds: number[] = [];
       for (const { row, opt } of resolved) {
-        if (opt.price === row.price && opt.wholesalePrice === row.wholesalePrice) {
+        if (opt.price === row.price) {
           unchanged++;
           continue;
         }
         await db
           .update(schema.productOptions)
-          .set({ price: row.price, wholesalePrice: row.wholesalePrice })
+          .set({ price: row.price })
           .where(eq(schema.productOptions.id, opt.id));
         if (opt.price !== row.price) priceChangedOptionIds.push(opt.id);
         const productName = nameById.get(opt.productId) ?? "";
@@ -5949,8 +5987,6 @@ export const Actions = {
           name: opt.name ? `${productName} — ${opt.name}` : productName,
           oldPrice: opt.price,
           newPrice: row.price,
-          oldWholesalePrice: opt.wholesalePrice,
-          newWholesalePrice: row.wholesalePrice,
         });
       }
       // Website sync: retail prices changed.
@@ -5962,7 +5998,7 @@ export const Actions = {
 
   createPurchase: defineAction({
     description:
-      "Records a stock-in purchase into one location (retail / wholesale / warehouse): each line becomes its own batch in that location with its own cost price and expiry date, ready for FIFO selling. When a registered supplier is chosen (supplierId), the purchase links to that supplier and counts toward their purchase due; the supplier's business name is snapshotted into the free-text supplier field. A line may also carry a sellingPrice: when present it replaces that option's RETAIL selling price in the same save (the form prefills it with the current price, so an unchanged value is a no-op; the wholesale price is never touched). A line may also carry a weightKg (the option's unit weight in kg, prefilled from the product): a positive value saves back to the product option, so the weight is recorded once at purchase time and later stock transfers allocate shipping by it automatically. The weight is optional — a line without one still saves. Permission-gated: the login in viewerAuth must hold the purchase.add permission (the Admin role always does) — the same gate setPurchaseImage already enforces.",
+      "Records a stock-in purchase into one location (retail / wholesale / warehouse): each line becomes its own batch in that location with its own cost price and expiry date, ready for FIFO selling. When a registered supplier is chosen (supplierId), the purchase links to that supplier and counts toward their purchase due; the supplier's business name is snapshotted into the free-text supplier field. A line may also carry a sellingPrice: when present it replaces that option's RETAIL selling price in the same save (the form prefills it with the current price, so an unchanged value is a no-op). A line may also carry a weightKg (the option's unit weight in kg, prefilled from the product): a positive value saves back to the product option, so the weight is recorded once at purchase time and later stock transfers allocate shipping by it automatically. The weight is optional — a line without one still saves. Permission-gated: the login in viewerAuth must hold the purchase.add permission (the Admin role always does) — the same gate setPurchaseImage already enforces.",
     privileged: [
       websiteSyncContracts.pushWebsiteSync,
       websiteSyncContracts.pushWebsiteSyncProductCreate,
@@ -12088,7 +12124,7 @@ export const Actions = {
 
   confirmWebsiteOrder: defineAction({
     description:
-      "Confirms a queued website order after staff check the payment screenshot: cuts the sale voucher (Retail, Source=Website, website order no. stamped) at the website's own item prices/discounts — never recomputed — deducts Retail stock FIFO with real batch costs, finds-or-creates the customer by normalized phone, and marks Paid in the website's payment method when a screenshot came with the order, otherwise Due (COD). The confirming login's name is stamped on the voucher and its activity log automatically. Then status confirmed is pushed to the website; a failed or switch-OFF push is recorded and retried on the next poll, never rolling the voucher back. Refuses (order stays pending) on an unknown SKU or short Retail stock. Permission-gated: sell.website_orders (Admin always).",
+      "Confirms a queued website order after staff check the payment screenshot: cuts the sale voucher (Retail, Source=Website locked, website order no. stamped) at the website's own item prices/discounts — never recomputed — deducts Retail stock FIFO with real batch costs, finds-or-creates the customer by normalized phone, and marks Paid in the website's payment method when a screenshot came with the order, otherwise Due (COD). Admin fields ride the confirm (Pyae, 2026-12-11): shippingDetails is REQUIRED with no default (Settings registry method or Other free text — blank refuses, order stays pending; COLLECTION forces the fee to 0), shippingFee is pre-filled from the website order's delivery fee and staff-correctable (never in the voucher total; omitted = the order's fee), sellNote is pre-filled from the customer's website note and staffNote is staff's own — both land on the voucher here so it never needs a re-edit for notes. The confirming login's name is stamped on the voucher and its activity log automatically. Then status confirmed is pushed to the website; a failed or switch-OFF push is recorded and retried on the next poll, never rolling the voucher back. Refuses (order stays pending) when no shipping is picked, on an unknown SKU, or on short Retail stock. Permission-gated: sell.website_orders (Admin always).",
     privileged: [
       websiteSyncContracts.pushWebsiteOrderStatus,
       websiteSyncContracts.fetchWebsiteOrderScreenshot,
@@ -12097,6 +12133,14 @@ export const Actions = {
     ],
     request: z.object({
       orderId: z.number().int().positive(),
+      // Admin fields (Pyae, 2026-12-11). shippingDetails has NO
+      // default on purpose: "" reaches the core, which refuses with
+      // a staff-readable message (a schema min(1) would only say
+      // "too small"). Channel is not a field — it is locked Website.
+      shippingDetails: z.string().trim().max(100).default(""),
+      shippingFee: z.number().int().min(0).max(100000000).optional(),
+      sellNote: z.string().trim().max(500).optional(),
+      staffNote: z.string().trim().max(500).optional(),
       viewerAuth,
     }),
     response: z.object({
@@ -12105,6 +12149,12 @@ export const Actions = {
       voucherNo: z.string(),
       total: z.number(),
       paid: z.boolean(),
+      sourceChannel: z.string(),
+      websiteOrderNo: z.string(),
+      shippingDetails: z.string(),
+      shippingFee: z.number(),
+      sellNote: z.string(),
+      staffNote: z.string(),
       websiteStatusPushed: z.boolean(),
       websiteStatusError: z.string(),
     }),
@@ -12120,6 +12170,12 @@ export const Actions = {
         ctx,
         args.orderId,
         actorName,
+        {
+          shippingDetails: args.shippingDetails,
+          shippingFee: args.shippingFee,
+          sellNote: args.sellNote,
+          staffNote: args.staffNote,
+        },
       );
       const push = await attemptWebsiteOrderStatusPush(
         ctx,
@@ -12133,6 +12189,12 @@ export const Actions = {
         voucherNo: confirmed.voucherNo,
         total: confirmed.total,
         paid: confirmed.paid,
+        sourceChannel: confirmed.sourceChannel,
+        websiteOrderNo: confirmed.websiteOrderNo,
+        shippingDetails: confirmed.shippingDetails,
+        shippingFee: confirmed.shippingFee,
+        sellNote: confirmed.sellNote,
+        staffNote: confirmed.staffNote,
         websiteStatusPushed: push.pushed,
         websiteStatusError: push.error,
       };
@@ -12201,7 +12263,7 @@ export const Actions = {
 
   addLocation: defineAction({
     description:
-      "Adds a NEW business location to the registry (Settings → Business Locations — Pyae, 2026-12-02; four locations are seeded, more addable when needed). kind 'sale' = a selling counter (appears in the Sell location dropdown, priced like Retail unless it is Wholesale); kind 'stock' = stock-only (purchase in / transfer / adjustment, no selling). The code is generated from the name and stays fixed afterwards; the name can be renamed later. Permission-gated: settings.access.",
+      "Adds a NEW business location to the registry (Settings → Business Locations — Pyae, 2026-12-02; four locations are seeded, more addable when needed). kind 'sale' = a selling counter (appears in the Sell location dropdown, priced at the one retail price like every sale location); kind 'stock' = stock-only (purchase in / transfer / adjustment, no selling). The code is generated from the name and stays fixed afterwards; the name can be renamed later. Permission-gated: settings.access.",
     request: z.object({
       name: z.string().trim().min(1).max(100),
       kind: z.enum(["sale", "stock"]),
@@ -12580,28 +12642,23 @@ export const Actions = {
         }
       }
       // Closing stock — CURRENT live batches valued at batch cost (and,
-      // alongside, at the location selling price). A state, not a period
+      // alongside, at the retail selling price — the one price). A state, not a period
       // sum; the location filter narrows it to that location's batches.
       const liveBatches = await db
         .select()
         .from(schema.batches)
         .where(sql`${schema.batches.qtyRemaining} > 0`);
-      const optPrice = new Map<number, { price: number; wholesalePrice: number }>();
+      const optPrice = new Map<number, number>();
       {
         const opts = await db.select().from(schema.productOptions);
-        for (const o of opts) optPrice.set(o.id, { price: o.price, wholesalePrice: o.wholesalePrice });
+        for (const o of opts) optPrice.set(o.id, o.price);
       }
       let closingStockCost = 0;
       let closingStockSale = 0;
       for (const b of liveBatches) {
         if (args.location && b.location !== args.location) continue;
         closingStockCost += b.qtyRemaining * b.costPrice;
-        const pr = optPrice.get(b.optionId);
-        const sellPrice = pr
-          ? b.location === "wholesale" && pr.wholesalePrice > 0
-            ? pr.wholesalePrice
-            : pr.price
-          : 0;
+        const sellPrice = optPrice.get(b.optionId) ?? 0;
         closingStockSale += b.qtyRemaining * sellPrice;
       }
       // Total Payroll: no HRM / payroll source exists in this POS yet —

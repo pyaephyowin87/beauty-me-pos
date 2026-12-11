@@ -57,6 +57,8 @@ export interface VoucherPrintInfo {
   customerFacebookName: string;
   sourceChannel: string;
   sourcePage: string;
+  // Website order no. (Phase 3 vouchers) — prints under Source.
+  websiteOrderNo?: string;
   sellNote: string;
   staffNote: string;
   shippingDetails: string;
@@ -93,6 +95,8 @@ export function VoucherInfoLines({
     lines.push(["Address", info.customerAddress.trim()]);
   if (info.sourceChannel === "website" || info.sourceChannel === "messenger")
     lines.push(["Source", sourceLabel(info.sourceChannel, info.sourcePage)]);
+  if (info.websiteOrderNo?.trim())
+    lines.push(["Website order", info.websiteOrderNo.trim()]);
   if (info.sellNote.trim()) lines.push(["Sell note", info.sellNote.trim()]);
   if (info.staffNote.trim()) lines.push(["Staff note", info.staffNote.trim()]);
   if (showShippingStatus)

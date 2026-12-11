@@ -234,10 +234,11 @@ export function stockAtLoc(option: ProductOption, loc: StockLocation): number {
   return option.stockByLocation?.[loc] ?? 0;
 }
 
-/** Selling price at a sale location: wholesale price, or retail price when
- * no wholesale price is set. */
-export function priceAtLoc(option: ProductOption, loc: SaleLocation): number {
-  if (loc === "wholesale" && option.wholesalePrice > 0) return option.wholesalePrice;
+/** The ONE selling price (Pyae, 2026-12-11): Beauty & Me has no
+ * wholesale price — a Wholesale-location sale starts at this retail
+ * price and staff discount it case by case (line / voucher discount),
+ * exactly as they already do at the counter. */
+export function sellingPrice(option: ProductOption): number {
   return option.price;
 }
 

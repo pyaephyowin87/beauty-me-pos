@@ -21,7 +21,7 @@
 //    {base}/api/pos-sync/products/create — one product payload
 //    {name, brand, category, description, photo_base64,
 //    options:[{name, sku, price}]} so a NEW POS item is created on
-//    the website (retail price only; wholesale price and qty are
+//    the website (retail price only — the one price; qty is
 //    never sent).
 //
 // Website orders (Phase 3, 2026-12-11 — built now, switched on in

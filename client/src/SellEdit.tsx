@@ -21,7 +21,7 @@ ks,
 normalizePhone,
 num,
 optionLabel,
-priceAtLoc,
+sellingPrice,
 stockAtLoc,
 type FlatOption,
 type SaleLocation,
@@ -272,7 +272,7 @@ export function EditSaleModal({
           optionId: f.option.id,
           label: optionLabel(f),
           qty: 1,
-          unitPrice: priceAtLoc(f.option, location),
+          unitPrice: sellingPrice(f.option),
           lineDiscount: 0,
           lineDiscountType: "fixed" as const,
           lineDiscountValue: "0",
@@ -607,7 +607,7 @@ export function EditSaleModal({
                                 : "text-[var(--dim)]"
                             }`}
                           >
-                            Price: {num(priceAtLoc(f.option, location))} -{" "}
+                            Price: {num(sellingPrice(f.option))} -{" "}
                             {num(avail)}Pc(s){out ? " · ကုန်ပြီ" : ""}
                           </span>
                         </button>

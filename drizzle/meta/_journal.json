@@ -267,6 +267,13 @@
       "when": 1796990650675,
       "tag": "0038_seed_voucher_counter_50000",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1796997807880,
+      "tag": "0039_add_sale_customer_note",
+      "breakpoints": true
     }
   ]
 }

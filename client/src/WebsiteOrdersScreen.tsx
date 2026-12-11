@@ -36,11 +36,13 @@ type StatusFilter = "pending" | "confirmed" | "cancelled" | "all";
 // Settings registry (+ Other) with NO default — Confirm stays
 // disabled until picked, and the server refuses a blank pick too;
 // the delivery fee is pre-filled from the website order and editable
-// (COLLECTION locks it to 0, never in the total); Sell note is
-// pre-filled with the customer's website note, Staff note is its own
-// blank field — both ride the confirm onto the voucher, so staff
-// never re-edit the voucher just to add notes. Payment stays auto
-// (screenshot = Paid, COD = Due).
+// (COLLECTION locks it to 0, never in the total); Sell note / Staff
+// note start blank (staff's own) and ride the confirm onto the
+// voucher, so staff never re-edit the voucher just to add notes.
+// The customer's website note shows separately as a read-only
+// "Customer note" (Pyae, 2026-12-11) and is copied onto the voucher
+// in its own field — never pre-filled into Sell note. Payment stays
+// auto (screenshot = Paid, COD = Due).
 export function WebsiteOrdersScreen() {
   const queryClient = useQueryClient();
   const { viewerAuth } = useAuth();
@@ -54,8 +56,8 @@ export function WebsiteOrdersScreen() {
   const [cancelReason, setCancelReason] = useState("");
   const [reasonError, setReasonError] = useState("");
   // Admin confirm fields — seeded once per opened order (below):
-  // shipping starts UNPICKED, fee from the order, Sell note from the
-  // customer's website note, Staff note blank.
+  // shipping starts UNPICKED, fee from the order, Sell note / Staff
+  // note blank (the customer note is separate, read-only).
   const [shippingChoice, setShippingChoice] = useState("");
   const [shippingOther, setShippingOther] = useState("");
   const [shippingFee, setShippingFee] = useState<number | "">("");
@@ -100,7 +102,7 @@ export function WebsiteOrdersScreen() {
     setShippingChoice("");
     setShippingOther("");
     setShippingFee(order.deliveryFee > 0 ? order.deliveryFee : "");
-    setSellNote(order.note);
+    setSellNote("");
     setStaffNote("");
   }, [order]);
   const shippingDetails = resolveShippingDetails(
@@ -413,15 +415,22 @@ export function WebsiteOrdersScreen() {
                     </dd>
                   </div>
                 )}
-                {order.note && (
-                  <div className="flex flex-wrap gap-x-2">
-                    <dt className="font-bold text-[var(--dim)]">
-                      {t("wo.note")}:
-                    </dt>
-                    <dd className="text-[var(--text)]">{order.note}</dd>
-                  </div>
-                )}
               </dl>
+
+              {/* Customer note — the customer's own website note,
+                  verbatim and read-only, kept separate from the
+                  staff Sell note / Staff note below. Hidden when
+                  the customer wrote none. */}
+              {order.note.trim() && (
+                <div className="mt-3 rounded-xl bg-[var(--warn-bg)] px-3 py-2">
+                  <p className="text-xs font-extrabold text-[var(--warn)]">
+                    📝 {t("wo.note")}
+                  </p>
+                  <p className="mt-0.5 whitespace-pre-wrap break-words text-sm font-semibold text-[var(--text)]">
+                    {order.note}
+                  </p>
+                </div>
+              )}
 
               <h4 className="mt-4 text-sm font-extrabold text-[var(--text)]">
                 {t("wo.items")}

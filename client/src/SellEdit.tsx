@@ -736,6 +736,17 @@ export function EditSaleModal({
                   />
                 </div>
               </div>
+              {/* Customer note — the customer's own website note,
+                  read-only here: voucher edit can never change it
+                  (updateSale does not carry the field). */}
+              {sale?.customerNote.trim() ? (
+                <div className="sm:col-span-2">
+                  <p className={labelCls}>Customer note (ပြင်လို့မရ)</p>
+                  <p className="whitespace-pre-wrap break-words rounded-md bg-[var(--warn-bg)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]">
+                    {sale.customerNote}
+                  </p>
+                </div>
+              ) : null}
               <div>
                 <label className={labelCls} htmlFor="edit-sell-note">
                   Sell note (မဖြည့်လည်းရ)

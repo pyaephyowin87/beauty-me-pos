@@ -763,6 +763,15 @@ export const sales = pgTable("sales", {
   // `note` column (migration 0022), so old notes keep their text.
   sellNote: text("sell_note").notNull().default(""),
   staffNote: text("staff_note").notNull().default(""),
+  // Customer note (Pyae, 2026-12-11): the note the CUSTOMER wrote on
+  // their website order, copied onto the voucher verbatim when staff
+  // confirm the order — its own field, never mixed into Sell note /
+  // Staff note (those stay staff's). Read-only everywhere: shown in
+  // the website-order detail, Sell Details and the printed voucher /
+  // packing slip info block only when filled; voucher edit cannot
+  // change it (updateSale never writes it). Empty on every
+  // counter / Messenger voucher and on website orders with no note.
+  customerNote: text("customer_note").notNull().default(""),
   // Shipping Details (Pyae, 2026-12-09, old-POS style): WHICH way the
   // voucher goes out — COLLECTION (ဆိုင်လာယူ, the default) / ROYAL /
   // KKL / SAFE / AWAY (နယ် customer) / DEF (default = ရန်ကုန်မြို့တွင်း

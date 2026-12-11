@@ -64,7 +64,9 @@ function StatusChip({ status }: { status: string }) {
  * a due remains), totals (Total, Discount, Total Payable, Total paid,
  * Total remaining — NO Order Tax, NO Round Off; the delivery fee ပို့ခ
  * shows as its own line and never enters the payable — paid on
- * delivery), sell note + staff note, Shipping Details (which deli /
+ * delivery), customer note (website vouchers only, read-only, shown
+ * only when the customer wrote one) + sell note + staff note,
+ * Shipping Details (which deli /
  * collection), and the Activities log. Footer: Packing Slip + Print Invoice +
  * Close. Address shows the delivery address saved on the linked
  * customer record (entered via the Sell quick-add form), or "—" when
@@ -532,8 +534,20 @@ export function SellDetailsModal({
                   )}
                 </div>
 
-                {/* Notes */}
+                {/* Notes — Customer note (the customer's own website
+                    note) is its own read-only box, shown only when
+                    filled; Sell / Staff note are staff's. */}
                 <div className="mt-4 grid gap-2 sm:grid-cols-2">
+                  {s.customerNote.trim() && (
+                    <div className="sm:col-span-2">
+                      <p className="text-xs font-semibold text-[var(--dim)]">
+                        Customer note:
+                      </p>
+                      <p className="mt-0.5 whitespace-pre-wrap break-words rounded-md bg-[var(--warn-bg)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]">
+                        {s.customerNote}
+                      </p>
+                    </div>
+                  )}
                   <div>
                     <p className="text-xs font-semibold text-[var(--dim)]">
                       Sell note:

@@ -201,7 +201,7 @@ const STRINGS: Record<string, Entry> = {
     my: "Payment screenshot မပါပါ — COD အဖြစ် Due ထားပါမယ် (ငွေရမှ payment ထည့်ပါ)",
     en: "No payment screenshot — this stays Due (COD); record the payment when the money arrives",
   },
-  "wo.note": { my: "မှတ်ချက်", en: "Note" },
+  "wo.note": { my: "Customer note", en: "Customer note" },
   "wo.confirm": { my: "အတည်ပြုပြီး Voucher ဖြတ်မယ်", en: "Confirm & cut voucher" },
   "wo.confirming": { my: "Voucher ဖြတ်နေပါတယ်…", en: "Cutting voucher…" },
   "wo.cancelOrder": { my: "ပယ်ဖျက်မယ်", en: "Cancel order" },

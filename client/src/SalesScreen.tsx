@@ -157,6 +157,7 @@ export function SalesScreen() {
       s.customerFacebookName.toLowerCase().includes(q) ||
       s.customerPhone.toLowerCase().includes(q) ||
       s.sellNote.toLowerCase().includes(q) ||
+      s.customerNote.toLowerCase().includes(q) ||
       s.staffNote.toLowerCase().includes(q) ||
       s.shippingDetails.toLowerCase().includes(q) ||
       s.websiteOrderNo.toLowerCase().includes(q) ||

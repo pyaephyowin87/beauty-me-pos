@@ -4110,9 +4110,11 @@ async function ensureWebsiteOrderScreenshot(
  * written, so a delivery can never silently become COLLECTION; the
  * delivery fee arrives pre-filled from the website order and staff
  * may correct it (COLLECTION forces 0; the fee never joins the
- * total); Sell note arrives pre-filled with the customer's website
- * note and Staff note starts blank — both land on the voucher in
- * this one confirm, no voucher re-edit needed. Throws with a
+ * total); Sell note / Staff note start blank (staff's own) and land
+ * on the voucher in this one confirm, no voucher re-edit needed.
+ * The customer's website note is copied verbatim into the voucher's
+ * own customerNote field (Pyae, 2026-12-11) — never pre-filled into
+ * Sell note, never editable afterwards. Throws with a
  * staff-readable reason (no shipping picked, unknown SKU, short
  * Retail stock, totals that do not reconcile) and leaves the order
  * pending — nothing is written until every line is validated. */
@@ -4138,6 +4140,7 @@ async function confirmWebsiteOrderCore(
   shippingFee: number;
   sellNote: string;
   staffNote: string;
+  customerNote: string;
 }> {
   // Shipping must be a conscious pick — refused up front, before the
   // order is even read, so nothing can be half-written.
@@ -4361,12 +4364,14 @@ async function confirmWebsiteOrderCore(
       changeGiven: 0,
       shippingStatus: "ordered",
       createdBy: actorName,
-      // Sell note: what staff confirmed with (pre-filled from the
-      // customer's website note, editable; an explicit blank stays
-      // blank). Staff note: staff's own. The website order no. rides
-      // its own field below and prints from there.
-      sellNote: fields.sellNote ?? order.note,
+      // Sell note / Staff note: staff's own, blank unless staff
+      // typed them at confirm. Customer note: the customer's website
+      // note verbatim, its own read-only field (never mixed into
+      // Sell note). The website order no. rides its own field below
+      // and prints from there.
+      sellNote: fields.sellNote ?? "",
       staffNote: fields.staffNote ?? "",
+      customerNote: order.note,
       // Shipping as staff picked it at confirm; the fee (pre-filled
       // from the website order, staff-corrected) rides separately
       // (ပစ္စည်းရောက်မှ ပေးပါ), never in the total, and COLLECTION
@@ -4489,8 +4494,9 @@ async function confirmWebsiteOrderCore(
     websiteOrderNo: order.orderNo,
     shippingDetails: shipping.shippingDetails,
     shippingFee: shipping.shippingFee,
-    sellNote: fields.sellNote ?? order.note,
+    sellNote: fields.sellNote ?? "",
     staffNote: fields.staffNote ?? "",
+    customerNote: order.note,
   };
 }
 
@@ -9987,7 +9993,7 @@ export const Actions = {
 
   getSale: defineAction({
     description:
-      "Returns one voucher in full — header (including its sale location), lines and the batches each line was costed from — for the receipt view, including every sale-time info field the printed voucher shows when filled: customer phone(s) / address / business name / ACN (blank on Walk-In), Source channel + Page, sell note, staff note, shipping details + fee, shipping status, added-by, and the remaining due. COGS, profit and batch cost prices are Admin-view only: null (with canViewProfit false) unless viewerAuth verifies as an Admin-role login; the receipt itself never prints them.",
+      "Returns one voucher in full — header (including its sale location), lines and the batches each line was costed from — for the receipt view, including every sale-time info field the printed voucher shows when filled: customer phone(s) / address / business name / ACN (blank on Walk-In), Source channel + Page, sell note, staff note, customer note (the customer's own website note, read-only, empty on counter/Messenger vouchers), shipping details + fee, shipping status, added-by, and the remaining due. COGS, profit and batch cost prices are Admin-view only: null (with canViewProfit false) unless viewerAuth verifies as an Admin-role login; the receipt itself never prints them.",
     request: z.object({
       saleId: z.number().int().positive(),
       viewerAuth,
@@ -10020,6 +10026,7 @@ export const Actions = {
         addedBy: z.string(),
         sellNote: z.string(),
         staffNote: z.string(),
+        customerNote: z.string(),
         shippingDetails: z.string(),
         shippingFee: z.number(),
         sourceChannel: z.string(),
@@ -10139,6 +10146,7 @@ export const Actions = {
           addedBy: await saleAddedBy(ctx, s),
           sellNote: s.sellNote,
           staffNote: s.staffNote,
+          customerNote: s.customerNote,
           shippingDetails: s.shippingDetails,
           shippingFee: s.shippingFee,
           sourceChannel: s.sourceChannel,
@@ -10153,7 +10161,7 @@ export const Actions = {
 
   listSales: defineAction({
     description:
-      "Lists vouchers in a time range (newest first) for the Sell list: date, invoice no, customer name + phone + the Facebook name snapshotted on the voucher at sale time, sale location, total, total paid, sell due, payment status in both forms (paid/due for badges and the 3-state due/partial/paid), shipping status (ordered/delivered), total items, added-by, sell note, staff note, Shipping Details (which deli / collection), delivery fee (ပို့ခ, separate from the total), and Source (channel counter/website/messenger + Messenger Page; empty channel on legacy vouchers). Optionally filtered to one sale location. Total paid counts the counter payment plus linked sale payments, capped at the payable; credit sales are the ones that carry a due. Per-voucher profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login.",
+      "Lists vouchers in a time range (newest first) for the Sell list: date, invoice no, customer name + phone + the Facebook name snapshotted on the voucher at sale time, sale location, total, total paid, sell due, payment status in both forms (paid/due for badges and the 3-state due/partial/paid), shipping status (ordered/delivered), total items, added-by, sell note, staff note, customer note, Shipping Details (which deli / collection), delivery fee (ပို့ခ, separate from the total), and Source (channel counter/website/messenger + Messenger Page; empty channel on legacy vouchers). Optionally filtered to one sale location. Total paid counts the counter payment plus linked sale payments, capped at the payable; credit sales are the ones that carry a due. Per-voucher profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login.",
     request: z.object({
       fromMs: z.number().int().min(0),
       toMs: z.number().int().min(0),
@@ -10183,6 +10191,7 @@ export const Actions = {
           addedBy: z.string(),
           sellNote: z.string(),
           staffNote: z.string(),
+          customerNote: z.string(),
           shippingDetails: z.string(),
           shippingFee: z.number(),
           sourceChannel: z.string(),
@@ -10256,6 +10265,7 @@ export const Actions = {
           addedBy: await saleAddedBy(ctx, s),
           sellNote: s.sellNote,
           staffNote: s.staffNote,
+          customerNote: s.customerNote,
           shippingDetails: s.shippingDetails,
           shippingFee: s.shippingFee,
           sourceChannel: s.sourceChannel,
@@ -10302,6 +10312,7 @@ export const Actions = {
         addedBy: z.string(),
         sellNote: z.string(),
         staffNote: z.string(),
+        customerNote: z.string(),
         shippingDetails: z.string(),
         shippingFee: z.number(),
         sourceChannel: z.string(),
@@ -10440,6 +10451,7 @@ export const Actions = {
           addedBy: await saleAddedBy(ctx, s),
           sellNote: s.sellNote,
           staffNote: s.staffNote,
+          customerNote: s.customerNote,
           shippingDetails: s.shippingDetails,
           shippingFee: s.shippingFee,
           sourceChannel: s.sourceChannel,
@@ -12170,7 +12182,7 @@ export const Actions = {
 
   confirmWebsiteOrder: defineAction({
     description:
-      "Confirms a queued website order after staff check the payment screenshot: cuts the sale voucher (Retail, Source=Website locked, website order no. stamped) at the website's own item prices/discounts — never recomputed — deducts Retail stock FIFO with real batch costs, finds-or-creates the customer by normalized phone, and marks Paid in the website's payment method when a screenshot came with the order, otherwise Due (COD). Admin fields ride the confirm (Pyae, 2026-12-11): shippingDetails is REQUIRED with no default (Settings registry method or Other free text — blank refuses, order stays pending; COLLECTION forces the fee to 0), shippingFee is pre-filled from the website order's delivery fee and staff-correctable (never in the voucher total; omitted = the order's fee), sellNote is pre-filled from the customer's website note and staffNote is staff's own — both land on the voucher here so it never needs a re-edit for notes. The confirming login's name is stamped on the voucher and its activity log automatically. Then status confirmed is pushed to the website; a failed or switch-OFF push is recorded and retried on the next poll, never rolling the voucher back. Refuses (order stays pending) when no shipping is picked, on an unknown SKU, or on short Retail stock. Permission-gated: sell.website_orders (Admin always).",
+      "Confirms a queued website order after staff check the payment screenshot: cuts the sale voucher (Retail, Source=Website locked, website order no. stamped) at the website's own item prices/discounts — never recomputed — deducts Retail stock FIFO with real batch costs, finds-or-creates the customer by normalized phone, and marks Paid in the website's payment method when a screenshot came with the order, otherwise Due (COD). Admin fields ride the confirm (Pyae, 2026-12-11): shippingDetails is REQUIRED with no default (Settings registry method or Other free text — blank refuses, order stays pending; COLLECTION forces the fee to 0), shippingFee is pre-filled from the website order's delivery fee and staff-correctable (never in the voucher total; omitted = the order's fee), sellNote / staffNote start blank (staff's own) and land on the voucher here so it never needs a re-edit for notes; the customer's website note is copied verbatim into the voucher's own read-only customerNote field, never into sellNote. The confirming login's name is stamped on the voucher and its activity log automatically. Then status confirmed is pushed to the website; a failed or switch-OFF push is recorded and retried on the next poll, never rolling the voucher back. Refuses (order stays pending) when no shipping is picked, on an unknown SKU, or on short Retail stock. Permission-gated: sell.website_orders (Admin always).",
     privileged: [
       websiteSyncContracts.pushWebsiteOrderStatus,
       websiteSyncContracts.fetchWebsiteOrderScreenshot,
@@ -12201,6 +12213,7 @@ export const Actions = {
       shippingFee: z.number(),
       sellNote: z.string(),
       staffNote: z.string(),
+      customerNote: z.string(),
       websiteStatusPushed: z.boolean(),
       websiteStatusError: z.string(),
     }),
@@ -12241,6 +12254,7 @@ export const Actions = {
         shippingFee: confirmed.shippingFee,
         sellNote: confirmed.sellNote,
         staffNote: confirmed.staffNote,
+        customerNote: confirmed.customerNote,
         websiteStatusPushed: push.pushed,
         websiteStatusError: push.error,
       };

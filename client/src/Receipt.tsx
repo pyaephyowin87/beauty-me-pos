@@ -61,6 +61,9 @@ export interface VoucherPrintInfo {
   websiteOrderNo?: string;
   sellNote: string;
   staffNote: string;
+  // Customer note (website vouchers): the customer's own note,
+  // prints in the info block only when filled.
+  customerNote?: string;
   shippingDetails: string;
   shippingStatus: string;
   addedBy: string;
@@ -97,6 +100,8 @@ export function VoucherInfoLines({
     lines.push(["Source", sourceLabel(info.sourceChannel, info.sourcePage)]);
   if (info.websiteOrderNo?.trim())
     lines.push(["Website order", info.websiteOrderNo.trim()]);
+  if (info.customerNote?.trim())
+    lines.push(["Customer note", info.customerNote.trim()]);
   if (info.sellNote.trim()) lines.push(["Sell note", info.sellNote.trim()]);
   if (info.staffNote.trim()) lines.push(["Staff note", info.staffNote.trim()]);
   if (showShippingStatus)

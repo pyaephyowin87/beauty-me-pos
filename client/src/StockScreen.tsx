@@ -3,7 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
-import { expiryBadge, flattenOptions, fmtDate, fmtDateTime, ks, num, optionLabel, stockAtLoc, todayStr, loadTransferBy, saveTransferBy, type FlatOption, type StockLocation, type ApiTransfer } from "./lib";
+import { fileToBase64 } from "@hatch/space-sdk/client";
+import { expiryBadge, flattenOptions, fmtDate, fmtDateTime, ks, num, optionLabel, stockAtLoc, todayStr, type FlatOption, type StockLocation, type ApiTransfer } from "./lib";
 import { useAuth } from "./auth";
 import { useLocations } from "./locations";
 import { DateRangeFilter, presetRangeMs, type DateRange } from "./DateRangeFilter";
@@ -671,6 +672,177 @@ function StockHistoryPanel({ optionId, productLabel }: { optionId: number; produ
   );
 }
 
+/** One active staff member from listTransferStaff (mover/checker
+ * picker source). Location membership = primary location or an
+ * access location (Users tab) — mirroring the server rule. */
+type TransferStaff = ApiResponse<typeof api, "listTransferStaff">["staff"][number];
+
+function staffBelongsTo(
+  u: { accessLocations: string[]; primaryLocation: string },
+  location: string,
+): boolean {
+  return u.primaryLocation === location || u.accessLocations.includes(location);
+}
+
+/** Picker options for one location: its own staff + Admins (Admin
+ * can do everything). When nobody belongs to the location yet (e.g.
+ * MLM Warehouse before anyone is assigned there), every active
+ * staff member is offered so the flow is not deadlocked — the
+ * server applies the identical fallback. */
+function staffOptionsFor(staff: TransferStaff[], location: string): TransferStaff[] {
+  const atLocation = staff.filter((u) => staffBelongsTo(u, location));
+  if (atLocation.length === 0) return staff;
+  const seen = new Set(atLocation.map((u) => u.id));
+  return [...atLocation, ...staff.filter((u) => u.isAdmin && !seen.has(u.id))];
+}
+
+/** A freshly picked receive-evidence photo, ready to send. */
+type PickedPhoto = { dataBase64: string; mimeType: string; previewUrl: string };
+
+/** Receive-evidence photo attach (Pyae, 2026-12-11): Camera
+ * (capture="environment" — rear camera on a phone) or Gallery,
+ * exactly the Purchase photo pattern. `max` 1 = the transfer sheet
+ * photo; up to 3 = the received-goods photos. Required before
+ * Received can be tapped — the parent enforces that. */
+function ReceivePhotoField({
+  label,
+  hint,
+  photos,
+  max,
+  onChange,
+  onError,
+}: {
+  label: string;
+  hint: string;
+  photos: PickedPhoto[];
+  max: number;
+  onChange: (photos: PickedPhoto[]) => void;
+  onError: (msg: string) => void;
+}) {
+  const cameraRef = useRef<HTMLInputElement>(null);
+  const galleryRef = useRef<HTMLInputElement>(null);
+
+  async function pick(file: File | undefined) {
+    if (!file) return;
+    if (file.type !== "image/jpeg" && file.type !== "image/png") {
+      onError("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      onError("ပုံက 5MB ထက် ကြီးနေပါတယ် — ပိုသေးတဲ့ ပုံ ရွေးပေးပါ");
+      return;
+    }
+    try {
+      const { dataBase64, mimeType } = await fileToBase64(file);
+      const picked = { dataBase64, mimeType, previewUrl: URL.createObjectURL(file) };
+      // Single-photo field replaces; multi-photo appends up to max.
+      if (max === 1) {
+        for (const old of photos) URL.revokeObjectURL(old.previewUrl);
+        onChange([picked]);
+      } else {
+        onChange([...photos, picked].slice(0, max));
+      }
+      onError("");
+    } catch {
+      onError("ပုံ ဖတ်လို့ မရပါ — နောက်တစ်ပုံ စမ်းကြည့်ပါ");
+    }
+  }
+
+  return (
+    <div>
+      <span className={labelCls}>
+        {label} <span className="text-[var(--danger)]">*</span>
+      </span>
+      <span className="block text-xs font-normal text-[var(--dim)]">{hint}</span>
+      <input
+        ref={cameraRef}
+        type="file"
+        accept="image/jpeg,image/png"
+        capture="environment"
+        className="hidden"
+        aria-label={`Camera နဲ့ ${label} ရိုက်မယ်`}
+        onChange={(e) => {
+          void pick(e.target.files?.[0]);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={galleryRef}
+        type="file"
+        accept="image/jpeg,image/png"
+        className="hidden"
+        aria-label={`Gallery က ${label} ရွေးမယ်`}
+        onChange={(e) => {
+          void pick(e.target.files?.[0]);
+          e.target.value = "";
+        }}
+      />
+      {photos.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap gap-2">
+          {photos.map((ph, i) => (
+            <div key={ph.previewUrl} className="relative">
+              <img
+                src={ph.previewUrl}
+                alt={`${label} ${i + 1}`}
+                className="h-24 w-24 rounded-xl border border-[var(--border)] object-cover"
+              />
+              <button
+                type="button"
+                aria-label={`${label} ${i + 1} ဖယ်မယ်`}
+                onClick={() => {
+                  URL.revokeObjectURL(ph.previewUrl);
+                  onChange(photos.filter((_, j) => j !== i));
+                }}
+                className="absolute -right-1.5 -top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-[var(--danger)] text-xs font-bold text-white"
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {photos.length < max && (
+        <div className="mt-1.5 grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => cameraRef.current?.click()}
+            className="flex flex-col items-center gap-1 rounded-xl border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-4 text-[var(--dim)]"
+          >
+            <span className="text-sm font-semibold">📷 Camera နဲ့ ရိုက်မယ်</span>
+            <span className="text-xs">{photos.length > 0 ? "နောက်တစ်ပုံ ထပ်ရိုက်မယ်" : "ဖုန်း camera နဲ့ တန်းရိုက်မယ်"}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => galleryRef.current?.click()}
+            className="flex flex-col items-center gap-1 rounded-xl border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-4 text-[var(--dim)]"
+          >
+            <span className="text-sm font-semibold">🖼 Gallery က ရွေးမယ်</span>
+            <span className="text-xs">{photos.length > 0 ? "နောက်တစ်ပုံ ထပ်ရွေးမယ်" : "ရိုက်ပြီးသား ပုံ ရွေးမယ်"}</span>
+          </button>
+        </div>
+      )}
+      {max === 1 && photos.length === 1 && (
+        <div className="mt-1.5 flex gap-2">
+          <button
+            type="button"
+            onClick={() => cameraRef.current?.click()}
+            className="rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-[13px] font-bold text-[var(--text)]"
+          >
+            Camera နဲ့ ပြန်ရိုက်မယ်
+          </button>
+          <button
+            type="button"
+            onClick={() => galleryRef.current?.click()}
+            className="rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-[13px] font-bold text-[var(--text)]"
+          >
+            ပြောင်းမယ်
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function StockScreen({
   onEditProduct,
   mode = "full",
@@ -704,10 +876,41 @@ export function StockScreen({
   // stays on the Admin-approval dialog, which is its own gate.)
   const canTransfer = can("stock.transfer");
   const canReceiveTransfer = can("stock.transfer_receive");
-  // Step-log actor: the logged-in user's name stamps who sent / who
-  // received a transfer; in setup mode (no login yet) the form's
-  // device-remembered name stands in.
+  // The logged-in account is the actor for every stamp (creator,
+  // receiver) — the server re-verifies and stamps it; nobody types
+  // a name anywhere in the transfer flow (Pyae, 2026-12-11).
   const myName = session?.user.name ?? "";
+  // Active staff for the mover/checker pickers + my own membership
+  // for the destination-only receive control (server-enforced too).
+  const transferStaff = useQuery({
+    queryKey: ["transferStaff", session?.user.id ?? 0],
+    queryFn: () => api.listTransferStaff({ viewerAuth }),
+    enabled: canTransfer || canReceiveTransfer,
+  });
+  const staffList = transferStaff.data?.staff ?? [];
+  const me = transferStaff.data?.me ?? (session
+    ? {
+        id: session.user.id,
+        name: session.user.name,
+        isAdmin,
+        accessLocations: session.user.accessLocations,
+        primaryLocation: session.user.primaryLocation,
+      }
+    : null);
+  /** Destination-only receive control (client mirror — the server
+   * refuses regardless): Admin always; otherwise destination-side
+   * staff who are neither the creator nor the mover. */
+  function canReceiveThis(t: ApiTransfer): boolean {
+    if (!canReceiveTransfer) return false;
+    if (isAdmin) return true;
+    if (!me) return staffList.length === 0; // setup mode stays open
+    if (!staffBelongsTo(me, t.toLocation)) return false;
+    if (t.createdByUserId !== null && t.createdByUserId === me.id) return false;
+    if (t.moverUserId !== null && t.moverUserId === me.id) return false;
+    if (t.createdByUserId === null && t.createdBy !== "" && t.createdBy === me.name) return false;
+    if (t.moverUserId === null && t.moverName !== "" && t.moverName === me.name) return false;
+    return true;
+  }
   // Transfer list date filter: the ONE standard Date Range filter
   // (default: This Year), applied server-side via listTransfers.
   const [tRange, setTRange] = useState<DateRange>(() => presetRangeMs("thisYear"));
@@ -776,7 +979,9 @@ export function StockScreen({
   const [shipMode, setShipMode] = useState<"rate" | "total">("total");
   const [tPaidBy, setTPaidBy] = useState<"company" | "other">("company");
   const [tNote, setTNote] = useState("");
-  const [tBy, setTBy] = useState(loadTransferBy());
+  // Mover / issuer pick (ရွှေ့သူ) — staff user id from the source
+  // location's dropdown; "" = not picked yet.
+  const [tMoverId, setTMoverId] = useState<number | "">("");
   const [pickNote, setPickNote] = useState("");
   const [scanOpen, setScanOpen] = useState(false);
   const [editing, setEditing] = useState<ApiTransfer | null>(null);
@@ -818,9 +1023,15 @@ export function StockScreen({
   // receiveQtys is keyed by pick id.
   const [receiveTarget, setReceiveTarget] = useState<ApiTransfer | null>(null);
   const [receiveQtys, setReceiveQtys] = useState<Record<number, number | "">>({});
-  const [receiveBy, setReceiveBy] = useState("");
+  // Checker pick (လက်ခံစစ်ဆေးသူ) + evidence photos — both required
+  // before Received can be tapped (Pyae, 2026-12-11).
+  const [checkerId, setCheckerId] = useState<number | "">("");
+  const [sheetPhotos, setSheetPhotos] = useState<PickedPhoto[]>([]);
+  const [goodsPhotos, setGoodsPhotos] = useState<PickedPhoto[]>([]);
   const [receiveNote, setReceiveNote] = useState("");
   const [receiveError, setReceiveError] = useState("");
+  // Detail photo viewer (tap a receive photo to enlarge).
+  const [viewPhoto, setViewPhoto] = useState<{ url: string; label: string } | null>(null);
   // List view mode: everything, or the Incoming view — only transfers on
   // the way (In Transit), i.e. what each destination is waiting to count.
   const [tView, setTView] = useState<"all" | "approval" | "incoming">("all");
@@ -875,6 +1086,7 @@ export function StockScreen({
     setShipMode("total");
     setTPaidBy("company");
     setTNote("");
+    setTMoverId("");
     setPickNote("");
     setScanOpen(false);
     setTError("");
@@ -898,7 +1110,7 @@ export function StockScreen({
     setShipMode("total");
     setTPaidBy(t.shippingPaidBy === "other" ? "other" : "company");
     setTNote(t.note);
-    setTBy(t.createdBy || loadTransferBy());
+    setTMoverId(t.moverUserId ?? "");
     // One line per picked batch — an item that moved from two batches
     // opens as two lines, matching the one-line-per-batch form.
     setTLines(
@@ -961,7 +1173,6 @@ export function StockScreen({
             transferId: editing.id,
             note: tNote.trim(),
             status: tStatus,
-            actorName: myName || tBy.trim(),
             viewerAuth,
           });
         }
@@ -969,12 +1180,11 @@ export function StockScreen({
           transferId: editing.id,
           note: tNote.trim(),
           status: tStatus,
-          actorName: myName || tBy.trim(),
           fromLocation: tFrom,
           toLocation: tTo,
           shippingCharges: tShipping === "" ? 0 : Number(tShipping),
           shippingPaidBy: tPaidBy,
-          createdBy: tBy.trim(),
+          moverUserId: tMoverId === "" ? undefined : tMoverId,
           items: payloadItems(),
           viewerAuth,
         });
@@ -986,13 +1196,12 @@ export function StockScreen({
         shippingCharges: tShipping === "" ? 0 : Number(tShipping),
         shippingPaidBy: tPaidBy,
         note: tNote.trim(),
-        createdBy: tBy.trim(),
+        moverUserId: tMoverId === "" ? undefined : tMoverId,
         items: payloadItems(),
         viewerAuth,
       });
     },
     onSuccess: (res) => {
-      saveTransferBy(tBy);
       const ref = "referenceNo" in res ? res.referenceNo : (editing?.referenceNo ?? "");
       setTNotice(
         editing
@@ -1016,6 +1225,10 @@ export function StockScreen({
       return;
     }
     if (!editing || editing.status === "pending") {
+      if (staffList.length > 0 && tMoverId === "") {
+        setTError("ရွှေ့သူ/ထုတ်ပေးသူ ကို ဝန်ထမ်း စာရင်းထဲက ရွေးပေးပါ — ပစ္စည်း စစ်/ထုတ်/ရွှေ့မယ့်သူ ဖြစ်ပါတယ်");
+        return;
+      }
       const chosen = tLines.filter((l) => l.optionId !== "");
       if (chosen.length === 0) {
         setTError("ပစ္စည်း အနည်းဆုံး တစ်ခု ရှာပြီး ထည့်ပါ");
@@ -1067,6 +1280,14 @@ export function StockScreen({
     // In Transit → Received goes through the receive-confirm sheet (the
     // destination counts what arrived) — never a plain status save.
     if (editing && editing.status === "in_transit" && tStatus === "completed") {
+      if (!canReceiveThis(editing)) {
+        setTError(
+          canReceiveTransfer
+            ? `ဒီ transfer ကို ${locLabel(editing.toLocation)} ဘက်က ဝန်ထမ်းပဲ လက်ခံလို့ ရပါတယ် — create လုပ်တဲ့သူ/ရွှေ့သူက ကိုယ့်ဟာကိုယ် လက်ခံလို့ မရပါ (Admin ကတော့ လက်ခံလို့ ရပါတယ်)`
+            : "Transfer လက်ခံခွင့် မရှိပါ — stock.transfer_receive permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ လက်ခံလို့ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
+        );
+        return;
+      }
       if (!canReceiveTransfer) {
         setTError(
           "Transfer လက်ခံခွင့် မရှိပါ — stock.transfer_receive permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ လက်ခံလို့ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
@@ -1085,7 +1306,6 @@ export function StockScreen({
     mutationFn: async (args: {
       transferId: number;
       status: "pending" | "in_transit" | "completed";
-      actorName?: string;
     }) => await api.updateTransferStatus({ ...args, viewerAuth }),
     onSuccess: () => {
       setListError("");
@@ -1102,7 +1322,11 @@ export function StockScreen({
     const qtys: Record<number, number> = {};
     for (const it of t.items) for (const b of it.batches) qtys[b.pickId] = b.qty;
     setReceiveQtys(qtys);
-    setReceiveBy(myName || loadTransferBy());
+    setCheckerId("");
+    for (const ph of [...sheetPhotos, ...goodsPhotos])
+      URL.revokeObjectURL(ph.previewUrl);
+    setSheetPhotos([]);
+    setGoodsPhotos([]);
     setReceiveNote("");
     setReceiveError("");
     setListError("");
@@ -1111,9 +1335,16 @@ export function StockScreen({
   const receiveMut = useMutation({
     mutationFn: async () => {
       if (!receiveTarget) throw new Error("Transfer မရွေးရသေးပါ");
+      const sheet = sheetPhotos[0];
+      if (!sheet) throw new Error("စာရွက်ပုံ တွဲပေးပါ");
       return await api.receiveTransfer({
         transferId: receiveTarget.id,
-        receivedBy: receiveBy.trim(),
+        checkerUserId: checkerId === "" ? undefined : checkerId,
+        sheetImage: { dataBase64: sheet.dataBase64, mimeType: sheet.mimeType },
+        goodsImages: goodsPhotos.map((ph) => ({
+          dataBase64: ph.dataBase64,
+          mimeType: ph.mimeType,
+        })),
         note: receiveNote.trim(),
         viewerAuth,
         lines: receiveTarget.items.flatMap((it) =>
@@ -1143,6 +1374,18 @@ export function StockScreen({
 
   function submitReceive() {
     if (!receiveTarget) return;
+    if (staffList.length > 0 && checkerId === "") {
+      setReceiveError("လက်ခံစစ်ဆေးသူ ကို ဝန်ထမ်း စာရင်းထဲက ရွေးပေးပါ — ပစ္စည်း ကိုယ်တိုင် စစ်တဲ့သူ ဖြစ်ပါတယ်");
+      return;
+    }
+    if (sheetPhotos.length === 0) {
+      setReceiveError("စာရွက်ပုံ တွဲပေးပါ — ပစ္စည်းနဲ့ အတူ လိုက်လာတဲ့ transfer စာရွက်ကို ရိုက်ပြီး တွဲပါ");
+      return;
+    }
+    if (goodsPhotos.length === 0) {
+      setReceiveError("လက်ခံတဲ့ ပစ္စည်းပုံ တွဲပေးပါ — ရောက်လာတဲ့ ပစ္စည်းကို ရိုက်ပြီး တွဲပါ");
+      return;
+    }
     for (const it of receiveTarget.items) {
       for (const b of it.batches) {
         const v = receiveQtys[b.pickId];
@@ -1187,7 +1430,6 @@ export function StockScreen({
         return await api.updateTransferStatus({
           transferId: adminGate.transfer.id,
           status: adminGate.target,
-          actorName: myName || adminGate.transfer.createdBy,
           adminApproval: approval,
           viewerAuth,
         });
@@ -1196,7 +1438,6 @@ export function StockScreen({
         transferId: adminGate.transfer.id,
         note: tNote.trim(),
         status: adminGate.target,
-        actorName: myName || tBy.trim(),
         adminApproval: approval,
         viewerAuth,
       });
@@ -1240,7 +1481,6 @@ export function StockScreen({
       if (approvalGate.kind === "approve")
         return await api.approveTransfer({
           transferId: approvalGate.transfer.id,
-          actorName: myName || approvalGate.transfer.createdBy,
           viewerAuth,
         });
       return await api.rejectTransfer({
@@ -2149,6 +2389,10 @@ export function StockScreen({
                         "Status",
                         "Shipping Charges",
                         "Created By",
+                        "Mover",
+                        "Approved By",
+                        "Checker",
+                        "Received By",
                         "Note",
                       ],
                       rows: transferRows.map((t) => [
@@ -2171,13 +2415,17 @@ export function StockScreen({
                             : "Pending (awaiting approval)",
                         t.shippingCharges,
                         t.createdBy,
+                        t.moverName,
+                        t.approvedBy,
+                        t.checkerName,
+                        t.receivedBy,
                         t.note,
                       ]),
                     }}
                   />
                   <DataTable
                     ariaLabel={isMlmMode ? "MLM Transfers" : "Stock Transfers"}
-                    minWidth={1160}
+                    minWidth={1420}
                   >
                     <thead>
                       <tr>
@@ -2191,7 +2439,11 @@ export function StockScreen({
                         <Th numeric>Received</Th>
                         <Th>Status</Th>
                         <Th numeric>Shipping</Th>
-                        <Th>Created By</Th>
+                        <Th>Create လုပ်သူ</Th>
+                        <Th>ရွှေ့သူ</Th>
+                        <Th>Approve</Th>
+                        <Th>စစ်ဆေးသူ</Th>
+                        <Th>Received နှိပ်သူ</Th>
                       </tr>
                     </thead>
                     <tbody>
@@ -2244,7 +2496,7 @@ export function StockScreen({
                                           onClick: () => openApprovalGate(t, "reject"),
                                         },
                                       t.status === "in_transit" &&
-                                        canReceiveTransfer && {
+                                        canReceiveThis(t) && {
                                           label: "📦 လက်ခံမယ်",
                                           ariaLabel: `${t.referenceNo} လက်ခံမယ်`,
                                           accent: true,
@@ -2353,13 +2605,18 @@ export function StockScreen({
                           );
                           return;
                         }
+                        if (!canReceiveThis(t)) {
+                          setListError(
+                            `ဒီ transfer ကို ${locLabel(t.toLocation)} ဘက်က ဝန်ထမ်းပဲ လက်ခံလို့ ရပါတယ် — create လုပ်တဲ့သူ/ရွှေ့သူက ကိုယ့်ဟာကိုယ် လက်ခံလို့ မရပါ (Admin ကတော့ လက်ခံလို့ ရပါတယ်)`,
+                          );
+                          return;
+                        }
                         openReceive(t);
                         return;
                       }
                       statusMut.mutate({
                         transferId: t.id,
                         status: target,
-                        actorName: myName || t.createdBy,
                       });
                     }}
                     disabled={statusMut.isPending}
@@ -2405,10 +2662,14 @@ export function StockScreen({
                                 )}
                               </Td>
                               <Td className="whitespace-nowrap">{t.createdBy || "—"}</Td>
+                              <Td className="whitespace-nowrap">{t.moverName || "—"}</Td>
+                              <Td className="whitespace-nowrap">{t.approvedBy || "—"}</Td>
+                              <Td className="whitespace-nowrap">{t.checkerName || "—"}</Td>
+                              <Td className="whitespace-nowrap">{t.receivedBy || "—"}</Td>
                             </tr>
                             {expandedId === t.id && (
                               <tr>
-                                <Td colSpan={11}>
+                                <Td colSpan={15}>
                                   <div className="mt-2 border-t border-[var(--border)] pt-2">
                     {/* Item detail as a table, like the Purchase View
                         (Pyae, 2026-12-09): one row per batch so Exp /
@@ -2554,24 +2815,82 @@ export function StockScreen({
                         received. */}
                     <div className="mt-1.5 space-y-0.5 text-[13px] text-[var(--dim)]">
                       <p>
-                        📝 ဖန်တီး: {t.createdBy || "—"} · {fmtDateTime(t.createdAt)}
+                        📝 Create လုပ်သူ: {t.createdBy || "—"} · {fmtDateTime(t.createdAt)}
+                      </p>
+                      <p>
+                        🚚 ရွှေ့သူ/ထုတ်ပေးသူ: {t.moverName || t.sentBy || "—"}
+                        {t.sentAt && ` · ပို့ပြီး ${fmtDateTime(t.sentAt)}`}
                       </p>
                       {t.approvalLog.map((l, li) => (
                         <p key={li}>
-                          {l.action === "approved" ? "✅ ခွင့်ပြု" : "❌ Reject"}:{" "}
+                          {l.action === "approved" ? "✅ Approve လုပ်သူ" : "❌ Reject လုပ်သူ"}:{" "}
                           {l.actorName || "Admin"} · {fmtDateTime(l.createdAt)}
                           {l.reason && ` · ${l.reason}`}
                         </p>
                       ))}
-                      {t.sentAt && (
+                      {t.approvalLog.length === 0 && t.approvedBy && (
                         <p>
-                          🚚 ပို့သူ: {t.sentBy || "—"} · {fmtDateTime(t.sentAt)}
+                          ✅ Approve လုပ်သူ: {t.approvedBy}
+                          {t.approvedAt && ` · ${fmtDateTime(t.approvedAt)}`}
                         </p>
+                      )}
+                      {(t.checkerName || t.receivedAt) && (
+                        <p>🔍 လက်ခံစစ်ဆေးသူ: {t.checkerName || "—"}</p>
                       )}
                       {t.receivedAt && (
                         <p>
-                          ✅ လက်ခံသူ: {t.receivedBy || "—"} · {fmtDateTime(t.receivedAt)}
+                          📦 Received နှိပ်သူ: {t.receivedBy || "—"} · {fmtDateTime(t.receivedAt)}
                         </p>
+                      )}
+                      {(t.receiveSheetImageUrl ||
+                        t.receiveGoodsImageUrls.some(Boolean)) && (
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          {t.receiveSheetImageUrl && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setViewPhoto({
+                                  url: t.receiveSheetImageUrl as string,
+                                  label: `${t.referenceNo} စာရွက်ပုံ`,
+                                })
+                              }
+                              aria-label={`${t.referenceNo} စာရွက်ပုံ ကြည့်မယ်`}
+                              className="text-left"
+                            >
+                              <img
+                                src={t.receiveSheetImageUrl}
+                                alt={`${t.referenceNo} စာရွက်ပုံ`}
+                                className="h-24 w-24 rounded-lg border border-[var(--border)] object-cover"
+                              />
+                              <span className="mt-0.5 block text-xs font-semibold">စာရွက်ပုံ</span>
+                            </button>
+                          )}
+                          {t.receiveGoodsImageUrls.map((url, gi) =>
+                            url ? (
+                              <button
+                                key={gi}
+                                type="button"
+                                onClick={() =>
+                                  setViewPhoto({
+                                    url,
+                                    label: `${t.referenceNo} ပစ္စည်းပုံ ${gi + 1}`,
+                                  })
+                                }
+                                aria-label={`${t.referenceNo} ပစ္စည်းပုံ ${gi + 1} ကြည့်မယ်`}
+                                className="text-left"
+                              >
+                                <img
+                                  src={url}
+                                  alt={`${t.referenceNo} လက်ခံတဲ့ ပစ္စည်းပုံ ${gi + 1}`}
+                                  className="h-24 w-24 rounded-lg border border-[var(--border)] object-cover"
+                                />
+                                <span className="mt-0.5 block text-xs font-semibold">
+                                  ပစ္စည်းပုံ {gi + 1}
+                                </span>
+                              </button>
+                            ) : null,
+                          )}
+                        </div>
                       )}
                       {t.status === "completed" &&
                         t.totalReceivedQty !== null &&
@@ -2640,6 +2959,7 @@ export function StockScreen({
                         value={tFrom}
                         onChange={(e) => {
                           setTFrom(e.target.value as StockLocation);
+                          setTMoverId("");
                           // Batches belong to a location — changing From
                           // clears each line's EXP pick so nothing stale
                           // is sent.
@@ -2826,15 +3146,34 @@ export function StockScreen({
                       </select>
                     </label>
                     <label className={labelCls}>
-                      ရွှေ့သူ (Created by)
-                      <input
-                        {...FIELDS.createTransfer.createdBy}
-                        value={tBy}
-                        onChange={(e) => setTBy(e.target.value)}
-                        placeholder="နာမည် — နောက်တစ်ခါ အလိုအလျောက် ဖြည့်ပေးပါမယ်"
-                        aria-label="ရွှေ့သူ နာမည်"
+                      ရွှေ့သူ/ထုတ်ပေးသူ (Mover) *
+                      <select
+                        value={tMoverId === "" ? "" : String(tMoverId)}
+                        onChange={(e) =>
+                          setTMoverId(e.target.value === "" ? "" : Number(e.target.value))
+                        }
+                        aria-label="ရွှေ့သူ ရွေးရန်"
                         className={`mt-0.5 ${inputCls}`}
-                      />
+                      >
+                        <option value="">— ဝန်ထမ်း ရွေးပါ —</option>
+                        {staffOptionsFor(staffList, tFrom).map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.name}
+                            {u.isAdmin ? " (Admin)" : ""}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="mt-0.5 block font-normal">
+                        ပစ္စည်း စစ်/ထုတ်/ရွှေ့မယ့်သူ — {locLabel(tFrom)} ဘက်က ဝန်ထမ်း စာရင်းထဲက ရွေးပါ။
+                        Create လုပ်သူက {myName || "login ဝင်ထားတဲ့ account"} (login ကနေ auto မှတ်ပါမယ်)။
+                        စာရွက်မှာ နှစ်ယောက်လုံး နာမည် ပါပါမယ်။
+                      </span>
+                      {staffList.length > 0 &&
+                        staffList.every((u) => !staffBelongsTo(u, tFrom)) && (
+                          <span className="mt-0.5 block font-semibold text-[var(--warn)]">
+                            {locLabel(tFrom)} ဘက်က ဝန်ထမ်း မသတ်မှတ်ရသေးလို့ ဝန်ထမ်း အားလုံး ပြထားပါတယ် — Users မှာ access location သတ်မှတ်ပေးပါ
+                          </span>
+                        )}
                     </label>
                   </div>
 
@@ -2987,8 +3326,12 @@ export function StockScreen({
                   <p className="mt-1 text-[13px] text-[var(--dim)]">
                     {locLabel(receiveTarget.fromLocation)} →{" "}
                     {locLabel(receiveTarget.toLocation)}
-                    {receiveTarget.sentBy &&
-                      ` · ပို့သူ ${receiveTarget.sentBy}${receiveTarget.sentAt ? ` (${fmtDateTime(receiveTarget.sentAt)})` : ""}`}
+                    {receiveTarget.createdBy &&
+                      ` · Create လုပ်သူ ${receiveTarget.createdBy}`}
+                    {(receiveTarget.moverName || receiveTarget.sentBy) &&
+                      ` · ရွှေ့သူ ${receiveTarget.moverName || receiveTarget.sentBy}`}
+                    {receiveTarget.approvedBy &&
+                      ` · Approve ${receiveTarget.approvedBy}`}
                   </p>
                   <p className="mt-1 text-[13px] text-[var(--dim)]">
                     ရောက်လာတဲ့ ပစ္စည်းကို ရေတွက်ပြီး လိုင်း တစ်ခုချင်း
@@ -3059,16 +3402,53 @@ export function StockScreen({
                   })()}
 
                   <label className={`${labelCls} mt-3 block`}>
-                    လက်ခံသူ (Received by)
-                    <input
-                      {...FIELDS.receiveTransfer.receivedBy}
-                      value={receiveBy}
-                      onChange={(e) => setReceiveBy(e.target.value)}
-                      placeholder="လက်ခံတဲ့ ဝန်ထမ်း နာမည်"
-                      aria-label="လက်ခံသူ နာမည်"
+                    လက်ခံစစ်ဆေးသူ (Checker) *
+                    <select
+                      value={checkerId === "" ? "" : String(checkerId)}
+                      onChange={(e) =>
+                        setCheckerId(e.target.value === "" ? "" : Number(e.target.value))
+                      }
+                      aria-label="လက်ခံစစ်ဆေးသူ ရွေးရန်"
                       className={`mt-0.5 ${inputCls}`}
-                    />
+                    >
+                      <option value="">— ဝန်ထမ်း ရွေးပါ —</option>
+                      {staffOptionsFor(staffList, receiveTarget.toLocation).map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.name}
+                          {u.isAdmin ? " (Admin)" : ""}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="mt-0.5 block font-normal">
+                      ပစ္စည်း ကိုယ်တိုင် စစ်တဲ့သူ — {locLabel(receiveTarget.toLocation)} ဘက်က ဝန်ထမ်း စာရင်းထဲက ရွေးပါ။
+                      လူကြီး ကိုယ်တိုင် စစ်ထားရင် လူကြီး နာမည်ကိုပဲ ရွေးပါ။
+                      Received နှိပ်သူက {myName || "login ဝင်ထားတဲ့ account"} (login ကနေ auto မှတ်ပါမယ်)။
+                    </span>
+                    {staffList.length > 0 &&
+                      staffList.every((u) => !staffBelongsTo(u, receiveTarget.toLocation)) && (
+                        <span className="mt-0.5 block font-semibold text-[var(--warn)]">
+                          {locLabel(receiveTarget.toLocation)} ဘက်က ဝန်ထမ်း မသတ်မှတ်ရသေးလို့ ဝန်ထမ်း အားလုံး ပြထားပါတယ် — Users မှာ access location သတ်မှတ်ပေးပါ
+                        </span>
+                      )}
                   </label>
+                  <div className="mt-3 space-y-3">
+                    <ReceivePhotoField
+                      label="စာရွက်ပုံ"
+                      hint="ပစ္စည်းနဲ့ အတူ လိုက်လာတဲ့ transfer စာရွက်ကို ရိုက်ပြီး တွဲပါ"
+                      photos={sheetPhotos}
+                      max={1}
+                      onChange={setSheetPhotos}
+                      onError={setReceiveError}
+                    />
+                    <ReceivePhotoField
+                      label="လက်ခံတဲ့ ပစ္စည်းပုံ"
+                      hint="ရောက်လာတဲ့ ပစ္စည်းကို ရိုက်ပြီး တွဲပါ (၃ ပုံအထိ ရပါတယ်)"
+                      photos={goodsPhotos}
+                      max={3}
+                      onChange={setGoodsPhotos}
+                      onError={setReceiveError}
+                    />
+                  </div>
                   <label className={`${labelCls} mt-2 block`}>
                     မှတ်ချက် (လျော့ရင် ဘာကြောင့်လဲ — Adjustment မှာ ပါပါမယ်)
                     <input
@@ -3089,10 +3469,27 @@ export function StockScreen({
                   )}
                 </div>
                 <div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+                  {(() => {
+                    const missing = [
+                      ...(staffList.length > 0 && checkerId === "" ? ["လက်ခံစစ်ဆေးသူ ရွေးရန်"] : []),
+                      ...(sheetPhotos.length === 0 ? ["စာရွက်ပုံ တွဲရန်"] : []),
+                      ...(goodsPhotos.length === 0 ? ["ပစ္စည်းပုံ တွဲရန်"] : []),
+                    ];
+                    return missing.length > 0 ? (
+                      <p className="mb-2 text-center text-[13px] font-semibold text-[var(--warn)]">
+                        Received မလုပ်ခင် လိုသေးတာ: {missing.join(" · ")}
+                      </p>
+                    ) : null;
+                  })()}
                   <button
                     type="button"
                     onClick={submitReceive}
-                    disabled={receiveMut.isPending}
+                    disabled={
+                      receiveMut.isPending ||
+                      (staffList.length > 0 && checkerId === "") ||
+                      sheetPhotos.length === 0 ||
+                      goodsPhotos.length === 0
+                    }
                     className="w-full rounded-lg bg-[var(--accent)] py-2.5 font-bold text-[var(--accent-ink)] disabled:opacity-50"
                   >
                     {receiveMut.isPending
@@ -3134,7 +3531,9 @@ export function StockScreen({
                   {locLabel(approvalGate.transfer.toLocation)} · စုစုပေါင်း{" "}
                   {num(approvalGate.transfer.totalQty)} ခု
                   {approvalGate.transfer.createdBy &&
-                    ` · တင်သူ ${approvalGate.transfer.createdBy}`}
+                    ` · Create လုပ်သူ ${approvalGate.transfer.createdBy}`}
+                  {approvalGate.transfer.moverName &&
+                    ` · ရွှေ့သူ ${approvalGate.transfer.moverName}`}
                 </p>
                 <DataTable ariaLabel="Transfer ပစ္စည်းများ" minWidth={420}>
                   <thead><tr><Th>Product</Th><Th numeric>Qty</Th></tr></thead>
@@ -3273,6 +3672,34 @@ export function StockScreen({
                   className="mt-2 w-full rounded-lg bg-[var(--surface-alt)] py-2.5 font-bold text-[var(--text)] disabled:opacity-50"
                 >
                   မလုပ်တော့ပါ
+                </button>
+              </div>
+            </div>
+          )}
+
+          {viewPhoto && (
+            <div
+              className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 p-4"
+              role="dialog"
+              aria-modal="true"
+              aria-label={viewPhoto.label}
+              onClick={() => setViewPhoto(null)}
+            >
+              <div className="max-h-full w-full max-w-2xl">
+                <img
+                  src={viewPhoto.url}
+                  alt={viewPhoto.label}
+                  className="max-h-[80dvh] w-full rounded-xl object-contain"
+                />
+                <p className="mt-2 text-center text-sm font-semibold text-white">
+                  {viewPhoto.label}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setViewPhoto(null)}
+                  className="mx-auto mt-2 block rounded-lg bg-white px-5 py-2 font-bold text-black"
+                >
+                  ပိတ်မယ်
                 </button>
               </div>
             </div>

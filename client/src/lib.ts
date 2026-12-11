@@ -305,23 +305,3 @@ export function saveSaleLocation(loc: SaleLocation) {
     // ignore
   }
 }
-
-/** The transfer form's "created by" name is remembered on this device and
- * auto-filled next time, so the person moving stock doesn't retype it. */
-const TRANSFER_BY_KEY = "bm-pos-transfer-by";
-
-export function loadTransferBy(): string {
-  try {
-    return localStorage.getItem(TRANSFER_BY_KEY) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-export function saveTransferBy(name: string) {
-  try {
-    if (name.trim()) localStorage.setItem(TRANSFER_BY_KEY, name.trim());
-  } catch {
-    // ignore
-  }
-}

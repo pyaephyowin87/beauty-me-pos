@@ -1,13 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
-import {
-fmtDateTime,
-ks,
-loadTransferBy,
-num,
-saveTransferBy,
-} from "./lib";
+import { fmtDateTime, ks, num } from "./lib";
 import {
   DEFAULT_RETAIL_REMARK,
   DEFAULT_WHOLESALE_REMARK,
@@ -118,7 +112,6 @@ export function SellDetailsModal({
 
   const addMut = useMutation({
     mutationFn: async (v: PaymentFormValues) => {
-      saveTransferBy(v.byWhom);
       return await api.addSalePayment({
         saleId,
         amount: v.amount,
@@ -135,7 +128,6 @@ export function SellDetailsModal({
           paidAt: l.paidAt || undefined,
           image: l.image,
         })),
-        byWhom: v.byWhom,
         viewerAuth,
       });
     },
@@ -144,7 +136,6 @@ export function SellDetailsModal({
   });
   const editMut = useMutation({
     mutationFn: async (v: PaymentFormValues & { paymentId: number }) => {
-      saveTransferBy(v.byWhom);
       return await api.updateSalePayment({
         paymentId: v.paymentId,
         amount: v.amount,
@@ -153,7 +144,6 @@ export function SellDetailsModal({
         paidAt: v.paidAt || undefined,
         image: v.image,
         removeImage: v.removeImage,
-        byWhom: v.byWhom,
         viewerAuth,
       });
     },
@@ -162,11 +152,7 @@ export function SellDetailsModal({
   });
   const delMut = useMutation({
     mutationFn: async (paymentId: number) =>
-      await api.deleteSalePayment({
-        paymentId,
-        byWhom: loadTransferBy(),
-        viewerAuth,
-      }),
+      await api.deleteSalePayment({ paymentId, viewerAuth }),
     onSuccess: done,
     onError: (e) =>
       setListError(e instanceof Error ? e.message : "ဖျက်လို့ မရပါ"),
@@ -176,7 +162,7 @@ export function SellDetailsModal({
       await api.updateSaleShippingStatus({
         saleId,
         shippingStatus: next,
-        byWhom: loadTransferBy(),
+        viewerAuth,
       }),
     onSuccess: () => queryClient.invalidateQueries(),
     onError: (e) =>
@@ -638,21 +624,18 @@ export function SellDetailsModal({
                     method: visiblePaymentMethods[0]?.code ?? "cash",
                     note: "",
                     paidAt: todayPaidAt(),
-                    byWhom: loadTransferBy(),
                   }
                 : {
                     amount: form.payment.amount,
                     method: form.payment.method,
                     note: form.payment.note,
                     paidAt: form.payment.paidAt.slice(0, 10),
-                    byWhom: loadTransferBy(),
                     imageUrl: form.payment.imageUrl,
                   }
             }
             maxAmount={
               form.mode === "add" ? s.dueAmount : s.dueAmount + form.payment.amount
             }
-            showBy
             allowMultiple={form.mode === "add"}
             error={formError}
             pending={addMut.isPending || editMut.isPending}

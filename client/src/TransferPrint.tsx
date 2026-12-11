@@ -7,10 +7,14 @@ export const TRANSFER_STATUS_LABELS: Record<string, string> = {
   completed: "Received",
 };
 
-/** Printable stock transfer document (A4-friendly). Rendered inside a
- * modal; the print CSS in theme.css isolates `.transfer-sheet` so only
- * the document prints. Ends with signature lines for the giver
- * (ထုတ်ပေးသူ) and the receiver (လက်ခံသူ). */
+/** Printable stock transfer document (A4-friendly) — the ONE sheet
+ * printed once by the creator at create time; it travels with the
+ * goods (Pyae, 2026-12-11), so it carries the creator + mover names
+ * up front, and the approver / checker / receiver names fill in on
+ * a later reprint. Rendered inside a modal; the print CSS in
+ * theme.css isolates `.transfer-sheet` so only the document prints.
+ * Ends with signature lines for the mover/giver (ရွှေ့သူ/ထုတ်ပေးသူ)
+ * and the receiving checker (လက်ခံစစ်ဆေးသူ). */
 export function TransferSheet({ transfer }: { transfer: ApiTransfer }) {
   const { settings, label } = useLocations();
   const t = transfer;
@@ -48,20 +52,29 @@ export function TransferSheet({ transfer }: { transfer: ApiTransfer }) {
           <span className="text-black/60">Status:</span>{" "}
           <span className="font-bold">{TRANSFER_STATUS_LABELS[t.status] ?? t.status}</span>
         </p>
-        {t.createdBy && (
+        <p>
+          <span className="text-black/60">Create လုပ်သူ:</span>{" "}
+          <span className="font-bold">{t.createdBy || "—"}</span>
+        </p>
+        <p>
+          <span className="text-black/60">ရွှေ့သူ/ထုတ်ပေးသူ:</span>{" "}
+          <span className="font-bold">{t.moverName || t.sentBy || "—"}</span>
+          {t.sentAt ? ` · ပို့ပြီး ${fmtDateTime(t.sentAt)}` : ""}
+        </p>
+        {t.approvedBy && (
           <p>
-            <span className="text-black/60">ရွှေ့သူ:</span> {t.createdBy}
+            <span className="text-black/60">Approve လုပ်သူ:</span> {t.approvedBy}
+            {t.approvedAt ? ` · ${fmtDateTime(t.approvedAt)}` : ""}
           </p>
         )}
-        {t.sentBy && (
+        {t.checkerName && (
           <p>
-            <span className="text-black/60">ပို့သူ (Sent by):</span> {t.sentBy}
-            {t.sentAt ? ` · ${fmtDateTime(t.sentAt)}` : ""}
+            <span className="text-black/60">လက်ခံစစ်ဆေးသူ:</span> {t.checkerName}
           </p>
         )}
         {t.receivedBy && (
           <p>
-            <span className="text-black/60">လက်ခံသူ (Received by):</span> {t.receivedBy}
+            <span className="text-black/60">Received နှိပ်သူ:</span> {t.receivedBy}
             {t.receivedAt ? ` · ${fmtDateTime(t.receivedAt)}` : ""}
           </p>
         )}
@@ -139,7 +152,7 @@ export function TransferSheet({ transfer }: { transfer: ApiTransfer }) {
       <div className="mt-14 grid grid-cols-2 gap-10 text-sm">
         <div>
           <div className="border-b border-black" />
-          <p className="mt-2 font-bold">ထုတ်ပေးသူ (Given by){t.sentBy ? ` — ${t.sentBy}` : ""}</p>
+          <p className="mt-2 font-bold">ရွှေ့သူ/ထုတ်ပေးသူ (Given by){(t.moverName || t.sentBy) ? ` — ${t.moverName || t.sentBy}` : ""}</p>
           <p className="mt-6 text-black/60">
             ရက်စွဲ: {t.sentAt ? fmtDateTime(t.sentAt) : "……………………"}
           </p>
@@ -147,7 +160,7 @@ export function TransferSheet({ transfer }: { transfer: ApiTransfer }) {
         <div>
           <div className="border-b border-black" />
           <p className="mt-2 font-bold">
-            လက်ခံသူ (Received by){t.receivedBy ? ` — ${t.receivedBy}` : ""}
+            လက်ခံစစ်ဆေးသူ (Checked by){t.checkerName ? ` — ${t.checkerName}` : ""}
           </p>
           <p className="mt-6 text-black/60">
             ရက်စွဲ: {t.receivedAt ? fmtDateTime(t.receivedAt) : "……………………"}

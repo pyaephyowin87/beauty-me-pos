@@ -797,7 +797,6 @@ function IssueView({ items, canIssue }: { items: StnItem[]; canIssue: boolean })
         qty: parseInt(qty, 10) || 0,
         takenBy: takenBy.trim(),
         purpose: purpose.trim(),
-        createdBy: session?.user.name ?? "",
         today: todayStr(),
         viewerAuth,
       });
@@ -1051,7 +1050,7 @@ function IssueView({ items, canIssue }: { items: StnItem[]; canIssue: boolean })
 type PurchaseLine = { item: StnItem; qty: string; cost: string };
 
 function PurchaseView({ items, canPurchase }: { items: StnItem[]; canPurchase: boolean }) {
-  const { viewerAuth, session } = useAuth();
+  const { viewerAuth } = useAuth();
   const qc = useQueryClient();
   const [mode, setMode] = useState<"list" | "add">("list");
   const [supplier, setSupplier] = useState("");
@@ -1161,7 +1160,6 @@ function PurchaseView({ items, canPurchase }: { items: StnItem[]; canPurchase: b
       const res = await api.createStationeryPurchase({
         supplier: supplier.trim(),
         note: note.trim(),
-        createdBy: session?.user.name ?? "",
         items: lines.map((l) => ({
           itemId: l.item.id,
           qty: parseInt(l.qty, 10) || 0,
@@ -1798,7 +1796,7 @@ function StationeryPurchasePhotoEditor({
 // ---------------- monthly count (stationery adjustment) ----------------
 
 function CountView({ items, canAdjust }: { items: StnItem[]; canAdjust: boolean }) {
-  const { viewerAuth, session } = useAuth();
+  const { viewerAuth } = useAuth();
   const qc = useQueryClient();
   const [range, setRange] = useState<DateRange>(() => presetRangeMs("thisYear"));
   const [search, setSearch] = useState("");
@@ -1837,7 +1835,6 @@ function CountView({ items, canAdjust }: { items: StnItem[]; canAdjust: boolean 
       await api.createStationeryAdjustment({
         reason: reason as "count_error" | "damaged" | "expired" | "lost" | "other",
         note: note.trim(),
-        createdBy: session?.user.name ?? "",
         items: lines,
         viewerAuth,
       }),

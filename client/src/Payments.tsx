@@ -7,9 +7,10 @@ import { useLocations } from "./locations";
 import { DataTable, Td, Th } from "./DataTable";
 
 // The purchase-payment and sale-payment actions share identical field
-// limits (amount 1..1,000,000,000, note ≤500, byWhom ≤100), so the shared
-// form spreads one action's fields — the server enforces the same limits
-// on both.
+// limits (amount 1..1,000,000,000, note ≤500), so the shared form
+// spreads one action's fields — the server enforces the same limits
+// on both. There is no "By" field: the activity log stamps the
+// logged-in account's name server-side (Pyae, 2026-12-11).
 const FIELDS = actionFields<typeof Actions>();
 
 /** One payment record as both View Payments lists render it (purchase
@@ -47,7 +48,6 @@ export type PaymentFormValues = {
   method: string;
   note: string;
   paidAt: string;
-  byWhom: string;
   /** New screenshot to attach (replaces any existing one). */
   image?: { dataBase64: string; mimeType: string };
   /** Clear the existing screenshot (edit form only). */
@@ -419,7 +419,6 @@ export function PaymentFormModal({
   header,
   initial,
   maxAmount,
-  showBy,
   allowMultiple = false,
   error,
   pending,
@@ -433,12 +432,10 @@ export function PaymentFormModal({
     method: string;
     note: string;
     paidAt: string;
-    byWhom: string;
     /** Saved screenshot on an edit form (null on add / none attached). */
     imageUrl?: string | null;
   };
   maxAmount: number;
-  showBy: boolean;
   /** Add mode: allow "+ လိုင်းထပ်ထည့်မယ်" extra payment lines. */
   allowMultiple?: boolean;
   error: string;
@@ -459,7 +456,6 @@ export function PaymentFormModal({
       imageRemoved: false,
     },
   ]);
-  const [byWhom, setByWhom] = useState(initial.byWhom);
   const [localError, setLocalError] = useState("");
   const total = lines.reduce((s, l) => s + (Number(l.amount) || 0), 0);
   const overDue = allowMultiple && total > maxAmount;
@@ -545,7 +541,6 @@ export function PaymentFormModal({
       method: first.method,
       note: first.note.trim(),
       paidAt: first.paidAt,
-      byWhom: byWhom.trim(),
       image: first.picked
         ? { dataBase64: first.picked.dataBase64, mimeType: first.picked.mimeType }
         : undefined,
@@ -734,18 +729,6 @@ export function PaymentFormModal({
                   </p>
                 )}
               </div>
-            )}
-            {showBy && (
-              <label className={labelCls}>
-                လုပ်ဆောင်သူ (By)
-                <input
-                  {...FIELDS.addSalePayment.byWhom}
-                  value={byWhom}
-                  onChange={(e) => setByWhom(e.target.value)}
-                  aria-label="လုပ်ဆောင်သူ နာမည်"
-                  className={`mt-0.5 ${inputCls}`}
-                />
-              </label>
             )}
           </div>
           {(localError || error) && (

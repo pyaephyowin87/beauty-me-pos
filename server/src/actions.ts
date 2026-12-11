@@ -313,6 +313,15 @@ const paymentImage = z
   .object({ dataBase64: z.string().min(1).max(14000000), mimeType: z.string() })
   .optional();
 
+/** One REQUIRED receive-evidence photo (transfer sheet / received
+ * goods, Pyae 2026-12-11) — same JPEG/PNG base64 shape as the
+ * payment screenshot, but never optional: receiveTransfer refuses
+ * without the sheet photo + at least one goods photo. */
+const receivePhoto = z.object({
+  dataBase64: z.string().min(1).max(14000000),
+  mimeType: z.string(),
+});
+
 /** One line of a multi-line Add payment (Pyae, 2026-12-10 — a split
  * transfer entered as 2–3 payment lines in ONE dialog save, sell
  * voucher and purchase alike). Each line becomes its own payment
@@ -842,10 +851,10 @@ function parseLocations(raw: string): StockLocationT[] {
   try {
     const v = JSON.parse(raw) as unknown;
     if (!Array.isArray(v)) return [];
-    return v.filter(
-      (x): x is StockLocationT =>
-        x === "retail" || x === "wholesale" || x === "warehouse",
-    );
+    // Any registered location code counts (retail / wholesale /
+    // warehouse built-ins, mlm_warehouse, and Admin-added codes) —
+    // filtering to the three built-ins silently dropped MLM access.
+    return v.filter((x): x is StockLocationT => typeof x === "string" && x !== "");
   } catch {
     return [];
   }
@@ -1317,18 +1326,142 @@ async function verifiedLoginName(
   ctx: Ctx,
   auth: ViewerAuth,
 ): Promise<string> {
-  if (!auth) return "";
+  return (await verifiedLoginUser(ctx, auth))?.name ?? "";
+}
+
+/** The verified logged-in staff user (any role), or null when
+ * viewerAuth does not verify / setup mode. This is THE identity
+ * source for every "who did this" stamp (Pyae, 2026-12-11): the
+ * server records the LOGIN account's name/id itself — a name sent
+ * by the client is never trusted or stored. */
+type LoginUser = {
+  id: number;
+  name: string;
+  isAdmin: boolean;
+  accessLocations: string[];
+  primaryLocation: string;
+};
+
+async function verifiedLoginUser(
+  ctx: Ctx,
+  auth: ViewerAuth,
+): Promise<LoginUser | null> {
+  if (!auth) return null;
   const db = ctx.db<typeof schema>();
   const [u] = await db
     .select()
     .from(schema.staffUsers)
     .where(eq(schema.staffUsers.phone, auth.phone))
     .limit(1);
-  if (!u || !u.isActive || !u.allowLogin) return "";
+  if (!u || !u.isActive || !u.allowLogin) return null;
   const stored = auth.kind === "pin" ? u.pinHash : u.passwordHash;
-  if (!stored) return "";
-  if (!(await verifySecret(auth.secret, stored))) return "";
-  return u.name;
+  if (!stored) return null;
+  if (!(await verifySecret(auth.secret, stored))) return null;
+  let isAdmin = false;
+  if (u.roleId) {
+    const [role] = await db
+      .select()
+      .from(schema.roles)
+      .where(eq(schema.roles.id, u.roleId))
+      .limit(1);
+    isAdmin = role?.name === BUILTIN_ADMIN_NAME;
+  }
+  return {
+    id: u.id,
+    name: u.name,
+    isAdmin,
+    accessLocations: parseLocations(u.accessLocations),
+    primaryLocation: u.primaryLocation,
+  };
+}
+
+/** True while no staff user exists (setup mode — nobody can log in
+ * yet, so the pickers/controls that need a staff list stay open,
+ * exactly like the permission gates). */
+async function inSetupMode(ctx: Ctx): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const count = await db
+    .select({ c: sql<number>`count(*)` })
+    .from(schema.staffUsers);
+  return (count[0]?.c ?? 0) === 0;
+}
+
+/** A staff row reduced to what the transfer pickers / controls need. */
+type StaffAtLocation = {
+  id: number;
+  name: string;
+  isAdmin: boolean;
+  accessLocations: string[];
+  primaryLocation: string;
+};
+
+/** Does this staff member belong to a location? Their primary
+ * location, or one of their access locations (Users tab). */
+function staffBelongsTo(
+  u: { accessLocations: string[]; primaryLocation: string },
+  location: string,
+): boolean {
+  return u.primaryLocation === location || u.accessLocations.includes(location);
+}
+
+/** Every ACTIVE staff user (the mover/checker picker source), with
+ * their Admin flag and location membership. Inactive users never
+ * appear — a picked mover/checker must be a current staff member. */
+async function activeStaff(ctx: Ctx): Promise<StaffAtLocation[]> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.staffUsers)
+    .where(eq(schema.staffUsers.isActive, true))
+    .orderBy(asc(schema.staffUsers.name));
+  const roleRows = await db.select().from(schema.roles);
+  const adminRoleIds = new Set(
+    roleRows.filter((r) => r.name === BUILTIN_ADMIN_NAME).map((r) => r.id),
+  );
+  return rows.map((u) => ({
+    id: u.id,
+    name: u.name,
+    isAdmin: u.roleId !== null && adminRoleIds.has(u.roleId),
+    accessLocations: parseLocations(u.accessLocations),
+    primaryLocation: u.primaryLocation,
+  }));
+}
+
+/** Validate a picked mover/checker (Pyae, 2026-12-11): the pick is a
+ * staff user id from the dropdown — the server re-checks it here so
+ * a client cannot invent a name. The picked person must be active
+ * staff belonging to `location` (the transfer's source for the
+ * mover, destination for the checker); an Admin may always be
+ * picked (Admin can do everything). When NO active staff belong to
+ * the location at all (e.g. MLM Warehouse before anyone is assigned
+ * there), any active staff member may be picked so the flow is not
+ * deadlocked — the picker shows the same fallback list. Returns the
+ * picked staff row (its name is the snapshot stored on the
+ * transfer). Setup mode (no staff users at all) returns null and
+ * the caller stores no pick. */
+async function requirePickedStaff(
+  ctx: Ctx,
+  userId: number | undefined,
+  location: string,
+  what: string,
+): Promise<StaffAtLocation | null> {
+  const staff = await activeStaff(ctx);
+  if (staff.length === 0) return null; // setup mode — no staff to pick
+  if (!userId)
+    throw new Error(`${what} ကို ဝန်ထမ်း စာရင်းထဲက ရွေးပေးပါ — နာမည် ရိုက်ထည့်လို့ မရပါ`);
+  const picked = staff.find((u) => u.id === userId);
+  if (!picked)
+    throw new Error(`${what} အဖြစ် ရွေးထားတဲ့ ဝန်ထမ်း မတွေ့ပါ — စာရင်းထဲက ပြန်ရွေးပေးပါ`);
+  const atLocation = staff.filter((u) => staffBelongsTo(u, location));
+  if (
+    atLocation.length > 0 &&
+    !picked.isAdmin &&
+    !staffBelongsTo(picked, location)
+  )
+    throw new Error(
+      `${what} က ${locLabel(location)} ဘက်က ဝန်ထမ်းပဲ ဖြစ်ရပါမယ် — ${picked.name} က အဲ့နေရာမှာ မရှိပါ၊ စာရင်းထဲက ပြန်ရွေးပေးပါ`,
+    );
+  return picked;
 }
 
 /** Gate for approving / rejecting a Pending transfer's send (Pyae,
@@ -2379,7 +2512,7 @@ async function requirePaymentMethod(ctx: Ctx, code: string): Promise<void> {
  * image was sent). Same JPEG/PNG rule as the Expense photo. */
 async function storePaymentImage(
   ctx: Ctx,
-  kind: "purchase" | "sale" | "supplier",
+  kind: "purchase" | "sale" | "supplier" | "transfer-sheet" | "transfer-goods",
   image: { dataBase64: string; mimeType: string } | undefined,
 ): Promise<string | null> {
   if (!image) return null;
@@ -2974,19 +3107,43 @@ async function transitionStatements(
     }
   }
   // Header: the new status + the step-log stamps for this move.
+  // `actorName` is the verified LOGIN name resolved by the caller
+  // (Pyae, 2026-12-11 — never a client-sent name); the mover stamp
+  // prefers the picked mover (ရွှေ့သူ), who physically sends it.
   const actor = actorName || t.createdBy;
   const headerPatch: {
     status: schema.TransferStatus;
     sentBy?: string;
     sentAt?: Date | null;
     receivedBy?: string;
+    receivedByUserId?: number | null;
     receivedAt?: Date | null;
+    checkerUserId?: number | null;
+    checkerName?: string;
+    receiveSheetImageBlobKey?: string | null;
+    receiveGoodsImageBlobKey?: string | null;
+    receiveGoodsImageBlobKey2?: string | null;
+    receiveGoodsImageBlobKey3?: string | null;
     approvedBy?: string;
     approvedAt?: Date | null;
     rejectedBy?: string;
     rejectedAt?: Date | null;
     rejectReason?: string;
   } = { status: target };
+  // Undoing a receipt clears everything the receive step stamped —
+  // receiver, checker and the evidence photos — so a later re-receive
+  // starts clean and the detail never shows a stale receipt.
+  const clearReceipt = () => {
+    headerPatch.receivedBy = "";
+    headerPatch.receivedByUserId = null;
+    headerPatch.receivedAt = null;
+    headerPatch.checkerUserId = null;
+    headerPatch.checkerName = "";
+    headerPatch.receiveSheetImageBlobKey = null;
+    headerPatch.receiveGoodsImageBlobKey = null;
+    headerPatch.receiveGoodsImageBlobKey2 = null;
+    headerPatch.receiveGoodsImageBlobKey3 = null;
+  };
   if (target === "pending") {
     // Back to the start: neither step has happened any more, and the
     // send approval is spent — sending again needs a fresh Admin
@@ -2994,8 +3151,7 @@ async function transitionStatements(
     // stays in stock_transfer_approval_log.
     headerPatch.sentBy = "";
     headerPatch.sentAt = null;
-    headerPatch.receivedBy = "";
-    headerPatch.receivedAt = null;
+    clearReceipt();
     headerPatch.approvedBy = "";
     headerPatch.approvedAt = null;
     headerPatch.rejectedBy = "";
@@ -3003,16 +3159,15 @@ async function transitionStatements(
     headerPatch.rejectReason = "";
   } else if (target === "in_transit") {
     if (from === "pending") {
-      headerPatch.sentBy = actor;
+      headerPatch.sentBy = t.moverName || actor;
       headerPatch.sentAt = now;
     } else {
       // Completed → In Transit: the send stands, the receipt is undone.
-      headerPatch.receivedBy = "";
-      headerPatch.receivedAt = null;
+      clearReceipt();
     }
   } else {
     // Direct completion from Pending: sent and received in one step.
-    headerPatch.sentBy = t.sentBy || actor;
+    headerPatch.sentBy = t.sentBy || t.moverName || actor;
     headerPatch.sentAt = t.sentAt ?? now;
     headerPatch.receivedBy = actor;
     headerPatch.receivedAt = now;
@@ -3054,6 +3209,9 @@ async function insertPurchase(
     note: string;
     location: StockLocationT;
     items: PurchaseLineInput[];
+    /** Verified login name of who recorded the purchase (Pyae,
+     * 2026-12-11) — resolved by the caller from viewerAuth. */
+    createdBy?: string;
   },
 ): Promise<{ id: number; totalCost: number }> {
   const db = ctx.db<typeof schema>();
@@ -3081,6 +3239,7 @@ async function insertPurchase(
       note: args.note,
       location: args.location,
       totalCost,
+      createdBy: args.createdBy ?? "",
     })
     .returning({ id: schema.purchases.id });
   const purchaseId = inserted[0]?.id;
@@ -3840,7 +3999,10 @@ export const Actions = {
     response: z.object({ id: z.number(), totalCost: z.number() }),
     async handler(ctx, args) {
       await requirePermission(ctx, args.viewerAuth, "purchase.add", "Purchase ထည့်ခွင့်");
-      const res = await insertPurchase(ctx, args);
+      const res = await insertPurchase(ctx, {
+        ...args,
+        createdBy: await verifiedLoginName(ctx, args.viewerAuth),
+      });
       ctx.invalidateQueries();
       return res;
     },
@@ -3931,6 +4093,7 @@ export const Actions = {
         note: args.note,
         location: args.location,
         items,
+        createdBy: await verifiedLoginName(ctx, args.viewerAuth),
       });
       ctx.invalidateQueries();
       return { ...res, importedRows: items.length };
@@ -3963,6 +4126,7 @@ export const Actions = {
           imageUrl: z.string().nullable(),
           imageUrls: z.array(z.string().nullable()),
           createdAt: z.string(),
+          createdBy: z.string(),
           editedBy: z.string(),
           editedAt: z.string().nullable(),
           items: z.array(
@@ -4031,6 +4195,7 @@ export const Actions = {
           imageUrl: imageUrls.find((u) => u !== null) ?? null,
           imageUrls,
           createdAt: pur.createdAt.toISOString(),
+          createdBy: pur.createdBy,
           editedBy: pur.editedBy,
           editedAt: pur.editedAt ? pur.editedAt.toISOString() : null,
           items: items.map((i) => ({
@@ -4074,7 +4239,6 @@ export const Actions = {
         )
         .min(1)
         .max(1000),
-      editedBy: z.string().trim().max(100).default(""),
       viewerAuth,
     }),
     response: z.object({
@@ -4331,7 +4495,9 @@ export const Actions = {
             supplierId,
             note: args.note,
             totalCost,
-            editedBy: args.editedBy,
+            // Editor stamp = the verified login name (Pyae,
+            // 2026-12-11), never a client-sent name.
+            editedBy: await verifiedLoginName(ctx, args.viewerAuth),
             editedAt: new Date(),
           })
           .where(eq(schema.purchases.id, purchase.id)),
@@ -4758,9 +4924,45 @@ export const Actions = {
     },
   }),
 
+  listTransferStaff: defineAction({
+    description:
+      "Lists the ACTIVE staff users for the transfer mover/checker pickers (Pyae, 2026-12-11): id, name, Admin flag, access locations and primary location — the client filters to the source location for the mover (ရွှေ့သူ) dropdown and the destination location for the checker (လက်ခံစစ်ဆေးသူ) dropdown, always including Admins, and falls back to all active staff when nobody belongs to that location yet. Also returns the verified login's own id/Admin/location membership so the client can hide the Received button from source-side staff (the server enforces the same destination-only rule in receiveTransfer regardless). No phone, salary or hash ever leaves here. Permission-gated: stock.transfer or stock.transfer_receive (setup mode open).",
+    request: z.object({ viewerAuth }),
+    response: z.object({
+      staff: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          isAdmin: z.boolean(),
+          accessLocations: z.array(z.string()),
+          primaryLocation: z.string(),
+        }),
+      ),
+      me: z
+        .object({
+          id: z.number(),
+          name: z.string(),
+          isAdmin: z.boolean(),
+          accessLocations: z.array(z.string()),
+          primaryLocation: z.string(),
+        })
+        .nullable(),
+    }),
+    async handler(ctx, args) {
+      const perms = await viewerPermissions(ctx, args.viewerAuth);
+      if (!perms.has("stock.transfer") && !perms.has("stock.transfer_receive"))
+        throw new Error(
+          "Transfer ဝန်ထမ်း စာရင်း ကြည့်ခွင့် မရှိပါ — stock.transfer သို့မဟုတ် stock.transfer_receive permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
+        );
+      const staff = await activeStaff(ctx);
+      const me = await verifiedLoginUser(ctx, args.viewerAuth);
+      return { staff, me };
+    },
+  }),
+
   createTransfer: defineAction({
     description:
-      "Creates a stock transfer document: auto Reference No (ST-YYYYMMDD-NNNN), from/to locations, shipping charges (the trip's TOTAL transport cost), notes, created-by, and one or more product lines — each line moves the EXACT source batches the user picked (grouped by expiry, FIFO). Owner-approval gate (Pyae, 2026-12-09): a transfer is ALWAYS created Pending (the awaiting-approval queue, no stock moves) — creating it already In Transit / Completed is refused; only approveTransfer (logged-in Admin account) sends it, deducting the picked batches at the source, and receiveTransfer then lands it at the destination. Shipping treatment splits by route (Pyae, 2026-12-04): on an MLM transfer (From is MLM Warehouse) company-paid shipping is NEVER a Delivery expense — it is allocated BY WEIGHT (kg) into the destination batch cost (batch cost + transport per unit, from each option's weightKg) when the goods land at receipt; a line may carry weightKg (the unit weight typed on the transfer form), which saves back to the product option, and a company-paid MLM trip with shipping > 0 refuses any line whose product has no weight yet. On a NORMAL (Yangon internal) transfer there is no kg allocation and no weight requirement: company-paid shipping is recorded as an auto Delivery expense row in the same write. Permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does).",
+      "Creates a stock transfer document: auto Reference No (ST-YYYYMMDD-NNNN), from/to locations, shipping charges (the trip's TOTAL transport cost), notes, and one or more product lines. The creator is stamped server-side from the verified login (never client-sent); moverUserId picks the mover/issuer (ရွှေ့သူ/ထုတ်ပေးသူ) from the source location's active staff (re-validated server-side; an Admin may always be picked) — creator + mover print on the one transfer sheet that travels with the goods — each line moves the EXACT source batches the user picked (grouped by expiry, FIFO). Owner-approval gate (Pyae, 2026-12-09): a transfer is ALWAYS created Pending (the awaiting-approval queue, no stock moves) — creating it already In Transit / Completed is refused; only approveTransfer (logged-in Admin account) sends it, deducting the picked batches at the source, and receiveTransfer then lands it at the destination. Shipping treatment splits by route (Pyae, 2026-12-04): on an MLM transfer (From is MLM Warehouse) company-paid shipping is NEVER a Delivery expense — it is allocated BY WEIGHT (kg) into the destination batch cost (batch cost + transport per unit, from each option's weightKg) when the goods land at receipt; a line may carry weightKg (the unit weight typed on the transfer form), which saves back to the product option, and a company-paid MLM trip with shipping > 0 refuses any line whose product has no weight yet. On a NORMAL (Yangon internal) transfer there is no kg allocation and no weight requirement: company-paid shipping is recorded as an auto Delivery expense row in the same write. Permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does).",
     request: z.object({
       fromLocation: stockLocation,
       toLocation: stockLocation,
@@ -4768,7 +4970,11 @@ export const Actions = {
       shippingCharges: z.number().int().min(0).max(100000000).default(0),
       shippingPaidBy: z.enum(["company", "other"]).default("company"),
       note: z.string().trim().max(500).default(""),
-      createdBy: z.string().trim().max(100).default(""),
+      // Mover / issuer (ရွှေ့သူ/ထုတ်ပေးသူ): staff user id picked
+      // from the source location's active staff — validated
+      // server-side (requirePickedStaff). The creator is NOT sent:
+      // it is the verified login, stamped by the server.
+      moverUserId: z.number().int().positive().optional(),
       viewerAuth,
       items: z
         .array(
@@ -4813,6 +5019,15 @@ export const Actions = {
         throw new Error("နေရာ အတူတူကို ရွှေ့လို့ မရပါ — တခြားနေရာ ရွေးပါ");
       await requireStockLocation(ctx, args.fromLocation);
       await requireStockLocation(ctx, args.toLocation);
+      // Creator = the verified login (Pyae, 2026-12-11); mover = the
+      // picked source-side staff member, re-validated here.
+      const creator = await verifiedLoginUser(ctx, args.viewerAuth);
+      const mover = await requirePickedStaff(
+        ctx,
+        args.moverUserId,
+        args.fromLocation,
+        "ရွှေ့သူ/ထုတ်ပေးသူ",
+      );
       const catalog = await loadCatalog(ctx);
       const nameByOption = new Map<number, string>();
       for (const p of catalog)
@@ -4902,7 +5117,10 @@ export const Actions = {
           shippingCharges: args.shippingCharges,
           shippingPaidBy: args.shippingPaidBy,
           note: args.note,
-          createdBy: args.createdBy,
+          createdBy: creator?.name ?? "",
+          createdByUserId: creator?.id ?? null,
+          moverUserId: mover?.id ?? null,
+          moverName: mover?.name ?? "",
           // Step log stamps stay empty until the Admin approves the
           // send (approveTransfer) and the destination receives it.
           sentBy: "",
@@ -4967,7 +5185,6 @@ export const Actions = {
     request: z.object({
       transferId: z.number().int().positive(),
       status: z.enum(schema.TRANSFER_STATUSES),
-      actorName: z.string().trim().max(100).default(""),
       adminApproval: adminApproval.optional(),
       viewerAuth,
     }),
@@ -4988,11 +5205,16 @@ export const Actions = {
         throw new Error(
           "ဒီ transfer က Admin ခွင့်ပြုချက် စောင့်နေပါတယ် — Admin account နဲ့ login ဝင်ပြီး «ခွင့်ပြုမယ်» နှိပ်မှ In Transit ဖြစ်ပါမယ်",
         );
+      // Actor stamp = the verified login name; on the Admin-gated
+      // move out of Completed it is the approving Admin's name
+      // (Pyae, 2026-12-11 — never a client-sent name).
+      let actorName = await verifiedLoginName(ctx, args.viewerAuth);
       if (t.status === "completed")
-        await requireAdminApproval(ctx, args.adminApproval);
+        actorName =
+          (await requireAdminApproval(ctx, args.adminApproval)) || actorName;
       else
         await requirePermission(ctx, args.viewerAuth, "stock.transfer", "Stock Transfer လုပ်ခွင့်");
-      const statements = await transitionStatements(ctx, t, args.status, args.actorName);
+      const statements = await transitionStatements(ctx, t, args.status, actorName);
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
       // Website sync: Retail stock may have moved.
@@ -5004,11 +5226,10 @@ export const Actions = {
 
   approveTransfer: defineAction({
     description:
-      "Approves a Pending stock transfer's send (owner-approval gate, Pyae, 2026-12-09): the transfer moves Pending → In Transit and the picked batches are deducted at the source — this is the ONLY way stock leaves on a transfer. The login in viewerAuth must hold the Admin role (managers do not count, no Roles toggle); no phone+PIN re-entry — the logged-in Admin account pressing Approve is the identity check, re-verified server-side from viewerAuth. Stamps approved_by / approved_at (clearing any earlier rejection stamp), stamps the sender (actorName, falling back to the approver, then the creator), and writes the decision to the approval log. Receiving afterwards needs no second approval. Applies to all transfers, MLM included.",
+      "Approves a Pending stock transfer's send (owner-approval gate, Pyae, 2026-12-09): the transfer moves Pending → In Transit and the picked batches are deducted at the source — this is the ONLY way stock leaves on a transfer. The login in viewerAuth must hold the Admin role (managers do not count, no Roles toggle); no phone+PIN re-entry — the logged-in Admin account pressing Approve is the identity check, re-verified server-side from viewerAuth. Stamps approved_by / approved_at (clearing any earlier rejection stamp) with the approving Admin login's name, stamps the sender as the picked mover (ရွှေ့သူ), and writes the decision to the approval log. Receiving afterwards needs no second approval. Applies to all transfers, MLM included.",
     privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       transferId: z.number().int().positive(),
-      actorName: z.string().trim().max(100).default(""),
       viewerAuth,
     }),
     response: z.object({ ok: z.literal(true), referenceNo: z.string() }),
@@ -5032,11 +5253,13 @@ export const Actions = {
             : "ဒီ transfer က လက်ခံပြီးသားပါ — Received ဖြစ်နေပါပြီ",
         );
       const now = new Date();
+      // sent_by stamps the picked mover (transitionStatements
+      // prefers moverName); the approver is stamped separately below.
       const statements = await transitionStatements(
         ctx,
         t,
         "in_transit",
-        args.actorName || approver,
+        approver,
       );
       statements.push(
         db
@@ -5117,11 +5340,20 @@ export const Actions = {
 
   receiveTransfer: defineAction({
     description:
-      "Confirms receipt of an In Transit stock transfer at its destination (the receive-confirm step): the receiver counts every picked batch — each line carries the RECEIVED qty for one pick (prefilled with the sent qty in the UI, editable down to 0; more than sent is refused). Destination batches are created with exactly the received quantities (expiry preserved), each pick records its received_qty, and the header is stamped received_by / received_at and moves to Completed. On an MLM transfer the trip's company-paid shipping is settled HERE, by kg (Pyae, 2026-12-03): the rate is the total shipping ÷ total kg shipped, each RECEIVED unit's destination batch cost = source batch cost + its per-unit share, and each pick records transport_per_unit. On a NORMAL transfer there is no kg settlement — destination batches land at the plain source batch cost and the shipping stays in the transfer's auto Delivery expense row. Any shortfall (received < sent across the transfer) is auto-recorded in the same write as a Stock Adjustment document: reason transfer_shortfall, located at the destination, created by the receiver, lines carrying sent as system qty and received as counted qty against the source batch at the LANDED cost (batch cost + transport per unit on an MLM transfer), so on an MLM trip the transport paid for lost units sits in the adjustment loss — never silently swallowed (no batch qty changes — the source was already deducted at send). Only an In Transit transfer can be received. Returns the shortfall total and the adjustment's Reference No when one was written. Permission-gated: the login in viewerAuth must hold the stock.transfer_receive permission (the Admin role always does) — receiving confirms stock in and writes the shortfall adjustment, so it is its own Roles toggle, separate from stock.transfer.",
+      "Confirms receipt of an In Transit stock transfer at its destination (the receive-confirm step): the receiver counts every picked batch — each line carries the RECEIVED qty for one pick (prefilled with the sent qty in the UI, editable down to 0; more than sent is refused). Destination batches are created with exactly the received quantities (expiry preserved), each pick records its received_qty, and the header is stamped received_by / received_at and moves to Completed. On an MLM transfer the trip's company-paid shipping is settled HERE, by kg (Pyae, 2026-12-03): the rate is the total shipping ÷ total kg shipped, each RECEIVED unit's destination batch cost = source batch cost + its per-unit share, and each pick records transport_per_unit. On a NORMAL transfer there is no kg settlement — destination batches land at the plain source batch cost and the shipping stays in the transfer's auto Delivery expense row. Any shortfall (received < sent across the transfer) is auto-recorded in the same write as a Stock Adjustment document: reason transfer_shortfall, located at the destination, created by the receiver, lines carrying sent as system qty and received as counted qty against the source batch at the LANDED cost (batch cost + transport per unit on an MLM transfer), so on an MLM trip the transport paid for lost units sits in the adjustment loss — never silently swallowed (no batch qty changes — the source was already deducted at send). Only an In Transit transfer can be received. Destination-only control (Pyae, 2026-12-11): only staff belonging to the destination location may receive — the creator and the mover (source side) are refused server-side; an Admin login may always receive. The receive must carry checkerUserId (လက်ခံစစ်ဆေးသူ, picked from destination staff, re-validated here) plus evidence photos attached BEFORE Received: sheetImage (the one printed transfer sheet that travelled with the goods) and goodsImages (1–3 photos of the received goods, JPEG/PNG, stored as owned blobs). The header stamps received_by from the verified LOGIN (the supervisor who tapped Received), checker_name from the pick, and the photo keys. Returns the shortfall total and the adjustment's Reference No when one was written. Permission-gated: the login in viewerAuth must hold the stock.transfer_receive permission (the Admin role always does) — receiving confirms stock in and writes the shortfall adjustment, so it is its own Roles toggle, separate from stock.transfer.",
     privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       transferId: z.number().int().positive(),
-      receivedBy: z.string().trim().max(100).default(""),
+      // Checker (လက်ခံစစ်ဆေးသူ): staff user id picked from the
+      // destination location's active staff — validated server-side.
+      // The receiver (Received နှိပ်သူ) is NOT sent: it is the
+      // verified login, stamped by the server.
+      checkerUserId: z.number().int().positive().optional(),
+      // Evidence photos, attached BEFORE Received (Pyae, 2026-12-11):
+      // the one printed transfer sheet that travelled with the goods
+      // + the received goods (1–3 photos). Both are required.
+      sheetImage: receivePhoto,
+      goodsImages: z.array(receivePhoto).min(1).max(3),
       note: z.string().trim().max(500).default(""),
       viewerAuth,
       lines: z
@@ -5163,6 +5395,44 @@ export const Actions = {
         throw new Error(
           "အရင် ပို့ပြီး (In Transit) ဖြစ်မှ လက်ခံလို့ ရပါတယ် — ဒီ transfer က Admin ခွင့်ပြုချက် စောင့်နေသေးလို့ မပို့ရသေးပါ",
         );
+      // Destination-only receive control (Pyae, 2026-12-11),
+      // enforced HERE on the server — hiding the button is not the
+      // barrier: only staff belonging to the DESTINATION location
+      // may tap Received; the creator and the mover (source side)
+      // never can. Admin can always receive (exception). Setup mode
+      // (no staff users yet) stays open like every other gate.
+      const receiver = await verifiedLoginUser(ctx, args.viewerAuth);
+      if (!(await inSetupMode(ctx))) {
+        if (!receiver)
+          throw new Error(
+            "Transfer လက်ခံဖို့ login ဝင်ထားရပါမယ် — ကိုယ့် account နဲ့ ဝင်ပြီး လက်ခံပါ",
+          );
+        if (!receiver.isAdmin) {
+          if (!staffBelongsTo(receiver, t.toLocation))
+            throw new Error(
+              `ဒီ transfer ကို ${locLabel(t.toLocation)} ဘက်က ဝန်ထမ်းပဲ လက်ခံလို့ ရပါတယ် — ${locLabel(t.fromLocation)} ဘက်က create လုပ်တဲ့သူ/ရွှေ့သူက ကိုယ့်ဟာကိုယ် လက်ခံလို့ မရပါ (Admin ကတော့ လက်ခံလို့ ရပါတယ်)`,
+            );
+          const isCreator =
+            t.createdByUserId !== null
+              ? t.createdByUserId === receiver.id
+              : t.createdBy !== "" && t.createdBy === receiver.name;
+          const isMover =
+            t.moverUserId !== null
+              ? t.moverUserId === receiver.id
+              : t.moverName !== "" && t.moverName === receiver.name;
+          if (isCreator || isMover)
+            throw new Error(
+              "ဒီ transfer ကို create လုပ်တဲ့သူ/ရွှေ့သူက ကိုယ့်ဟာကိုယ် လက်ခံလို့ မရပါ — လက်ခံမယ့်ဘက်က တခြားဝန်ထမ်း (ဒါမှမဟုတ် Admin) က Received လုပ်ပေးရပါမယ်",
+            );
+        }
+      }
+      // Checker pick, re-validated against destination staff.
+      const checker = await requirePickedStaff(
+        ctx,
+        args.checkerUserId,
+        t.toLocation,
+        "လက်ခံစစ်ဆေးသူ",
+      );
       const catalog = await loadCatalog(ctx);
       const nameByOption = new Map<number, string>();
       for (const p of catalog)
@@ -5200,6 +5470,21 @@ export const Actions = {
       for (const id of pickById.keys())
         if (!receivedByPick.has(id))
           throw new Error("လိုင်းအားလုံးအတွက် လက်ခံအရေအတွက် ထည့်ပေးပါ");
+
+      // Evidence photos (sheet + goods) — stored as owned blobs now
+      // that every line validated, so a refused receive leaves no
+      // orphan photos behind. Required by the request schema; the
+      // mime check inside storePaymentImage refuses non-JPEG/PNG.
+      const sheetImageKey = await storePaymentImage(
+        ctx,
+        "transfer-sheet",
+        args.sheetImage,
+      );
+      const goodsImageKeys: (string | null)[] = [];
+      for (const img of args.goodsImages)
+        goodsImageKeys.push(
+          await storePaymentImage(ctx, "transfer-goods", img),
+        );
 
       // Settle the trip's transport by kg now that the real counts are
       // known (MLM transfers only — a normal transfer gets all-zero
@@ -5317,7 +5602,7 @@ export const Actions = {
               `Transfer ${t.referenceNo} လက်ခံရာမှာ လျော့ — ပို့ ${sentTotal} ခု၊ ရောက် ${receivedTotal} ခု` +
               (args.note ? ` · ${args.note}` : ""),
             transferId: t.id,
-            createdBy: args.receivedBy,
+            createdBy: receiver?.name ?? "",
             createdAt: now,
           })
           .returning({ id: schema.stockAdjustments.id });
@@ -5341,7 +5626,21 @@ export const Actions = {
       statements.push(
         db
           .update(schema.stockTransfers)
-          .set({ status: "completed", receivedBy: args.receivedBy, receivedAt: now })
+          .set({
+            status: "completed",
+            // Receiver = the verified login (the supervisor who
+            // tapped Received); checker = the picked destination
+            // staff member who physically checked the goods.
+            receivedBy: receiver?.name ?? "",
+            receivedByUserId: receiver?.id ?? null,
+            receivedAt: now,
+            checkerUserId: checker?.id ?? null,
+            checkerName: checker?.name ?? "",
+            receiveSheetImageBlobKey: sheetImageKey,
+            receiveGoodsImageBlobKey: goodsImageKeys[0] ?? null,
+            receiveGoodsImageBlobKey2: goodsImageKeys[1] ?? null,
+            receiveGoodsImageBlobKey3: goodsImageKeys[2] ?? null,
+          })
           .where(eq(schema.stockTransfers.id, t.id)),
       );
       const [first, ...rest] = statements;
@@ -5360,19 +5659,21 @@ export const Actions = {
 
   updateTransfer: defineAction({
     description:
-      "Edits a stock transfer from its edit form. While the transfer is Pending, its lines (products + picked batches, each optionally carrying a weightKg that saves back to the product), from/to locations, shipping, created-by and note can be edited freely (a NORMAL transfer's edited shipping re-syncs its auto Delivery expense row) — but the save may NOT move it forward: Pending → In Transit happens only through approveTransfer (owner-approval gate, 2026-12-09), and editing a rejected transfer clears its rejection stamp (resubmitted; the decision stays in the approval log). While In Transit / Completed the document is locked — only the note and a status change are accepted; staff move it back to Pending first to edit the lines again. In Transit → Completed is refused here: receipt is confirmed via receiveTransfer. Moving OUT of Completed (to Pending or In Transit) is Admin-only: the request must carry adminApproval (phone + PIN of a staff user holding the Admin role), verified server-side — that approval is the authorization for that move. Every other edit is permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does).",
+      "Edits a stock transfer from its edit form. While the transfer is Pending, its lines (products + picked batches, each optionally carrying a weightKg that saves back to the product), from/to locations, shipping, the picked mover (moverUserId, re-validated against source staff) and note can be edited freely — the creator stamp never changes (a NORMAL transfer's edited shipping re-syncs its auto Delivery expense row) — but the save may NOT move it forward: Pending → In Transit happens only through approveTransfer (owner-approval gate, 2026-12-09), and editing a rejected transfer clears its rejection stamp (resubmitted; the decision stays in the approval log). While In Transit / Completed the document is locked — only the note and a status change are accepted; staff move it back to Pending first to edit the lines again. In Transit → Completed is refused here: receipt is confirmed via receiveTransfer. Moving OUT of Completed (to Pending or In Transit) is Admin-only: the request must carry adminApproval (phone + PIN of a staff user holding the Admin role), verified server-side — that approval is the authorization for that move. Every other edit is permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does).",
     privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       transferId: z.number().int().positive(),
       note: z.string().trim().max(500).optional(),
       status: z.enum(schema.TRANSFER_STATUSES).optional(),
-      actorName: z.string().trim().max(100).optional(),
       adminApproval: adminApproval.optional(),
       fromLocation: stockLocation.optional(),
       toLocation: stockLocation.optional(),
       shippingCharges: z.number().int().min(0).max(100000000).optional(),
       shippingPaidBy: z.enum(["company", "other"]).optional(),
-      createdBy: z.string().trim().max(100).optional(),
+      // Mover re-pick (Pending edit only): staff user id from the
+      // source location's active staff, re-validated server-side.
+      // The creator never changes on edit and is never client-sent.
+      moverUserId: z.number().int().positive().optional(),
       viewerAuth,
       items: z
         .array(
@@ -5409,7 +5710,7 @@ export const Actions = {
         args.toLocation !== undefined ||
         args.shippingCharges !== undefined ||
         args.shippingPaidBy !== undefined ||
-        args.createdBy !== undefined;
+        args.moverUserId !== undefined;
       if (fullEdit && t.status !== "pending")
         throw new Error(
           "In Transit / Received transfer ရဲ့ ပစ္စည်းစာရင်းကို ပြင်လို့ မရပါ — အရင် Pending ပြန်ပြောင်းပြီးမှ ပြင်ပါ (Status နဲ့ မှတ်ချက်ကတော့ ပြင်လို့ ရပါတယ်)",
@@ -5436,6 +5737,19 @@ export const Actions = {
         await requireStockLocation(ctx, args.toLocation);
       const shippingCharges = args.shippingCharges ?? t.shippingCharges;
       const shippingPaidBy = args.shippingPaidBy ?? t.shippingPaidBy;
+      // Pending full edit re-validates the mover pick against the
+      // (possibly changed) source location — a legacy transfer with
+      // no mover yet must pick one on its next edit. Note/status-only
+      // saves on a locked transfer never touch the mover.
+      const mover =
+        fullEdit && t.status === "pending"
+          ? await requirePickedStaff(
+              ctx,
+              args.moverUserId ?? t.moverUserId ?? undefined,
+              fromLocation,
+              "ရွှေ့သူ/ထုတ်ပေးသူ",
+            )
+          : null;
 
       const statements: BatchItem<"pg">[] = [];
 
@@ -5587,7 +5901,7 @@ export const Actions = {
         // Step log for a Pending edit saved forward: In Transit stamps
         // the sender, Completed stamps sender + receiver (full receipt).
         const editNow = new Date();
-        const editorName = args.actorName ?? args.createdBy ?? t.createdBy;
+        const editorName = await verifiedLoginName(ctx, args.viewerAuth);
         statements.push(
           db
             .update(schema.stockTransfers)
@@ -5598,13 +5912,15 @@ export const Actions = {
               shippingPaidBy,
               status: targetStatus,
               ...(targetStatus !== "pending"
-                ? { sentBy: editorName, sentAt: editNow }
+                ? { sentBy: mover?.name || editorName, sentAt: editNow }
                 : {}),
               ...(targetStatus === "completed"
                 ? { receivedBy: editorName, receivedAt: editNow }
                 : {}),
               ...(args.note !== undefined ? { note: args.note } : {}),
-              ...(args.createdBy !== undefined ? { createdBy: args.createdBy } : {}),
+              ...(mover
+                ? { moverUserId: mover.id, moverName: mover.name }
+                : {}),
               // Resubmitted after a rejection: the header stamp clears
               // (the decision itself stays in the approval log).
               rejectedBy: "",
@@ -5616,19 +5932,34 @@ export const Actions = {
       } else {
         // Locked (or note/status-only) save: status movement goes through
         // the shared reversible transition; the note updates alongside.
-        // Leaving Completed is Admin-only (verified server-side).
+        // Leaving Completed is Admin-only (verified server-side) and
+        // stamps the approving Admin; otherwise the actor is the
+        // verified login name (never client-sent).
         if (args.status !== undefined && args.status !== t.status) {
+          let actorName = await verifiedLoginName(ctx, args.viewerAuth);
           if (t.status === "completed")
-            await requireAdminApproval(ctx, args.adminApproval);
+            actorName =
+              (await requireAdminApproval(ctx, args.adminApproval)) ||
+              actorName;
           statements.push(
-            ...(await transitionStatements(ctx, t, args.status, args.actorName ?? "")),
+            ...(await transitionStatements(ctx, t, args.status, actorName)),
           );
         }
-        if (args.note !== undefined) {
+        if (args.note !== undefined || mover) {
           statements.push(
             db
               .update(schema.stockTransfers)
-              .set({ note: args.note })
+              .set({
+                ...(args.note !== undefined ? { note: args.note } : {}),
+                ...(mover
+                  ? { moverUserId: mover.id, moverName: mover.name }
+                  : {}),
+                // A mover-only edit of a rejected transfer is also a
+                // resubmit — clear the rejection stamp like a full edit.
+                ...(mover && t.status === "pending"
+                  ? { rejectedBy: "", rejectedAt: null, rejectReason: "" }
+                  : {}),
+              })
               .where(eq(schema.stockTransfers.id, t.id)),
           );
         }
@@ -5708,7 +6039,7 @@ export const Actions = {
 
   listTransfers: defineAction({
     description:
-      "Lists recent stock transfer documents, newest first: reference no, status, from/to locations, shipping charges, created-by, notes, the step log (sent by/at, received by/at), the owner-approval stamps (approved by/at; latest rejection by/at + reason while a rejected transfer sits Pending) with the full approvalLog (every approve/reject decision, oldest first), and every line with its picked batches (expiry + sent qty + received qty + cost). Each batch carries its pick id and receivedQty (null until receipt is confirmed; on Completed transfers a null legacy value means fully received), and each transfer carries totalReceivedQty on the same basis (null while nothing has been received). Transport-by-kg (MLM transfers only, Pyae, 2026-12-03/04): each line carries its product's unit weightKg, each MLM transfer carries totalWeightKg (Σ sent qty × unit weight) and perKgCost (company-paid shipping ÷ total kg — null on NORMAL transfers, whose shipping is a Delivery expense, and whenever not applicable), and each landed MLM pick carries transportPerUnit — the MMK of shipping inside one unit's destination cost (Admin-view only, like the batch cost). Optional fromMs/toMs bound the list by creation date (the POS Date Range filter). Batch costs and the total value (cost-based) are Admin-view only: null unless viewerAuth verifies as an Admin-role login.",
+      "Lists recent stock transfer documents, newest first: reference no, status, from/to locations, shipping charges, notes, the five handover names (creator — login-stamped; mover/issuer picked from source staff; approver; receiving checker picked from destination staff; receiver — the login that tapped Received) with their user ids, the receive evidence photo URLs (sheet photo + up to three goods photos, null slots kept), the step log (sent by/at, received by/at), the owner-approval stamps (approved by/at; latest rejection by/at + reason while a rejected transfer sits Pending) with the full approvalLog (every approve/reject decision, oldest first), and every line with its picked batches (expiry + sent qty + received qty + cost). Each batch carries its pick id and receivedQty (null until receipt is confirmed; on Completed transfers a null legacy value means fully received), and each transfer carries totalReceivedQty on the same basis (null while nothing has been received). Transport-by-kg (MLM transfers only, Pyae, 2026-12-03/04): each line carries its product's unit weightKg, each MLM transfer carries totalWeightKg (Σ sent qty × unit weight) and perKgCost (company-paid shipping ÷ total kg — null on NORMAL transfers, whose shipping is a Delivery expense, and whenever not applicable), and each landed MLM pick carries transportPerUnit — the MMK of shipping inside one unit's destination cost (Admin-view only, like the batch cost). Optional fromMs/toMs bound the list by creation date (the POS Date Range filter). Batch costs and the total value (cost-based) are Admin-view only: null unless viewerAuth verifies as an Admin-role login.",
     request: z.object({
       limit: z.number().int().positive().max(500).default(20),
       fromMs: z.number().int().min(0).optional(),
@@ -5728,6 +6059,14 @@ export const Actions = {
           shippingPaidBy: z.string(),
           note: z.string(),
           createdBy: z.string(),
+          createdByUserId: z.number().nullable(),
+          moverUserId: z.number().nullable(),
+          moverName: z.string(),
+          checkerUserId: z.number().nullable(),
+          checkerName: z.string(),
+          receivedByUserId: z.number().nullable(),
+          receiveSheetImageUrl: z.string().nullable(),
+          receiveGoodsImageUrls: z.array(z.string().nullable()),
           sentBy: z.string(),
           sentAt: z.string().nullable(),
           receivedBy: z.string(),
@@ -5871,6 +6210,23 @@ export const Actions = {
           shippingPaidBy: t.shippingPaidBy,
           note: t.note,
           createdBy: t.createdBy,
+          createdByUserId: t.createdByUserId,
+          moverUserId: t.moverUserId,
+          moverName: t.moverName,
+          checkerUserId: t.checkerUserId,
+          checkerName: t.checkerName,
+          receivedByUserId: t.receivedByUserId,
+          receiveSheetImageUrl: await paymentImageUrl(
+            ctx,
+            t.receiveSheetImageBlobKey,
+          ),
+          receiveGoodsImageUrls: await Promise.all(
+            [
+              t.receiveGoodsImageBlobKey,
+              t.receiveGoodsImageBlobKey2,
+              t.receiveGoodsImageBlobKey3,
+            ].map((key) => paymentImageUrl(ctx, key)),
+          ),
           sentBy: t.sentBy,
           sentAt: t.sentAt ? t.sentAt.toISOString() : null,
           receivedBy: t.receivedBy,
@@ -5975,7 +6331,6 @@ export const Actions = {
       location: stockLocation,
       reason: z.enum(schema.ADJUSTMENT_REASONS),
       note: z.string().trim().max(500).default(""),
-      createdBy: z.string().trim().max(100).default(""),
       items: z
         .array(
           z.object({
@@ -6073,7 +6428,8 @@ export const Actions = {
           location: args.location,
           reason: args.reason,
           note: args.note,
-          createdBy: args.createdBy,
+          // Creator = verified login name (Pyae, 2026-12-11).
+          createdBy: await verifiedLoginName(ctx, args.viewerAuth),
           createdAt: now,
         })
         .returning({ id: schema.stockAdjustments.id });
@@ -6980,7 +7336,6 @@ export const Actions = {
       // Staff cleared the customer field in voucher edit → the voucher
       // goes to the shared Walk-In customer (never customerless).
       clearCustomer: z.boolean().default(false),
-      editedBy: z.string().trim().max(100).default(""),
       viewerAuth,
     }),
     response: z.object({
@@ -7327,7 +7682,8 @@ export const Actions = {
         ctx,
         sale.id,
         "edited",
-        args.editedBy,
+        // Editor = verified login name (Pyae, 2026-12-11).
+        await verifiedLoginName(ctx, args.viewerAuth),
         statusFrom,
         salePayStatus(total, paidBefore),
         `Total ${sale.total.toLocaleString("en-US")} Ks → ${total.toLocaleString("en-US")} Ks`,
@@ -7827,7 +8183,7 @@ export const Actions = {
 
   addSalePayment: defineAction({
     description:
-      "Records a payment against ONE voucher (the Add payment form in Sell Details / View Payments — how a credit sale's due gets paid down): amount (prefilled client-side with the remaining due), method (a code from the Settings → Payment Methods registry), paid-on date, note, an optional payment screenshot / receipt photo (image, JPEG/PNG — stored as an owned blob) and the staff name for the activity log. Split transfers (Pyae, 2026-12-10): pass `lines` (2–10 entries, each with its own amount/method/paid-on/note/screenshot) to record several payment lines in ONE save — each line becomes its own payment record with its own reference no, and the lines' total may not exceed the remaining due; without `lines` the single amount/method/note/paidAt/image fields are used. Payments are partial-friendly: any total up to the remaining due is accepted; the save is logged once with its Due → Partial → Paid transition. Each payment gets an auto reference no (SP-YYYYMMDD-NNNN). Permission-gated like voucher Edit: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
+      "Records a payment against ONE voucher (the Add payment form in Sell Details / View Payments — how a credit sale's due gets paid down): amount (prefilled client-side with the remaining due), method (a code from the Settings → Payment Methods registry), paid-on date, note, an optional payment screenshot / receipt photo (image, JPEG/PNG — stored as an owned blob). The activity log stamps the verified LOGIN name server-side (Pyae, 2026-12-11) — nobody types who did it. Split transfers (Pyae, 2026-12-10): pass `lines` (2–10 entries, each with its own amount/method/paid-on/note/screenshot) to record several payment lines in ONE save — each line becomes its own payment record with its own reference no, and the lines' total may not exceed the remaining due; without `lines` the single amount/method/note/paidAt/image fields are used. Payments are partial-friendly: any total up to the remaining due is accepted; the save is logged once with its Due → Partial → Paid transition. Each payment gets an auto reference no (SP-YYYYMMDD-NNNN). Permission-gated like voucher Edit: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
     request: z.object({
       saleId: z.number().int().positive(),
       amount: z.number().int().positive().max(1000000000),
@@ -7839,7 +8195,6 @@ export const Actions = {
         .optional(),
       image: paymentImage,
       lines: paymentLines,
-      byWhom: z.string().trim().max(100).default(""),
       viewerAuth,
     }),
     response: z.object({
@@ -7923,7 +8278,7 @@ export const Actions = {
         ctx,
         s.id,
         "payment_added",
-        args.byWhom,
+        await verifiedLoginName(ctx, args.viewerAuth),
         salePayStatus(s.total, paidBefore),
         salePayStatus(s.total, paidTotal),
         lines.length > 1 ? `Payment ${lines.length} ကြောင်း` : "",
@@ -7955,7 +8310,6 @@ export const Actions = {
         .optional(),
       image: paymentImage,
       removeImage: z.boolean().default(false),
-      byWhom: z.string().trim().max(100).default(""),
       viewerAuth,
     }),
     response: z.object({ ok: z.literal(true) }),
@@ -8000,7 +8354,7 @@ export const Actions = {
         ctx,
         s.id,
         "payment_edited",
-        args.byWhom,
+        await verifiedLoginName(ctx, args.viewerAuth),
         salePayStatus(s.total, paidBefore),
         salePayStatus(s.total, paidAfter),
       );
@@ -8014,7 +8368,6 @@ export const Actions = {
       "Deletes one sale payment from Sell Details; the voucher's remaining due grows back by that amount and the deletion is recorded in the activity log with its payment-status transition. Permission-gated: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
     request: z.object({
       paymentId: z.number().int().positive(),
-      byWhom: z.string().trim().max(100).default(""),
       viewerAuth,
     }),
     response: z.object({ ok: z.literal(true) }),
@@ -8041,7 +8394,7 @@ export const Actions = {
         ctx,
         s.id,
         "payment_deleted",
-        args.byWhom,
+        await verifiedLoginName(ctx, args.viewerAuth),
         salePayStatus(s.total, paidBefore),
         salePayStatus(s.total, paidBefore - pay.amount),
       );
@@ -8052,11 +8405,11 @@ export const Actions = {
 
   updateSaleShippingStatus: defineAction({
     description:
-      "Changes a voucher's shipping status (ordered ↔ delivered) — tapped from the Sell list badge or inside Sell Details. Completed vouchers only; the change is recorded in the voucher's activity log with the staff name.",
+      "Changes a voucher's shipping status (ordered ↔ delivered) — tapped from the Sell list badge or inside Sell Details. Completed vouchers only; the change is recorded in the voucher's activity log with the verified login name (viewerAuth), stamped server-side.",
     request: z.object({
       saleId: z.number().int().positive(),
       shippingStatus: z.enum(["ordered", "delivered"]),
-      byWhom: z.string().trim().max(100).default(""),
+      viewerAuth,
     }),
     response: z.object({ ok: z.literal(true), shippingStatus: z.string() }),
     async handler(
@@ -8083,7 +8436,7 @@ export const Actions = {
         ctx,
         s.id,
         "shipping_changed",
-        args.byWhom,
+        await verifiedLoginName(ctx, args.viewerAuth),
         null,
         null,
         `Shipping: ${label(s.shippingStatus)} → ${label(args.shippingStatus)}`,
@@ -11915,7 +12268,6 @@ export const Actions = {
     request: z.object({
       supplier: z.string().trim().max(200).default(""),
       note: z.string().trim().max(500).default(""),
-      createdBy: z.string().trim().max(100).default(""),
       items: z
         .array(
           z.object({
@@ -11953,7 +12305,7 @@ export const Actions = {
           supplier: args.supplier,
           note: args.note,
           totalCost,
-          createdBy: args.createdBy,
+          createdBy: await verifiedLoginName(ctx, args.viewerAuth),
         })
         .returning({ id: schema.stationeryPurchases.id });
       if (!header) throw new Error("Stationery purchase သိမ်းလို့ မရပါ — ပြန်ကြိုးစားပါ");
@@ -12136,7 +12488,6 @@ export const Actions = {
       qty: z.number().int().min(1).max(1000000),
       takenBy: z.string().trim().min(1).max(100),
       purpose: z.string().trim().max(300).default(""),
-      createdBy: z.string().trim().max(100).default(""),
       today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       viewerAuth,
     }),
@@ -12238,7 +12589,7 @@ export const Actions = {
           takenBy: args.takenBy,
           purpose: args.purpose,
           expenseId,
-          createdBy: args.createdBy,
+          createdBy: await verifiedLoginName(ctx, args.viewerAuth),
           createdAt: now,
         })
         .returning({ id: schema.stationeryIssues.id });
@@ -12347,7 +12698,6 @@ export const Actions = {
     request: z.object({
       reason: z.enum(schema.STATIONERY_ADJUSTMENT_REASONS),
       note: z.string().trim().max(500).default(""),
-      createdBy: z.string().trim().max(100).default(""),
       items: z
         .array(
           z.object({
@@ -12456,7 +12806,7 @@ export const Actions = {
           referenceNo,
           reason: args.reason,
           note: args.note,
-          createdBy: args.createdBy,
+          createdBy: await verifiedLoginName(ctx, args.viewerAuth),
           createdAt: now,
         })
         .returning({ id: schema.stationeryAdjustments.id });

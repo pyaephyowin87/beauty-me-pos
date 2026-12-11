@@ -284,7 +284,7 @@ export function PurchaseScreen({
   const { stockLocs, label: locLabel, labelMM: locLabelMM, mlmLocation } = useLocations();
   const isMlmScope = scope === "mlm";
   const mlmCode = mlmLocation?.code;
-  const { viewerAuth, isAdmin, can, session } = useAuth();
+  const { viewerAuth, isAdmin, can } = useAuth();
   // Editing a purchase needs the purchase.edit role permission (the
   // Admin role always has it) — the Edit buttons hide without it and
   // updatePurchase enforces the same gate server-side.
@@ -565,7 +565,6 @@ export function PurchaseScreen({
           sellingPrice: l.sellingPrice === "" ? undefined : Number(l.sellingPrice),
           weightKg: l.weightKg === "" ? undefined : Number(l.weightKg),
         })),
-        editedBy: session?.user.name ?? "",
         viewerAuth,
       });
       // The voucher photos follow the same save: each "ဖယ်မယ်" clears
@@ -1126,6 +1125,15 @@ export function PurchaseScreen({
                               {pur.note && (
                                 <p className="mt-1.5 text-[13px] text-[var(--dim)]">
                                   မှတ်ချက်: {pur.note}
+                                </p>
+                              )}
+                              {pur.createdBy && (
+                                <p className="mt-1.5 text-[13px] text-[var(--dim)]">
+                                  ထည့်ခဲ့သူ:{" "}
+                                  <span className="font-semibold text-[var(--text)]">
+                                    {pur.createdBy}
+                                  </span>{" "}
+                                  · {fmtDateTime(pur.createdAt)}
                                 </p>
                               )}
                               {pur.editedAt && (
@@ -2579,14 +2587,12 @@ function PurchasePaymentsModal({
                   method: visiblePaymentMethods[0]?.code ?? "cash",
                   note: "",
                   paidAt: todayPaidAt(),
-                  byWhom: "",
                 }
               : {
                   amount: form.payment.amount,
                   method: form.payment.method,
                   note: form.payment.note,
                   paidAt: form.payment.paidAt.slice(0, 10),
-                  byWhom: "",
                   imageUrl: form.payment.imageUrl,
                 }
           }
@@ -2595,7 +2601,6 @@ function PurchasePaymentsModal({
               ? pur.dueAmount
               : pur.dueAmount + form.payment.amount
           }
-          showBy={false}
           allowMultiple={form.mode === "add"}
           error={formError}
           pending={addMut.isPending || editMut.isPending}

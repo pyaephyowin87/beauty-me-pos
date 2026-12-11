@@ -77,7 +77,7 @@ export function EditSaleModal({
 }) {
   const queryClient = useQueryClient();
   const { label: locLabel, shippingMethods, messengerPages } = useLocations();
-  const { viewerAuth, session } = useAuth();
+  const { viewerAuth } = useAuth();
 
   const detail = useQuery({
     queryKey: ["saleDetail", saleId],
@@ -318,7 +318,6 @@ export function EditSaleModal({
             : shippingFee,
         sourceChannel,
         sourcePage: sourceChannel === "messenger" ? sourcePage : "",
-        editedBy: session?.user.name ?? "",
         viewerAuth,
       }),
     onSuccess: () => {

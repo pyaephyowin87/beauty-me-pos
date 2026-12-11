@@ -293,6 +293,11 @@ export const purchases = pgTable("purchases", {
   // until the first edit. Shown in the purchase detail.
   editedBy: text("edited_by").notNull().default(""),
   editedAt: timestampMs("edited_at"),
+  // Who recorded this purchase (Pyae, 2026-12-11): the logged-in
+  // account's name, stamped server-side by insertPurchase from the
+  // verified login — never typed. "" on purchases recorded before
+  // this column existed (cannot be recovered).
+  createdBy: text("created_by").notNull().default(""),
   createdAt: timestampMs("created_at")
     .notNull()
     .$defaultFn(() => new Date()),
@@ -407,7 +412,26 @@ export const stockTransfers = pgTable("stock_transfers", {
     .notNull()
     .default("company"),
   note: text("note").notNull().default(""),
-  createdBy: text("created_by").notNull().default(""), // staff name, auto-filled in the form
+  // Creator (Pyae, 2026-12-11): the logged-in account that created
+  // the transfer, stamped server-side from the verified login (name
+  // snapshot + user id) — never typed, never client-sent. Legacy rows
+  // carry whatever name was typed in the old form and a null id.
+  createdBy: text("created_by").notNull().default(""),
+  createdByUserId: integer("created_by_user_id"),
+  // Mover / issuer (ရွှေ့သူ/ထုတ်ပေးသူ, Pyae, 2026-12-11): the person
+  // who checks the goods, takes them out and moves them — picked
+  // from the source location's active staff at create time (name
+  // snapshot + user id), printed on the one transfer sheet next to
+  // the creator. Distinct from the creator and from the receiver.
+  moverUserId: integer("mover_user_id"),
+  moverName: text("mover_name").notNull().default(""),
+  // Receiving checker (လက်ခံစစ်ဆေးသူ, Pyae, 2026-12-11): the
+  // destination-side person who physically checked the goods,
+  // picked from the destination location's active staff in the
+  // receive sheet. Distinct from received_by below, which is the
+  // supervisor (လူကြီး) who tapped Received (auto from their login).
+  checkerUserId: integer("checker_user_id"),
+  checkerName: text("checker_name").notNull().default(""),
   // Step log (receive-confirm flow): who sent the goods out (stamped on
   // the move into In Transit, or at creation when created already sent)
   // and who confirmed receipt at the destination (stamped by
@@ -415,7 +439,19 @@ export const stockTransfers = pgTable("stock_transfers", {
   sentBy: text("sent_by").notNull().default(""),
   sentAt: timestampMs("sent_at"),
   receivedBy: text("received_by").notNull().default(""),
+  receivedByUserId: integer("received_by_user_id"),
   receivedAt: timestampMs("received_at"),
+  // Receive evidence photos (Pyae, 2026-12-11): the one printed
+  // transfer sheet that travelled with the goods (1 photo) + the
+  // received goods (up to 3), attached in the receive sheet BEFORE
+  // Received can be tapped — required by receiveTransfer. Bytes
+  // live in owned blobs via ctx.blobs, only the keys are stored
+  // here (the Purchase invoice-photo pattern). Cleared when a
+  // receipt is reversed back out of Completed.
+  receiveSheetImageBlobKey: text("receive_sheet_image_blob_key"),
+  receiveGoodsImageBlobKey: text("receive_goods_image_blob_key"),
+  receiveGoodsImageBlobKey2: text("receive_goods_image_blob_key_2"),
+  receiveGoodsImageBlobKey3: text("receive_goods_image_blob_key_3"),
   // Owner-approval stamps (2026-12-09): who approved the send (the
   // logged-in Admin account) and when; and the latest rejection —
   // a rejected transfer stays Pending with these set until staff edit

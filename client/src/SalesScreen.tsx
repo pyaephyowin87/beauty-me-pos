@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
-import { fmtDateTime, ks, num, loadTransferBy, type SaleLocation } from "./lib";
+import { fmtDateTime, ks, num, type SaleLocation } from "./lib";
 import { useAuth } from "./auth";
 import { useLocations } from "./locations";
 import { useLang } from "./i18n";
@@ -84,7 +84,7 @@ export function SalesScreen() {
   // viewerAuth as Admin — no Roles toggle can grant it away.
   const voidMut = useMutation({
     mutationFn: async (saleId: number) =>
-      await api.voidSale({ saleId, byWhom: loadTransferBy(), viewerAuth }),
+      await api.voidSale({ saleId, viewerAuth }),
     onSuccess: () => {
       setConfirmVoid(null);
       setVoidError("");
@@ -98,7 +98,7 @@ export function SalesScreen() {
       await api.updateSaleShippingStatus({
         saleId: v.saleId,
         shippingStatus: v.next,
-        byWhom: loadTransferBy(),
+        viewerAuth,
       }),
     onSuccess: () => {
       setShipError("");

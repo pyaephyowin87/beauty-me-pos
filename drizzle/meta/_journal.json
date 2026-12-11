@@ -232,6 +232,13 @@
       "when": 1796914451122,
       "tag": "0033_add_stationery_purchase_voucher_photos",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1796967881125,
+      "tag": "0034_transfer_mover_checker_receive_photos_and_purchase_created_by",
+      "breakpoints": true
     }
   ]
 }

@@ -375,7 +375,7 @@ function AdjustmentLineEditor({
 export function AdjustmentScreen() {
   const queryClient = useQueryClient();
   const { stockLocs, label: locLabel } = useLocations();
-  const { viewerAuth, isAdmin, can, session } = useAuth();
+  const { viewerAuth, isAdmin, can } = useAuth();
   const canAdjust = can("stock.adjustment");
   const today = todayStr();
 
@@ -407,7 +407,6 @@ export function AdjustmentScreen() {
   const [aLocation, setALocation] = useState<StockLocation>("retail");
   const [aReason, setAReason] = useState("");
   const [aNote, setANote] = useState("");
-  const [aBy, setABy] = useState(session?.user.name ?? "");
   const [lines, setLines] = useState<AdjLine[]>([]);
   const [pickNote, setPickNote] = useState("");
   const [scanOpen, setScanOpen] = useState(false);
@@ -461,7 +460,6 @@ export function AdjustmentScreen() {
         location: aLocation,
         reason: aReason as "count_error" | "damaged" | "expired" | "lost" | "other",
         note: aNote.trim(),
-        createdBy: aBy.trim(),
         items: lines
           .filter((l) => l.optionId !== "" && l.batchId !== "" && l.countedQty !== "")
           .map((l) => ({
@@ -871,16 +869,6 @@ export function AdjustmentScreen() {
                         : "လိုရင် ရေးပါ"
                     }
                     aria-label="Adjustment မှတ်ချက်"
-                    className={`mt-0.5 ${inputCls}`}
-                  />
-                </label>
-                <label className={`${labelCls} w-40 shrink-0`}>
-                  လုပ်သူ (By)
-                  <input
-                    {...FIELDS.createStockAdjustment.createdBy}
-                    value={aBy}
-                    onChange={(e) => setABy(e.target.value)}
-                    aria-label="Adjustment လုပ်သူ နာမည်"
                     className={`mt-0.5 ${inputCls}`}
                   />
                 </label>

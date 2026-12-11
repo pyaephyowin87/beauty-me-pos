@@ -4096,9 +4096,22 @@ async function ensureWebsiteOrderScreenshot(
  * website's own prices/discounts (never recomputed from POS prices),
  * deduct Retail stock FIFO (earliest expiry first, real batch costs
  * snapshotted — same engine rules as completeSale), find-or-create
- * the customer by normalized phone, and mark Paid when a payment
- * screenshot came with the order (a sale payment in the mapped
- * method) or Due for COD / no screenshot. Source=Website and the
+ * the customer by normalized phone, and ALWAYS open the voucher
+ * Due (Pyae, 2026-12-12) — even when the customer prepaid on the
+ * website and a payment screenshot came with the order. A
+ * screenshot is not proof the money arrived: one rule for every
+ * voucher (counter, wholesale, website) — it opens Due, Account
+ * verifies the money actually landed, then records Add Payment
+ * and only then is it Paid. The method the customer picked on the
+ * website is stored as the voucher's "Payment by" (mapped to the
+ * registry code; COD maps to Cash) so Sell Details / the printed
+ * voucher show "Payment by: … · Due" and Add Payment preselects
+ * it; the customer's screenshot stays attached to the voucher
+ * (via the confirmed website-order row) for Account to check in
+ * Sell Details. The customer-facing website/app side is NOT
+ * touched — a prepaid order still shows Paid there, and the
+ * confirmed/delivering/delivered/cancelled status pushes are
+ * unchanged. Source=Website and the
  * website order no. are stamped on the voucher; the activity log
  * carries the confirming login's name automatically.
  *
@@ -4133,6 +4146,7 @@ async function confirmWebsiteOrderCore(
   voucherNo: string;
   total: number;
   paid: boolean;
+  hasPaymentScreenshot: boolean;
   paymentMethodCode: string;
   sourceChannel: string;
   websiteOrderNo: string;
@@ -4331,10 +4345,17 @@ async function confirmWebsiteOrderCore(
   }
   if (!customerId) throw new Error("Customer သိမ်းလို့ မရပါ — ပြန်စမ်းပါ");
 
-  const paid = order.paymentScreenshotUrl.trim() !== "";
-  const paymentMethodCode = paid
-    ? await mapWebsitePaymentMethod(ctx, order.paymentMethod)
-    : "credit";
+  // Due-first, website orders included (Pyae, 2026-12-12): the
+  // screenshot never makes the POS voucher Paid and NO payment
+  // record is written here — Account verifies the money in and
+  // records Add Payment afterwards. "Payment by" is the method
+  // the customer picked on the website (COD → Cash), stored on
+  // the voucher for display + Add Payment preselection only.
+  const hasPaymentScreenshot = order.paymentScreenshotUrl.trim() !== "";
+  const paymentMethodCode = await mapWebsitePaymentMethod(
+    ctx,
+    order.paymentMethod,
+  );
   const total = order.total;
   const profit = total - totalCogs;
   const now = new Date();
@@ -4429,27 +4450,15 @@ async function confirmWebsiteOrderCore(
       );
     }
   }
-  // Paid (screenshot checked by staff): record the payment in the
-  // website's method so Sell Details / payment reports show it like
-  // any staff-recorded payment. The screenshot itself stays on the
-  // website order row (its URL), linked both ways.
-  if (paid && total > 0) {
-    const referenceNo = await nextPaymentRef(ctx, "sale");
-    // Attach the cached screenshot to the payment record itself, so
-    // Sell Details shows the very image staff checked. Best-effort:
-    // a fetch failure never blocks the confirm.
-    const screenshotBlobKey = await ensureWebsiteOrderScreenshot(ctx, order);
-    statements.push(
-      db.insert(schema.salePayments).values({
-        saleId,
-        amount: total,
-        method: paymentMethodCode,
-        note: `Website order ${order.orderNo} — payment screenshot စစ်ပြီး`,
-        imageBlobKey: screenshotBlobKey,
-        referenceNo,
-        paidAt: now,
-      }),
-    );
+  // The customer's payment screenshot rides with the voucher for
+  // Account to check in Sell Details (getSaleDetail resolves it
+  // through this order row's confirmedSaleId). Cache the bytes
+  // now, best-effort — a fetch failure never blocks the confirm,
+  // and Sell Details retries the fetch when Account opens it.
+  // No sale payment is recorded: the voucher stays Due until
+  // Account's Add Payment.
+  if (hasPaymentScreenshot) {
+    await ensureWebsiteOrderScreenshot(ctx, order);
   }
   const [first, ...rest] = statements;
   if (first) await db.batch([first, ...rest]);
@@ -4460,8 +4469,8 @@ async function confirmWebsiteOrderCore(
     "added",
     actorName,
     null,
-    paid ? "paid" : "due",
-    `Website order ${order.orderNo} ကနေ အတည်ပြုပြီး voucher ဖြတ်သည်${paid ? " (payment screenshot စစ်ပြီး — Paid)" : " (COD — Due)"}`,
+    "due",
+    `Website order ${order.orderNo} ကနေ အတည်ပြုပြီး voucher ဖြတ်သည်${hasPaymentScreenshot ? " (customer payment screenshot ပါပါတယ် — Account က ငွေဝင်စစ်ပြီး Add Payment မှတ်မှ Paid; အခု Due)" : " (COD — Due)"}`,
   );
   await db
     .update(schema.websiteOrders)
@@ -4488,7 +4497,10 @@ async function confirmWebsiteOrderCore(
     saleId,
     voucherNo,
     total,
-    paid,
+    // Always Due at confirm (Pyae, 2026-12-12) — Paid only via
+    // Account's Add Payment after verifying the money arrived.
+    paid: false,
+    hasPaymentScreenshot,
     paymentMethodCode,
     sourceChannel: "website",
     websiteOrderNo: order.orderNo,
@@ -8957,7 +8969,7 @@ export const Actions = {
 
   completeSale: defineAction({
     description:
-      "Completes a sale from one location (retail or wholesale): deducts stock FIFO from batches in that location only (earliest-expiry batch first — or, when a line names batchId, from that expiry batch staff picked in the cart's Exp dropdown, with any remainder continuing to the next batches in expiry order), snapshots real batch costs, and returns the finished voucher. Due-first selling (Pyae, 2026-12-12): EVERY voucher from this action (Retail and Wholesale alike) opens Due with nothing paid — the seller never records money received; Account verifies the money in and records it afterwards with Add Payment (addSalePayment, sell.payment). paymentMethod is the 'Payment by' method staff picked on the Sell screen (a Settings → Payment Methods registry code, or 'credit' for အကြွေး) — it is stored on the voucher and shown in Sell Details / on the printed voucher next to the Due status, and Add Payment preselects it, but it NEVER makes the voucher Paid: amountPaid is always stored 0 and any amountPaid > 0 sent here is REFUSED (the sale does not go through). Website-order confirmation is separate and unchanged (screenshot = Paid, COD = Due). Every voucher carries a customer: a picked/typed customer is linked (reused by phone, else created), and when no customer is chosen the sale attaches to the ONE shared Walk-In customer record. The customer's Facebook name is snapshotted onto the voucher at sale time (customerFacebookName overrides the record's name for this voucher and fills the record when it is blank; Walk-In vouchers carry none), so staff can find Messenger customers from the voucher even if the record changes later. Optional sellNote / staffNote are stored on the voucher. Shipping Details (which deli / collection — COLLECTION by default, ROYAL / KKL / SAFE / AWAY / DEF / Other free text) and the delivery fee (ပို့ခ) are stored on the voucher; the fee is NEVER part of the total / due / profit — it is shown separately and paid on delivery, and COLLECTION always carries fee 0. Source records where the order came from: sourceChannel counter (default) / website / messenger, with sourcePage naming the Page for Messenger orders (required then, cleared otherwise; the Page list is Settings-editable) — the same fields the website / Messenger bot will fill automatically when connected. Discounts carry how they were entered — discountType/discountValue for the voucher and lineDiscountType/lineDiscountValue per line ('percent' + entered %, or 'fixed' + Ks) — stored as display metadata only (the Ks amounts stay the money truth) so a % discount prints with its % and a fixed one without. The voucher's Sales Person is stamped automatically from the verified login name in viewerAuth (never a device-remembered name) and prints as 'Sales Person: <name>' on both the Retail thermal and Wholesale A5 vouchers; vouchers cut before this carry no name and stay blank. The returned profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login. Permission-gated (Pyae, 2026-12-09 — the Account role must not sell): the login in viewerAuth must hold the sell.add permission (the Admin role always does; setup mode open).",
+      "Completes a sale from one location (retail or wholesale): deducts stock FIFO from batches in that location only (earliest-expiry batch first — or, when a line names batchId, from that expiry batch staff picked in the cart's Exp dropdown, with any remainder continuing to the next batches in expiry order), snapshots real batch costs, and returns the finished voucher. Due-first selling (Pyae, 2026-12-12): EVERY voucher from this action (Retail and Wholesale alike) opens Due with nothing paid — the seller never records money received; Account verifies the money in and records it afterwards with Add Payment (addSalePayment, sell.payment). paymentMethod is the 'Payment by' method staff picked on the Sell screen (a Settings → Payment Methods registry code, or 'credit' for အကြွေး) — it is stored on the voucher and shown in Sell Details / on the printed voucher next to the Due status, and Add Payment preselects it, but it NEVER makes the voucher Paid: amountPaid is always stored 0 and any amountPaid > 0 sent here is REFUSED (the sale does not go through). Website-order confirmation follows the same Due-first rule (Pyae, 2026-12-12): a prepaid website order with a payment screenshot still opens Due in the POS — only Account's Add Payment makes it Paid. Every voucher carries a customer: a picked/typed customer is linked (reused by phone, else created), and when no customer is chosen the sale attaches to the ONE shared Walk-In customer record. The customer's Facebook name is snapshotted onto the voucher at sale time (customerFacebookName overrides the record's name for this voucher and fills the record when it is blank; Walk-In vouchers carry none), so staff can find Messenger customers from the voucher even if the record changes later. Optional sellNote / staffNote are stored on the voucher. Shipping Details (which deli / collection — COLLECTION by default, ROYAL / KKL / SAFE / AWAY / DEF / Other free text) and the delivery fee (ပို့ခ) are stored on the voucher; the fee is NEVER part of the total / due / profit — it is shown separately and paid on delivery, and COLLECTION always carries fee 0. Source records where the order came from: sourceChannel counter (default) / website / messenger, with sourcePage naming the Page for Messenger orders (required then, cleared otherwise; the Page list is Settings-editable) — the same fields the website / Messenger bot will fill automatically when connected. Discounts carry how they were entered — discountType/discountValue for the voucher and lineDiscountType/lineDiscountValue per line ('percent' + entered %, or 'fixed' + Ks) — stored as display metadata only (the Ks amounts stay the money truth) so a % discount prints with its % and a fixed one without. The voucher's Sales Person is stamped automatically from the verified login name in viewerAuth (never a device-remembered name) and prints as 'Sales Person: <name>' on both the Retail thermal and Wholesale A5 vouchers; vouchers cut before this carry no name and stay blank. The returned profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login. Permission-gated (Pyae, 2026-12-09 — the Account role must not sell): the login in viewerAuth must hold the sell.add permission (the Admin role always does; setup mode open).",
     privileged: [
       websiteSyncContracts.pushWebsiteSync,
       websiteSyncContracts.pushWebsiteSyncProductCreate,
@@ -10297,8 +10309,9 @@ export const Actions = {
   }),
 
   getSaleDetail: defineAction({
+    privileged: [websiteSyncContracts.fetchWebsiteOrderScreenshot],
     description:
-      "Returns everything the Sell Details popup shows for one sold voucher (UltimatePOS-style, trimmed to this POS): header (invoice no, Final/voided status, payment status, customer name + mobile + delivery address from the linked customer record + the Facebook name snapshotted on the voucher at sale time, date, location, shipping status, added-by), the product lines (qty, unit price, line discount, subtotal — no tax anywhere), every payment (the counter payment is reported separately as amountPaidAtSale; linked sale payments carry their SP reference nos), totals (total, discount, total payable, total paid, total remaining — no order tax, no round off; the delivery fee ပို့ခ is reported separately and never enters the payable — it is paid on delivery), the sell note, staff note, Shipping Details (which deli / collection), delivery fee, Source (channel + Messenger Page; empty on legacy vouchers), and the activity log (creation + every payment add/edit/delete with its Due → Partial → Paid transition + shipping changes). Vouchers sold before the activity log existed get their creation entry synthesized from the sale itself.",
+      "Returns everything the Sell Details popup shows for one sold voucher (UltimatePOS-style, trimmed to this POS): header (invoice no, Final/voided status, payment status, customer name + mobile + delivery address from the linked customer record + the Facebook name snapshotted on the voucher at sale time, date, location, shipping status, added-by), the product lines (qty, unit price, line discount, subtotal — no tax anywhere), every payment (the counter payment is reported separately as amountPaidAtSale; linked sale payments carry their SP reference nos), totals (total, discount, total payable, total paid, total remaining — no order tax, no round off; the delivery fee ပို့ခ is reported separately and never enters the payable — it is paid on delivery), the sell note, staff note, Shipping Details (which deli / collection), delivery fee, Source (channel + Messenger Page; empty on legacy vouchers), the customer's website payment screenshot when the voucher came from a prepaid website order (hasWebsitePaymentScreenshot + a viewable image URL resolved through the confirmed website-order row, fetched/cached best-effort — Account checks it here before recording Add Payment; the voucher itself opened Due regardless), and the activity log (creation + every payment add/edit/delete with its Due → Partial → Paid transition + shipping changes). Vouchers sold before the activity log existed get their creation entry synthesized from the sale itself.",
     request: z.object({ saleId: z.number().int().positive() }),
     response: z.object({
       sale: z.object({
@@ -10335,6 +10348,8 @@ export const Actions = {
         sourceChannel: z.string(),
         sourcePage: z.string(),
         websiteOrderNo: z.string(),
+        hasWebsitePaymentScreenshot: z.boolean(),
+        websitePaymentScreenshotUrl: z.string().nullable(),
         createdAt: z.string(),
         items: z.array(
           z.object({
@@ -10398,6 +10413,28 @@ export const Actions = {
         .from(schema.salePayments)
         .where(eq(schema.salePayments.saleId, s.id))
         .orderBy(desc(schema.salePayments.paidAt), desc(schema.salePayments.id));
+      // Customer payment screenshot (prepaid website order): it
+      // stays attached to the voucher through the confirmed
+      // website-order row so Account can check it here before
+      // recording Add Payment — the voucher opened Due even with
+      // the screenshot (Pyae, 2026-12-12). Best-effort fetch/cache
+      // (switch OFF = cached copy only, no network call).
+      let hasWebsitePaymentScreenshot = false;
+      let websitePaymentScreenshotUrl: string | null = null;
+      if (s.websiteOrderNo) {
+        const [wo] = await db
+          .select()
+          .from(schema.websiteOrders)
+          .where(eq(schema.websiteOrders.confirmedSaleId, s.id))
+          .limit(1);
+        if (wo && (wo.paymentScreenshotUrl.trim() || wo.paymentScreenshotBlobKey)) {
+          hasWebsitePaymentScreenshot = true;
+          const key = await ensureWebsiteOrderScreenshot(ctx, wo);
+          websitePaymentScreenshotUrl = key
+            ? await ctx.blobs.getUrl(key)
+            : null;
+        }
+      }
       // Displayed paid total is capped at the payable: a counter payment
       // can exceed the total (the excess came back as change), and the
       // Sell Details totals must read paid + remaining = payable.
@@ -10475,6 +10512,8 @@ export const Actions = {
           sourceChannel: s.sourceChannel,
           sourcePage: s.sourcePage,
           websiteOrderNo: s.websiteOrderNo,
+          hasWebsitePaymentScreenshot,
+          websitePaymentScreenshotUrl,
           createdAt: s.createdAt.toISOString(),
           items: items.map((it) => ({
             optionId: it.optionId,
@@ -12200,7 +12239,7 @@ export const Actions = {
 
   confirmWebsiteOrder: defineAction({
     description:
-      "Confirms a queued website order after staff check the payment screenshot: cuts the sale voucher (Retail, Source=Website locked, website order no. stamped) at the website's own item prices/discounts — never recomputed — deducts Retail stock FIFO with real batch costs, finds-or-creates the customer by normalized phone, and marks Paid in the website's payment method when a screenshot came with the order, otherwise Due (COD). Admin fields ride the confirm (Pyae, 2026-12-11): shippingDetails is REQUIRED with no default (Settings registry method or Other free text — blank refuses, order stays pending; COLLECTION forces the fee to 0), shippingFee is pre-filled from the website order's delivery fee and staff-correctable (never in the voucher total; omitted = the order's fee), sellNote / staffNote start blank (staff's own) and land on the voucher here so it never needs a re-edit for notes; the customer's website note is copied verbatim into the voucher's own read-only customerNote field, never into sellNote. The confirming login's name is stamped on the voucher and its activity log automatically. Then status confirmed is pushed to the website; a failed or switch-OFF push is recorded and retried on the next poll, never rolling the voucher back. Refuses (order stays pending) when no shipping is picked, on an unknown SKU, or on short Retail stock. Permission-gated: sell.website_orders (Admin always).",
+      "Confirms a queued website order after staff check the payment screenshot: cuts the sale voucher (Retail, Source=Website locked, website order no. stamped) at the website's own item prices/discounts — never recomputed — deducts Retail stock FIFO with real batch costs, finds-or-creates the customer by normalized phone, and ALWAYS opens the voucher Due (Pyae, 2026-12-12) — even a prepaid order with a customer payment screenshot: a screenshot is not proof the money arrived, so Account verifies it landed and records Add Payment (sell.payment) before the voucher turns Paid, exactly like every counter/wholesale voucher. The website-picked method is stored as the voucher's Payment by (COD maps to Cash; Add Payment preselects it) and the customer screenshot stays attached to the voucher for Account to check in Sell Details. The customer-facing website/app Paid display and the status pushes are untouched. Admin fields ride the confirm (Pyae, 2026-12-11): shippingDetails is REQUIRED with no default (Settings registry method or Other free text — blank refuses, order stays pending; COLLECTION forces the fee to 0), shippingFee is pre-filled from the website order's delivery fee and staff-correctable (never in the voucher total; omitted = the order's fee), sellNote / staffNote start blank (staff's own) and land on the voucher here so it never needs a re-edit for notes; the customer's website note is copied verbatim into the voucher's own read-only customerNote field, never into sellNote. The confirming login's name is stamped on the voucher and its activity log automatically. Then status confirmed is pushed to the website; a failed or switch-OFF push is recorded and retried on the next poll, never rolling the voucher back. Refuses (order stays pending) when no shipping is picked, on an unknown SKU, or on short Retail stock. Permission-gated: sell.website_orders (Admin always).",
     privileged: [
       websiteSyncContracts.pushWebsiteOrderStatus,
       websiteSyncContracts.fetchWebsiteOrderScreenshot,
@@ -12225,6 +12264,8 @@ export const Actions = {
       voucherNo: z.string(),
       total: z.number(),
       paid: z.boolean(),
+      paymentMethod: z.string(),
+      hasPaymentScreenshot: z.boolean(),
       sourceChannel: z.string(),
       websiteOrderNo: z.string(),
       shippingDetails: z.string(),
@@ -12266,6 +12307,8 @@ export const Actions = {
         voucherNo: confirmed.voucherNo,
         total: confirmed.total,
         paid: confirmed.paid,
+        paymentMethod: confirmed.paymentMethodCode,
+        hasPaymentScreenshot: confirmed.hasPaymentScreenshot,
         sourceChannel: confirmed.sourceChannel,
         websiteOrderNo: confirmed.websiteOrderNo,
         shippingDetails: confirmed.shippingDetails,

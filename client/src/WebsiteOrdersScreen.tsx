@@ -41,13 +41,18 @@ type StatusFilter = "pending" | "confirmed" | "cancelled" | "all";
 // voucher, so staff never re-edit the voucher just to add notes.
 // The customer's website note shows separately as a read-only
 // "Customer note" (Pyae, 2026-12-11) and is copied onto the voucher
-// in its own field — never pre-filled into Sell note. Payment stays
-// auto (screenshot = Paid, COD = Due).
+// in its own field — never pre-filled into Sell note. Payment:
+// the voucher ALWAYS opens Due (Pyae, 2026-12-12) — even a prepaid
+// order with a customer screenshot; "Payment by" shows the method
+// the customer picked on the website, the screenshot stays
+// attached to the voucher for Account to check in Sell Details,
+// and only Account's Add Payment (after verifying the money
+// actually arrived) makes it Paid. COD is Due the same way.
 export function WebsiteOrdersScreen() {
   const queryClient = useQueryClient();
   const { viewerAuth } = useAuth();
   const { t, lang } = useLang();
-  const { shippingMethods } = useLocations();
+  const { shippingMethods, paymentLabel } = useLocations();
   const [filter, setFilter] = useState<StatusFilter>("pending");
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [notice, setNotice] = useState("");
@@ -156,8 +161,8 @@ export function WebsiteOrdersScreen() {
       setCancelMode(false);
       setNotice(
         lang === "en"
-          ? `Voucher ${r.voucherNo} cut — ${ks(r.total)} (${r.paid ? "Paid" : "Due / COD"})${r.websiteStatusPushed ? "" : `. ${r.websiteStatusError}`}`
-          : `Voucher ${r.voucherNo} ဖြတ်ပြီးပါပြီ — ${ks(r.total)} (${r.paid ? "Paid" : "Due / COD"})${r.websiteStatusPushed ? "" : `။ ${r.websiteStatusError}`}`,
+          ? `Voucher ${r.voucherNo} cut — ${ks(r.total)} (Payment by: ${paymentLabel(r.paymentMethod)} · Due${r.hasPaymentScreenshot ? " · customer screenshot attached" : ""})${r.websiteStatusPushed ? "" : `. ${r.websiteStatusError}`}`
+          : `Voucher ${r.voucherNo} ဖြတ်ပြီးပါပြီ — ${ks(r.total)} (Payment by: ${paymentLabel(r.paymentMethod)} · Due${r.hasPaymentScreenshot ? " · customer screenshot တွဲထားပါတယ်" : ""})${r.websiteStatusPushed ? "" : `။ ${r.websiteStatusError}`}`,
       );
       queryClient.invalidateQueries();
     },

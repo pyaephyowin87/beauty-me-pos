@@ -207,12 +207,12 @@ const STRINGS: Record<string, Entry> = {
   "wo.paymentMethod": { my: "ငွေပေးပုံ", en: "Payment method" },
   "wo.screenshot": { my: "Payment screenshot", en: "Payment screenshot" },
   "wo.screenshotCheck": {
-    my: "Screenshot ကို စစ်ပြီးမှ အတည်ပြုပါ — အတည်ပြုရင် Paid အဖြစ် မှတ်ပါမယ်",
-    en: "Check the screenshot before confirming — confirming records it as Paid",
+    my: "Customer က ငွေကြိုရှင်းထားတဲ့ screenshot ပါ — အတည်ပြုရင် voucher က Due နဲ့ပဲ ထွက်ပါမယ် (screenshot က ငွေဝင်တဲ့ သက်သေ မဟုတ်ပါ)။ Account က ငွေတကယ်ဝင်တာ စစ်ပြီး Add Payment မှတ်မှ Paid ဖြစ်ပါမယ်",
+    en: "The customer prepaid on the website — confirming still opens the voucher Due (a screenshot is not proof the money arrived). Account verifies the money landed, then records Add Payment to make it Paid",
   },
   "wo.noScreenshot": {
-    my: "Payment screenshot မပါပါ — COD အဖြစ် Due ထားပါမယ် (ငွေရမှ payment ထည့်ပါ)",
-    en: "No payment screenshot — this stays Due (COD); record the payment when the money arrives",
+    my: "Payment screenshot မပါပါ (COD) — voucher က Due နဲ့ ထွက်ပါမယ်၊ ငွေရမှ Account က Add Payment မှတ်ပါ",
+    en: "No payment screenshot (COD) — the voucher opens Due; Account records Add Payment when the money arrives",
   },
   "wo.note": { my: "Customer note", en: "Customer note" },
   "wo.confirm": { my: "အတည်ပြုပြီး Voucher ဖြတ်မယ်", en: "Confirm & cut voucher" },

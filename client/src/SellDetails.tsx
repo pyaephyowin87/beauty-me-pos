@@ -435,6 +435,45 @@ export function SellDetailsModal({
                     sell.payment ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ်။
                   </p>
                 )}
+                {/* Customer payment screenshot (prepaid website order,
+                    Pyae 2026-12-12): attached to the voucher for
+                    Account to check against the money actually in
+                    before recording Add Payment — the voucher opened
+                    Due even with this screenshot; it is not proof
+                    of payment by itself. */}
+                {s.hasWebsitePaymentScreenshot && (
+                  <div className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
+                    <p className="text-sm font-bold text-[var(--text)]">
+                      Customer payment screenshot
+                    </p>
+                    <p className="mt-0.5 text-[13px] text-[var(--dim)]">
+                      Customer က website မှာ ငွေကြိုရှင်းထားတဲ့ screenshot
+                      ပါ — voucher က Due နဲ့ပဲ ဖွင့်ထားပါတယ်။ Account က
+                      ငွေတကယ်ဝင်တာ စစ်ပြီးမှ Add Payment မှတ်ပါ။
+                    </p>
+                    {s.websitePaymentScreenshotUrl ? (
+                      <a
+                        href={s.websitePaymentScreenshotUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        aria-label={`${s.voucherNo} customer payment screenshot ကြည့်မယ်`}
+                        className="mt-2 block"
+                      >
+                        <img
+                          src={s.websitePaymentScreenshotUrl}
+                          alt={`${s.voucherNo} customer payment screenshot`}
+                          className="max-h-96 w-full rounded-lg bg-[var(--surface-alt)] object-contain"
+                        />
+                      </a>
+                    ) : (
+                      <p className="mt-2 rounded-md bg-[var(--warn-bg)] px-2.5 py-1.5 text-[13px] font-semibold text-[var(--warn)]">
+                        Screenshot ပါပါတယ် — ပုံကို website ကနေ
+                        ဆွဲလို့ မရသေးပါ။ ချိတ်ဆက်မှု switch / config
+                        စစ်ပြီး ပြန်ဖွင့်ကြည့်ပါ။
+                      </p>
+                    )}
+                  </div>
+                )}
                 {counterPaid > 0 && (
                   <div className="mt-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
                     <div className="flex items-baseline justify-between gap-2">

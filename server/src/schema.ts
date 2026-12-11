@@ -1162,18 +1162,31 @@ export const saleItemBatches = pgTable("sale_item_batches", {
   costPrice: integer("cost_price").notNull(),
 });
 
-/** Website sync outbox (Phase 2, 2026-12-09): durable queue of
- * product-option state snapshots waiting to be pushed POS → website
- * (POST /api/pos-sync/products). One row per SKU awaiting delivery —
- * re-queueing the same SKU refreshes its payload in place (latest
- * state wins). status: pending (not yet attempted) / sent (website
- * acknowledged it as updated or skipped) / failed (last attempt
- * failed — still in the retry queue, never dropped). payload is the
- * exact contract item JSON {sku, price, in_stock, paused}; sale_price
- * is website-managed and never appears here. Rows are only ever
- * created while the master switch (website_sync_enabled) is ON. */
+/** Website sync outbox (Phase 2, 2026-12-09; product auto-create
+ * added 2026-12-11): durable queue of snapshots waiting to be pushed
+ * POS → website. Two kinds of row share the queue:
+ *  - kind "sku" (POST /api/pos-sync/products): one row per SKU
+ *    awaiting delivery — re-queueing the same SKU refreshes its
+ *    payload in place (latest state wins). payload is the exact
+ *    contract item JSON {sku, price, in_stock, paused}; sale_price is
+ *    website-managed and never appears here.
+ *  - kind "product" (POST /api/pos-sync/products/create): one row per
+ *    product (product_id set, sku = its first option SKU) carrying
+ *    the create payload {name, brand, category, description,
+ *    photo_base64, options:[{name, sku, price}]} so a NEW POS item
+ *    appears on the website by itself. Retail price only — wholesale
+ *    price and qty never appear here. Re-queueing the same product
+ *    refreshes its waiting payload in place.
+ * status: pending (not yet attempted) / sent (website acknowledged
+ * it) / failed (last attempt failed — still in the retry queue,
+ * never dropped). Rows are only ever created while the master switch
+ * (website_sync_enabled) is ON. */
 export const websiteSyncOutbox = pgTable("website_sync_outbox", {
   id: integer("id").primaryKey().generatedByDefaultAsIdentity(),
+  kind: text("kind", { enum: ["sku", "product"] })
+    .notNull()
+    .default("sku"),
+  productId: integer("product_id"),
   sku: text("sku").notNull(),
   payload: text("payload").notNull().default("{}"),
   status: text("status", { enum: ["pending", "sent", "failed"] })
@@ -1189,18 +1202,24 @@ export const websiteSyncOutbox = pgTable("website_sync_outbox", {
     .$defaultFn(() => new Date()),
 });
 
-/** Website sync log (Phase 2, 2026-12-09): one row per SKU per send
- * attempt — what was sent (payload), when, and the result
- * (updated / skipped / failed) with the website's response text.
- * Shown Admin-only in Settings → Website ချိတ်ဆက်မှု (latest 50).
- * A SKU the website does not know comes back "skipped" and is logged
- * as skipped — POS never auto-creates anything from it. The sync
- * secret is never written here. */
+/** Website sync log (Phase 2, 2026-12-09; product auto-create added
+ * 2026-12-11): one row per send attempt — what was sent (payload),
+ * when, and the result (created / updated / skipped / failed) with
+ * the website's response text. kind "sku" rows are per SKU; kind
+ * "product" rows are per product create payload (sku = first option
+ * SKU, payload stored WITHOUT the photo base64 so the log stays
+ * small). Shown Admin-only in Settings → Website ချိတ်ဆက်မှု
+ * (latest 50). The sync secret is never written here. */
 export const websiteSyncLog = pgTable("website_sync_log", {
   id: integer("id").primaryKey().generatedByDefaultAsIdentity(),
+  kind: text("kind", { enum: ["sku", "product"] })
+    .notNull()
+    .default("sku"),
   sku: text("sku").notNull().default(""),
   payload: text("payload").notNull().default("{}"),
-  result: text("result", { enum: ["updated", "skipped", "failed"] })
+  result: text("result", {
+    enum: ["created", "updated", "skipped", "failed"],
+  })
     .notNull()
     .default("failed"),
   response: text("response").notNull().default(""),

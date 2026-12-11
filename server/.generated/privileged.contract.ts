@@ -26,6 +26,40 @@ export const websiteSyncContracts = definePrivilegedContracts({
     }),
     timeoutMs: 15000,
   },
+  pushWebsiteSyncProductCreate: {
+    request: z.object({
+      settingsUrl: z.string().max(500),
+      syncedAt: z.string().max(64),
+      product: z.object({
+        name: z.string().max(200),
+        brand: z.string().max(100),
+        category: z.string().max(100),
+        description: z.string().max(4000),
+        // Photo bytes as base64 (JPEG/PNG, same cap setProductImage
+        // accepts); null = the POS product has no photo to send.
+        photo_base64: z.string().max(14000000).nullable(),
+        options: z
+          .array(
+            z.object({
+              name: z.string().max(100),
+              sku: z.string().max(100),
+              price: z.number(),
+            }),
+          )
+          .max(60),
+      }),
+    }),
+    response: z.object({
+      configured: z.boolean(),
+      missing: z.enum(["", "url", "secret"]),
+      urlFromEnv: z.boolean(),
+      status: z.number(),
+      body: z.string(),
+    }),
+    // A photo payload can be several MB — give the upload longer
+    // than the small per-SKU push.
+    timeoutMs: 45000,
+  },
   websiteSyncEnvInfo: {
     request: z.object({}),
     response: z.object({ urlFromEnv: z.boolean() }),

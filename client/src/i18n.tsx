@@ -374,8 +374,8 @@ const STRINGS: Record<string, Entry> = {
   "set.testTitle": { my: "Test Print — စမ်း ဘောင်ချာ", en: "Test print" },
   "set.websiteSync": { my: "Website ချိတ်ဆက်မှု", en: "Website connection" },
   "set.websiteSyncNote": {
-    my: "ပိတ်ထားရင် ဘာမှ မပို့ဘူး — website က အခုလို သီးသန့် အလုပ်လုပ်နေမယ်။ ဖွင့်ထားရင် ပစ္စည်းဈေး၊ Retail stock ရှိမရှိ၊ Paused အခြေအနေကို website ကို ပို့ပေးမယ်။",
-    en: "When OFF, nothing is sent — the website works standalone exactly as today. When ON, product price, Retail in-stock and Paused state are pushed to the website.",
+    my: "ပိတ်ထားရင် ဘာမှ မပို့ဘူး — website က အခုလို သီးသန့် အလုပ်လုပ်နေမယ်။ ဖွင့်ထားရင် ပစ္စည်းဈေး၊ Retail stock ရှိမရှိ၊ Paused အခြေအနေကို website ကို ပို့ပေးမယ်၊ POS မှာ အသစ်သွင်းတဲ့ ပစ္စည်းလည်း website မှာ အလိုအလျောက် ပေါ်လာမယ်။",
+    en: "When OFF, nothing is sent — the website works standalone exactly as today. When ON, product price, Retail in-stock and Paused state are pushed to the website, and a product newly added in the POS appears on the website automatically.",
   },
   "set.websiteSyncOn": { my: "ဖွင့်ထားတယ်", en: "On" },
   "set.websiteSyncOff": { my: "ပိတ်ထားတယ်", en: "Off" },
@@ -399,6 +399,7 @@ const STRINGS: Record<string, Entry> = {
     my: "Sync မှတ်တမ်း မရှိသေးပါ။",
     en: "No sync log yet.",
   },
+  "set.websiteSyncCreated": { my: "အသစ် ဖန်တီးပြီး", en: "Created" },
   "set.websiteSyncUpdated": { my: "ပို့ပြီး", en: "Updated" },
   "set.websiteSyncSkipped": { my: "ကျော်သွား", en: "Skipped" },
   "set.websiteSyncFailed": { my: "မအောင်မြင်", en: "Failed" },

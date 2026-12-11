@@ -1117,7 +1117,7 @@ function WebsiteSyncSection() {
     onSuccess: (r) => {
       setError("");
       setSyncResult(
-        `${t("set.websiteSyncUpdated")} ${num(r.updated)} · ${t("set.websiteSyncSkipped")} ${num(r.skipped)} · ${t("set.websiteSyncFailed")} ${num(r.failed)} · ${t("set.websiteSyncPending")} ${num(r.pending)}`,
+        `${t("set.websiteSyncCreated")} ${num(r.created)} · ${t("set.websiteSyncUpdated")} ${num(r.updated)} · ${t("set.websiteSyncSkipped")} ${num(r.skipped)} · ${t("set.websiteSyncFailed")} ${num(r.failed)} · ${t("set.websiteSyncPending")} ${num(r.pending)}`,
       );
       qc.invalidateQueries({ queryKey: ["websiteSyncLog"] });
     },
@@ -1127,13 +1127,15 @@ function WebsiteSyncSection() {
   if (!settings) return null;
   const urlValue = url ?? settings.websiteSyncUrl;
   const resultLabel = (result: string) =>
-    result === "updated"
-      ? t("set.websiteSyncUpdated")
-      : result === "skipped"
-        ? t("set.websiteSyncSkipped")
-        : t("set.websiteSyncFailed");
+    result === "created"
+      ? t("set.websiteSyncCreated")
+      : result === "updated"
+        ? t("set.websiteSyncUpdated")
+        : result === "skipped"
+          ? t("set.websiteSyncSkipped")
+          : t("set.websiteSyncFailed");
   const resultCls = (result: string) =>
-    result === "updated"
+    result === "created" || result === "updated"
       ? "bg-[var(--ok-bg)] text-[var(--ok)]"
       : result === "skipped"
         ? "bg-[var(--warn-bg)] text-[var(--warn)]"

@@ -2057,7 +2057,27 @@ async function isWebsiteSyncEnabled(ctx: Ctx): Promise<boolean> {
 // (Wholesale / Warehouse / MLM stock never affects it); paused = the
 // product's paused flag. sale_price is website-managed and is NEVER
 // sent. A SKU the website does not know comes back in "skipped" and
-// is logged as skipped — POS never auto-creates anything from it.
+// is logged as skipped.
+//
+// Product auto-create (Pyae, 2026-12-11 — "item အသစ် pos မှာ
+// သွင်းလိုက်ရင် website မှာ auto ပေါ်"): saving a product (create,
+// edit, or a new option added — saveProduct / setProductImage /
+// importProducts) ALSO queues one product payload per product into
+// the same outbox (kind "product"), sent as
+//   POST {WEBSITE_BASE}/api/pos-sync/products/create
+//   Header: X-POS-Sync-Secret: <secret>
+//   Body: { source: "pos", synced_at: <ISO>, product: {
+//     name, brand, category, description, photo_base64,
+//     options: [{ name, sku, price }] } }
+//   Response: { ok, created, updated, skipped, errors }
+// price is the RETAIL price only — wholesale price is NEVER sent,
+// and qty is NEVER sent (stock status rides the per-SKU sync above).
+// The website creates the product when it does not know the SKU yet
+// and, for a product it already has, only fills EMPTY fields — so an
+// edit payload can never wipe a photo/description staff arranged on
+// the website. Product payloads flush BEFORE the per-SKU batch so a
+// brand-new item exists on the website before its price/stock item
+// arrives. Same master-switch gate: OFF = nothing enqueued, no HTTP.
 //
 // Flow: a trigger (product save, Retail purchase/sale/adjustment/
 // transfer, …) queues the affected SKUs into the durable outbox
@@ -2089,9 +2109,21 @@ type WebsiteSyncItem = {
   paused: boolean;
 };
 
+/** One product auto-create payload (the `product` object of the
+ * /api/pos-sync/products/create contract). Retail price only. */
+type WebsiteProductPayload = {
+  name: string;
+  brand: string;
+  category: string;
+  description: string;
+  photo_base64: string | null;
+  options: { name: string; sku: string; price: number }[];
+};
+
 type WebsiteSyncFlushResult = {
   enabled: boolean;
   attempted: number;
+  created: number;
   updated: number;
   skipped: number;
   failed: number;
@@ -2165,7 +2197,12 @@ async function enqueueWebsiteSync(
   const waiting = await db
     .select()
     .from(schema.websiteSyncOutbox)
-    .where(inArray(schema.websiteSyncOutbox.status, ["pending", "failed"]));
+    .where(
+      and(
+        eq(schema.websiteSyncOutbox.kind, "sku"),
+        inArray(schema.websiteSyncOutbox.status, ["pending", "failed"]),
+      ),
+    );
   const waitingBySku = new Map(waiting.map((r) => [r.sku, r]));
   const now = new Date();
   for (const item of items) {
@@ -2178,6 +2215,7 @@ async function enqueueWebsiteSync(
         .where(eq(schema.websiteSyncOutbox.id, existing.id));
     } else {
       await db.insert(schema.websiteSyncOutbox).values({
+        kind: "sku",
         sku: item.sku,
         payload,
         status: "pending",
@@ -2189,6 +2227,130 @@ async function enqueueWebsiteSync(
     }
   }
   return items.length;
+}
+
+/** Build the auto-create payload for one product from current POS
+ * state. Options without a SKU cannot be keyed on the website and
+ * are left out (same rule as the per-SKU sync); a product with no
+ * SKU'd option at all returns null — nothing queueable.
+ *
+ * Photo: ctx.blobs has no read-bytes API in either runtime (demo or
+ * production), so the base64 can only be captured when the bytes
+ * pass through an action — setProductImage hands it in as
+ * photoBase64. A saveProduct/import enqueue passes undefined and
+ * keeps whatever photo a still-waiting payload for this product
+ * already carries, else null (the website only fills empty fields,
+ * so a null photo never wipes the website's photo; the photo itself
+ * is queued by setProductImage right after the save in the product
+ * form flow, refreshing the same waiting row). */
+async function buildWebsiteProductPayload(
+  ctx: Ctx,
+  productId: number,
+  photoBase64: string | null | undefined,
+  waitingPhoto: string | null,
+): Promise<WebsiteProductPayload | null> {
+  const db = ctx.db<typeof schema>();
+  const [product] = await db
+    .select()
+    .from(schema.products)
+    .where(eq(schema.products.id, productId))
+    .limit(1);
+  if (!product) return null;
+  const options = await db
+    .select()
+    .from(schema.productOptions)
+    .where(eq(schema.productOptions.productId, productId))
+    .orderBy(asc(schema.productOptions.id));
+  const payloadOptions = options
+    .filter((o) => o.sku.trim() !== "")
+    .map((o) => ({ name: o.name, sku: o.sku.trim(), price: o.price }));
+  if (payloadOptions.length === 0) return null;
+  return {
+    name: product.name,
+    brand: product.brand,
+    category: product.category,
+    description: product.description,
+    photo_base64: photoBase64 !== undefined ? photoBase64 : waitingPhoto,
+    options: payloadOptions,
+  };
+}
+
+/** Queue auto-create payloads for the given products into the
+ * durable outbox (kind "product", one waiting row per product —
+ * re-queueing refreshes it in place, latest state wins).
+ * Gate-checked: switch OFF = 0 returned, nothing enqueued.
+ * photoBase64: a string/null from setProductImage (the photo just
+ * changed), or undefined to preserve a waiting payload's photo. */
+async function enqueueWebsiteProductSync(
+  ctx: Ctx,
+  productIds: number[],
+  photoBase64?: string | null,
+): Promise<number> {
+  if (!(await isWebsiteSyncEnabled(ctx))) return 0;
+  const ids = [...new Set(productIds)];
+  if (ids.length === 0) return 0;
+  const db = ctx.db<typeof schema>();
+  const waiting = await db
+    .select()
+    .from(schema.websiteSyncOutbox)
+    .where(
+      and(
+        eq(schema.websiteSyncOutbox.kind, "product"),
+        inArray(schema.websiteSyncOutbox.status, ["pending", "failed"]),
+        inArray(schema.websiteSyncOutbox.productId, ids),
+      ),
+    );
+  const waitingByProduct = new Map(
+    waiting
+      .filter((r) => r.productId !== null)
+      .map((r) => [r.productId as number, r]),
+  );
+  const now = new Date();
+  let queued = 0;
+  for (const productId of ids) {
+    const existing = waitingByProduct.get(productId);
+    let waitingPhoto: string | null = null;
+    if (existing) {
+      try {
+        const parsed = JSON.parse(existing.payload) as {
+          photo_base64?: unknown;
+        };
+        if (typeof parsed.photo_base64 === "string")
+          waitingPhoto = parsed.photo_base64;
+      } catch {
+        waitingPhoto = null;
+      }
+    }
+    const payload = await buildWebsiteProductPayload(
+      ctx,
+      productId,
+      photoBase64,
+      waitingPhoto,
+    );
+    if (!payload) continue;
+    const payloadJson = JSON.stringify(payload);
+    const firstSku = payload.options[0]?.sku ?? "";
+    if (existing) {
+      await db
+        .update(schema.websiteSyncOutbox)
+        .set({ sku: firstSku, payload: payloadJson, updatedAt: now })
+        .where(eq(schema.websiteSyncOutbox.id, existing.id));
+    } else {
+      await db.insert(schema.websiteSyncOutbox).values({
+        kind: "product",
+        productId,
+        sku: firstSku,
+        payload: payloadJson,
+        status: "pending",
+        attempts: 0,
+        lastError: "",
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    queued++;
+  }
+  return queued;
 }
 
 let websiteSyncFlushInFlight: Promise<WebsiteSyncFlushResult> | null = null;
@@ -2211,12 +2373,171 @@ function scheduleWebsiteSyncRetry(ctx: Ctx): void {
   timer.unref?.();
 }
 
+type WebsiteSyncOutboxRow = typeof schema.websiteSyncOutbox.$inferSelect;
+
+/** Log-safe copy of a product payload: the photo base64 can be
+ * several MB and never belongs in the sync log (or in a sent outbox
+ * row kept for history). */
+function websiteProductLogPayload(payloadJson: string): string {
+  try {
+    const parsed = JSON.parse(payloadJson) as WebsiteProductPayload;
+    return JSON.stringify({ ...parsed, photo_base64: null });
+  } catch {
+    return "{}";
+  }
+}
+
+function websiteSyncNotConfiguredMessage(missing: "" | "url" | "secret"): string {
+  return missing === "url"
+    ? "not configured: website URL မထည့်ရသေးပါ (Settings → Website ချိတ်ဆက်မှု / WEBSITE_SYNC_URL)"
+    : "not configured: WEBSITE_SYNC_SECRET env မရှိသေးပါ";
+}
+
+/** Send the waiting product auto-create payloads, one POST per
+ * product to /api/pos-sync/products/create. Runs BEFORE the per-SKU
+ * batch so a brand-new item exists on the website before its
+ * price/stock item arrives. At most 20 products per pass (a photo
+ * payload can be large); when more are waiting AND this pass made
+ * progress, a follow-up pass is requested via websiteSyncFlushAgain.
+ * Every attempt is logged (kind "product", payload without photo)
+ * with the website response {ok, created, updated, skipped, errors}. */
+async function flushWebsiteProductSync(
+  ctx: Ctx,
+  rows: WebsiteSyncOutboxRow[],
+  settingsUrl: string,
+  now: Date,
+): Promise<{ attempted: number; created: number; updated: number; skipped: number; failed: number }> {
+  const counts = { attempted: 0, created: 0, updated: 0, skipped: 0, failed: 0 };
+  if (rows.length === 0) return counts;
+  const db = ctx.db<typeof schema>();
+  const batch = rows.slice(0, 20);
+  let sent = 0;
+  for (const row of batch) {
+    counts.attempted++;
+    let product: WebsiteProductPayload | null = null;
+    try {
+      product = JSON.parse(row.payload) as WebsiteProductPayload;
+    } catch {
+      product = null;
+    }
+    const markRow = async (
+      result: "created" | "updated" | "skipped" | "failed",
+      response: string,
+    ): Promise<void> => {
+      await db
+        .update(schema.websiteSyncOutbox)
+        .set({
+          status: result === "failed" ? "failed" : "sent",
+          attempts: row.attempts + 1,
+          lastError: result === "failed" ? response.slice(0, 500) : "",
+          // A sent row is history only — drop the photo bytes. A
+          // failed row keeps them for the retry.
+          ...(result === "failed"
+            ? {}
+            : { payload: websiteProductLogPayload(row.payload) }),
+          updatedAt: now,
+        })
+        .where(eq(schema.websiteSyncOutbox.id, row.id));
+      await db.insert(schema.websiteSyncLog).values({
+        kind: "product",
+        sku: row.sku,
+        payload: websiteProductLogPayload(row.payload),
+        result,
+        response: response.slice(0, 2000),
+        createdAt: now,
+      });
+    };
+    if (!product || !Array.isArray(product.options)) {
+      counts.failed++;
+      await markRow("failed", "product payload ပျက်နေပါတယ် — ပြန် save လုပ်ပေးပါ");
+      continue;
+    }
+    let push: {
+      configured: boolean;
+      missing: "" | "url" | "secret";
+      urlFromEnv: boolean;
+      status: number;
+      body: string;
+    };
+    try {
+      push = await ctx.executePrivileged(
+        websiteSyncContracts.pushWebsiteSyncProductCreate,
+        { settingsUrl, syncedAt: now.toISOString(), product },
+      );
+    } catch (e) {
+      counts.failed++;
+      await markRow(
+        "failed",
+        e instanceof Error ? e.message : "website ကို ဆက်သွယ်လို့ မရပါ",
+      );
+      continue;
+    }
+    if (!push.configured) {
+      // No env/URL: the privileged push made NO network call.
+      counts.failed++;
+      await markRow("failed", websiteSyncNotConfiguredMessage(push.missing));
+      continue;
+    }
+    type WebsiteProductCreateResponse = {
+      ok?: unknown;
+      created?: unknown;
+      updated?: unknown;
+      skipped?: unknown;
+      errors?: unknown;
+    };
+    let parsed: WebsiteProductCreateResponse | null = null;
+    try {
+      parsed = JSON.parse(push.body) as WebsiteProductCreateResponse;
+    } catch {
+      parsed = null;
+    }
+    if (push.status < 200 || push.status >= 300 || parsed?.ok !== true) {
+      counts.failed++;
+      await markRow(
+        "failed",
+        push.status === 0
+          ? push.body || "website ကို ဆက်သွယ်လို့ မရပါ"
+          : `HTTP ${push.status}: ${push.body.slice(0, 500)}`,
+      );
+      continue;
+    }
+    // created/updated/skipped may come back as counts or SKU lists —
+    // accept either shape.
+    const countOf = (v: unknown): number =>
+      Array.isArray(v) ? v.length : typeof v === "number" ? v : 0;
+    const created = countOf(parsed?.created);
+    const updated = countOf(parsed?.updated);
+    const skipped = countOf(parsed?.skipped);
+    const hasErrors = Array.isArray(parsed?.errors) && parsed.errors.length > 0;
+    if (hasErrors && created + updated + skipped === 0) {
+      counts.failed++;
+      await markRow("failed", push.body.slice(0, 500));
+      continue;
+    }
+    sent++;
+    if (created > 0) {
+      counts.created++;
+      await markRow("created", push.body);
+    } else if (updated > 0) {
+      counts.updated++;
+      await markRow("updated", push.body);
+    } else {
+      counts.skipped++;
+      await markRow("skipped", push.body);
+    }
+  }
+  if (counts.failed > 0) scheduleWebsiteSyncRetry(ctx);
+  if (rows.length > batch.length && sent > 0) websiteSyncFlushAgain = true;
+  return counts;
+}
+
 async function flushWebsiteSyncOnce(
   ctx: Ctx,
 ): Promise<WebsiteSyncFlushResult> {
   const empty: WebsiteSyncFlushResult = {
     enabled: true,
     attempted: 0,
+    created: 0,
     updated: 0,
     skipped: 0,
     failed: 0,
@@ -2233,8 +2554,31 @@ async function flushWebsiteSyncOnce(
   if (rows.length === 0) return empty;
 
   const now = new Date();
+  const settingsMap = await loadSettingsMap(ctx);
+  const settingsUrl = (settingsMap.get("website_sync_url") ?? "").trim();
+
+  // Product auto-create payloads first (a new item must exist on the
+  // website before its per-SKU price/stock item is applied), then
+  // the existing per-SKU batch, unchanged.
+  const productCounts = await flushWebsiteProductSync(
+    ctx,
+    rows.filter((r) => r.kind === "product"),
+    settingsUrl,
+    now,
+  );
+  const skuRows = rows.filter((r) => r.kind !== "product");
+  const totals: WebsiteSyncFlushResult = {
+    ...empty,
+    attempted: productCounts.attempted,
+    created: productCounts.created,
+    updated: productCounts.updated,
+    skipped: productCounts.skipped,
+    failed: productCounts.failed,
+  };
+  if (skuRows.length === 0) return totals;
+
   const markFailed = async (message: string): Promise<void> => {
-    for (const row of rows) {
+    for (const row of skuRows) {
       await db
         .update(schema.websiteSyncOutbox)
         .set({
@@ -2245,6 +2589,7 @@ async function flushWebsiteSyncOnce(
         })
         .where(eq(schema.websiteSyncOutbox.id, row.id));
       await db.insert(schema.websiteSyncLog).values({
+        kind: "sku",
         sku: row.sku,
         payload: row.payload,
         result: "failed",
@@ -2255,12 +2600,9 @@ async function flushWebsiteSyncOnce(
     scheduleWebsiteSyncRetry(ctx);
   };
 
-  const settingsMap = await loadSettingsMap(ctx);
-  const settingsUrl = (settingsMap.get("website_sync_url") ?? "").trim();
-
   const items: WebsiteSyncItem[] = [];
   const seenSku = new Set<string>();
-  for (const row of rows) {
+  for (const row of skuRows) {
     if (seenSku.has(row.sku)) continue;
     seenSku.add(row.sku);
     try {
@@ -2294,15 +2636,19 @@ async function flushWebsiteSyncOnce(
     const message =
       e instanceof Error ? e.message : "website ကို ဆက်သွယ်လို့ မရပါ";
     await markFailed(message);
-    return { ...empty, attempted: rows.length, failed: rows.length };
+    return {
+      ...totals,
+      attempted: totals.attempted + skuRows.length,
+      failed: totals.failed + skuRows.length,
+    };
   }
   if (!push.configured) {
-    const message =
-      push.missing === "url"
-        ? "not configured: website URL မထည့်ရသေးပါ (Settings → Website ချိတ်ဆက်မှု / WEBSITE_SYNC_URL)"
-        : "not configured: WEBSITE_SYNC_SECRET env မရှိသေးပါ";
-    await markFailed(message);
-    return { ...empty, attempted: rows.length, failed: rows.length };
+    await markFailed(websiteSyncNotConfiguredMessage(push.missing));
+    return {
+      ...totals,
+      attempted: totals.attempted + skuRows.length,
+      failed: totals.failed + skuRows.length,
+    };
   }
   const responseText = push.body;
   type WebsiteSyncResponse = {
@@ -2323,7 +2669,11 @@ async function flushWebsiteSyncOnce(
         ? responseText || "website ကို ဆက်သွယ်လို့ မရပါ"
         : `HTTP ${push.status}: ${responseText.slice(0, 500)}`;
     await markFailed(message);
-    return { ...empty, attempted: rows.length, failed: rows.length };
+    return {
+      ...totals,
+      attempted: totals.attempted + skuRows.length,
+      failed: totals.failed + skuRows.length,
+    };
   }
 
   const skuList = (v: unknown): Set<string> =>
@@ -2348,7 +2698,7 @@ async function flushWebsiteSyncOnce(
   let updated = 0;
   let skipped = 0;
   let failed = 0;
-  for (const row of rows) {
+  for (const row of skuRows) {
     let result: "updated" | "skipped" | "failed";
     let lastError = "";
     if (updatedSkus.has(row.sku)) {
@@ -2377,6 +2727,7 @@ async function flushWebsiteSyncOnce(
       })
       .where(eq(schema.websiteSyncOutbox.id, row.id));
     await db.insert(schema.websiteSyncLog).values({
+      kind: "sku",
       sku: row.sku,
       payload: row.payload,
       result,
@@ -2385,12 +2736,19 @@ async function flushWebsiteSyncOnce(
     });
   }
   if (failed > 0) scheduleWebsiteSyncRetry(ctx);
-  return { enabled: true, attempted: rows.length, updated, skipped, failed };
+  return {
+    ...totals,
+    attempted: totals.attempted + skuRows.length,
+    updated: totals.updated + updated,
+    skipped: totals.skipped + skipped,
+    failed: totals.failed + failed,
+  };
 }
 
-/** Send everything waiting in the outbox (one POST). Concurrent
- * callers share the in-flight flush; anything queued mid-flush is
- * picked up by a follow-up pass. */
+/** Send everything waiting in the outbox (product auto-create
+ * payloads first, then one per-SKU POST). Concurrent callers share
+ * the in-flight flush; anything queued mid-flush is picked up by a
+ * follow-up pass. */
 async function flushWebsiteSync(
   ctx: Ctx,
 ): Promise<WebsiteSyncFlushResult> {
@@ -2402,6 +2760,7 @@ async function flushWebsiteSync(
     let total: WebsiteSyncFlushResult = {
       enabled: true,
       attempted: 0,
+      created: 0,
       updated: 0,
       skipped: 0,
       failed: 0,
@@ -2412,6 +2771,7 @@ async function flushWebsiteSync(
       total = {
         enabled: r.enabled,
         attempted: total.attempted + r.attempted,
+        created: total.created + r.created,
         updated: total.updated + r.updated,
         skipped: total.skipped + r.skipped,
         failed: total.failed + r.failed,
@@ -2437,6 +2797,27 @@ async function queueWebsiteSync(
   optionIds: number[],
 ): Promise<void> {
   try {
+    await enqueueWebsiteSync(ctx, optionIds);
+    void flushWebsiteSync(ctx).catch(() => {});
+  } catch {
+    // Sync must never break the POS action that triggered it.
+  }
+}
+
+/** Same trigger for a product save: queue the auto-create payload
+ * for each affected product AND the per-SKU price/stock items for
+ * its options, both before the flush starts (so the create payload
+ * is in the outbox ahead of its SKU items). photoBase64 is only
+ * passed by setProductImage, where the photo bytes are in hand.
+ * Switch OFF = nothing queued, no HTTP. */
+async function queueWebsiteSyncForProducts(
+  ctx: Ctx,
+  productIds: number[],
+  optionIds: number[],
+  photoBase64?: string | null,
+): Promise<void> {
+  try {
+    await enqueueWebsiteProductSync(ctx, productIds, photoBase64);
     await enqueueWebsiteSync(ctx, optionIds);
     void flushWebsiteSync(ctx).catch(() => {});
   } catch {
@@ -3628,8 +4009,11 @@ export const Actions = {
 
   saveProduct: defineAction({
     description:
-      "Creates a product (with its options/variations) or updates an existing one, including the website description, the website paused flag (paused — pushed to the website by the Phase 2 sync when the master switch is ON), and each option's SKU, barcode, retail price, wholesale price and unit weight in kg (weightKg — used to allocate transfer shipping into item cost by weight; 0 = not entered yet). The product photo is set separately via setProductImage so the quick-add form stays one simple save.",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+      "Creates a product (with its options/variations) or updates an existing one, including the website description, the website paused flag (paused — pushed to the website by the Phase 2 sync when the master switch is ON), and each option's SKU, barcode, retail price, wholesale price and unit weight in kg (weightKg — used to allocate transfer shipping into item cost by weight; 0 = not entered yet). The product photo is set separately via setProductImage so the quick-add form stays one simple save. When the website master switch is ON, every save also queues a product auto-create payload (name / brand / category / description / options with retail price — never wholesale price, never qty) so a new POS item appears on the website by itself; while OFF nothing is queued or sent.",
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       id: z.number().int().positive().optional(),
       name: z.string().trim().min(1).max(200),
@@ -3739,8 +4123,11 @@ export const Actions = {
           await db.delete(schema.productOptions).where(eq(schema.productOptions.id, e.id));
         }
       }
-      // Website sync: price / paused may have changed.
-      await queueWebsiteSync(ctx, [
+      // Website sync: queue the product auto-create payload (a new
+      // product / new option appears on the website by itself; an
+      // edit only fills empty website fields) plus the per-SKU
+      // price / paused items. Switch OFF = nothing queued.
+      await queueWebsiteSyncForProducts(ctx, [productId], [
         ...keptIds,
         ...existing.map((e) => e.id),
       ]);
@@ -3751,7 +4138,11 @@ export const Actions = {
 
   setProductImage: defineAction({
     description:
-      "Sets or clears a product's photo (the image the website will show). The client sends the picked photo as base64 (JPEG/PNG only); the bytes are stored as an owned blob and only its key is kept on the product row. Passing no image clears the photo.",
+      "Sets or clears a product's photo (the image the website will show). The client sends the picked photo as base64 (JPEG/PNG only); the bytes are stored as an owned blob and only its key is kept on the product row. Passing no image clears the photo. When the website master switch is ON, the photo change also queues the product auto-create payload with this photo as photo_base64 (null when cleared — the website only fills empty fields, so clearing here never wipes the website's photo); while OFF nothing is queued or sent.",
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       productId: z.number().int().positive(),
       image: z
@@ -3773,6 +4164,8 @@ export const Actions = {
           .update(schema.products)
           .set({ imageBlobKey: null })
           .where(eq(schema.products.id, args.productId));
+        // Website sync: photo cleared → payload photo_base64 null.
+        await queueWebsiteSyncForProducts(ctx, [args.productId], [], null);
         ctx.invalidateQueries();
         return { imageUrl: null };
       }
@@ -3788,6 +4181,15 @@ export const Actions = {
         .update(schema.products)
         .set({ imageBlobKey: key })
         .where(eq(schema.products.id, args.productId));
+      // Website sync: this is the one moment the photo bytes pass
+      // through an action (blobs have no read-bytes API), so the
+      // auto-create payload captures the base64 here.
+      await queueWebsiteSyncForProducts(
+        ctx,
+        [args.productId],
+        [],
+        args.image.dataBase64,
+      );
       ctx.invalidateQueries();
       return { imageUrl: await ctx.blobs.getUrl(key) };
     },
@@ -3796,7 +4198,10 @@ export const Actions = {
   importProducts: defineAction({
     description:
       "Bulk-imports NEW products from spreadsheet rows (Excel/CSV import): rows are grouped by product name (case-insensitive) into one product with its options, appended to an existing product of the same name when there is one. ALL-OR-NOTHING (Pyae's rule): if ANY row's SKU duplicates another row in the same file or already exists in the catalog, the whole file is refused — nothing is imported — and the error lists every duplicate SKU with its reason. Existing products are never updated by an import. Stock quantities are never imported; stock enters only via purchases. Returns how many products/options were created.",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       rows: z
         .array(
@@ -3893,6 +4298,7 @@ export const Actions = {
       let importedProducts = 0;
       let importedOptions = 0;
       const importedOptionIds: number[] = [];
+      const importedProductIds: number[] = [];
       for (const g of groups.values()) {
         const existing = productByName.get(g.name.trim().toLowerCase());
         let productId: number;
@@ -3931,9 +4337,15 @@ export const Actions = {
           if (newOptionId) importedOptionIds.push(newOptionId);
           importedOptions++;
         }
+        importedProductIds.push(productId);
       }
-      // Website sync: new product-options appeared.
-      await queueWebsiteSync(ctx, importedOptionIds);
+      // Website sync: new products/options appeared — queue each
+      // product's auto-create payload plus the per-SKU items.
+      await queueWebsiteSyncForProducts(
+        ctx,
+        importedProductIds,
+        importedOptionIds,
+      );
       ctx.invalidateQueries();
       return { importedProducts, importedOptions };
     },
@@ -3942,7 +4354,10 @@ export const Actions = {
   updatePrices: defineAction({
     description:
       "Bulk price update from a re-imported price sheet (the export → edit prices in Excel → re-import flow). SKU is the key: each row is matched to an existing option by SKU (or by option id for options without a SKU) and ONLY its retail price and wholesale price are updated — no products or options are created, and nothing else about the product changes. ALL-OR-NOTHING, no skipping (Pyae's final rule, same as importProducts): if ANY row's SKU is unknown (not in the catalog) or duplicated in the file, the whole file is refused — no price changes at all — and the error lists every problem SKU. Only SKUs present in the list get their price changed; rows whose prices equal the current prices are counted as unchanged.",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       rows: z
         .array(
@@ -4063,7 +4478,10 @@ export const Actions = {
   createPurchase: defineAction({
     description:
       "Records a stock-in purchase into one location (retail / wholesale / warehouse): each line becomes its own batch in that location with its own cost price and expiry date, ready for FIFO selling. When a registered supplier is chosen (supplierId), the purchase links to that supplier and counts toward their purchase due; the supplier's business name is snapshotted into the free-text supplier field. A line may also carry a sellingPrice: when present it replaces that option's RETAIL selling price in the same save (the form prefills it with the current price, so an unchanged value is a no-op; the wholesale price is never touched). A line may also carry a weightKg (the option's unit weight in kg, prefilled from the product): a positive value saves back to the product option, so the weight is recorded once at purchase time and later stock transfers allocate shipping by it automatically. The weight is optional — a line without one still saves. Permission-gated: the login in viewerAuth must hold the purchase.add permission (the Admin role always does) — the same gate setPurchaseImage already enforces.",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       supplier: z.string().trim().max(200).default(""),
       supplierId: z.number().int().positive().optional(),
@@ -4102,7 +4520,10 @@ export const Actions = {
   importPurchase: defineAction({
     description:
       "Imports ONE purchase from spreadsheet rows (the Add Purchase Excel/CSV import): every row names an existing product option by SKU (matched case-insensitively) with a quantity, unit cost price, optional EXP date (YYYY-MM-DD) and optional new retail selling price. ALL-OR-NOTHING (Pyae's standing rule, same as importProducts / updatePrices): if ANY row's SKU is unknown (not in the catalog) or duplicated in the file, the whole file is refused — no purchase is recorded and no price changes — and the error lists every problem SKU. A clean file creates exactly one purchase (same supplier / location header as the manual form) with one batch per row, and applies each row's sellingPrice to that option's retail price when present. Permission-gated like createPurchase: the login in viewerAuth must hold the purchase.add permission (the Admin role always does).",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       supplier: z.string().trim().max(200).default(""),
       supplierId: z.number().int().positive().optional(),
@@ -4307,7 +4728,10 @@ export const Actions = {
   updatePurchase: defineAction({
     description:
       "Edits an existing purchase (the Edit action in the Purchase list — both the general Yangon list and the MLM tab's list): replaces its lines (products, qty, cost price, expiry), supplier, note, and stamps editedBy / editedAt on the purchase. The original batch effect is reversed first, then the new lines are re-applied to the SAME batches (the restore-then-reapply pattern of updateSale): each kept line's batch keeps the units that already left it (sold at a Yangon location, or transferred out of MLM) and takes the new qty / cost / expiry around them. SAFETY BLOCK: when a line's new qty would leave fewer units than already left the batch (or a removed line's units already left, or a line's batch is held by a Pending transfer pick or referenced by a transfer / adjustment record), the edit is refused with a Burmese message naming the product and nothing is changed. The purchase total is recomputed, so the supplier Due (total − recorded payments) follows automatically; payments are never touched. A kept line may omit costPrice to keep its existing batch cost (staff without cost view edit blind on price); a new line must carry one. A line's sellingPrice, when present, replaces the option's RETAIL price exactly like createPurchase. A line's weightKg (unit weight in kg, prefilled from the product) saves back to the product option on a positive value, exactly like createPurchase. Permission-gated: the login in viewerAuth must hold the purchase.edit permission (the Admin role always does). The voucher photos (up to three) are NOT handled here — they stay on setPurchaseImage, which the edit form calls after saving.",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       purchaseId: z.number().int().positive(),
       supplier: z.string().trim().max(200).default(""),
@@ -5272,7 +5696,10 @@ export const Actions = {
   updateTransferStatus: defineAction({
     description:
       "Changes a stock transfer's status (the List view's quick control). → pending returns everything to the source (out of the destination first when completed, taking back exactly the received units) and clears the send-approval stamps, so sending again needs a fresh approval. Pending → In Transit / Completed is REFUSED here (owner-approval gate, 2026-12-09): a Pending transfer is sent only by approveTransfer, pressed by a logged-in Admin account. In Transit → Completed is REFUSED here: receipt must be confirmed with receiveTransfer so the destination counts what arrived. Moving OUT of Completed (back to Pending or In Transit) is Admin-only: the request must carry adminApproval (phone + PIN of a staff user holding the Admin role), verified server-side — that approval is the authorization for the backward move, so no role permission is asked of the caller there. Every other status change is permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does). A backward move out of Completed is also blocked when the destination no longer holds all the received units (e.g. some were already sold there), and it deletes the receipt's auto shortfall adjustment.",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       transferId: z.number().int().positive(),
       status: z.enum(schema.TRANSFER_STATUSES),
@@ -5318,7 +5745,10 @@ export const Actions = {
   approveTransfer: defineAction({
     description:
       "Approves a Pending stock transfer's send (owner-approval gate, Pyae, 2026-12-09): the transfer moves Pending → In Transit and the picked batches are deducted at the source — this is the ONLY way stock leaves on a transfer. The login in viewerAuth must hold the Admin role (managers do not count, no Roles toggle); no phone+PIN re-entry — the logged-in Admin account pressing Approve is the identity check, re-verified server-side from viewerAuth. Stamps approved_by / approved_at (clearing any earlier rejection stamp) with the approving Admin login's name, stamps the sender as the picked mover (ရွှေ့သူ), and writes the decision to the approval log. Receiving afterwards needs no second approval. Applies to all transfers, MLM included.",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       transferId: z.number().int().positive(),
       viewerAuth,
@@ -5432,7 +5862,10 @@ export const Actions = {
   receiveTransfer: defineAction({
     description:
       "Confirms receipt of an In Transit stock transfer at its destination (the receive-confirm step): the receiver counts every picked batch — each line carries the RECEIVED qty for one pick (prefilled with the sent qty in the UI, editable down to 0; more than sent is refused). Destination batches are created with exactly the received quantities (expiry preserved), each pick records its received_qty, and the header is stamped received_by / received_at and moves to Completed. On an MLM transfer the trip's company-paid shipping is settled HERE, by kg (Pyae, 2026-12-03): the rate is the total shipping ÷ total kg shipped, each RECEIVED unit's destination batch cost = source batch cost + its per-unit share, and each pick records transport_per_unit. On a NORMAL transfer there is no kg settlement — destination batches land at the plain source batch cost and the shipping stays in the transfer's auto Delivery expense row. Any shortfall (received < sent across the transfer) is auto-recorded in the same write as a Stock Adjustment document: reason transfer_shortfall, located at the destination, created by the receiver, lines carrying sent as system qty and received as counted qty against the source batch at the LANDED cost (batch cost + transport per unit on an MLM transfer), so on an MLM trip the transport paid for lost units sits in the adjustment loss — never silently swallowed (no batch qty changes — the source was already deducted at send). Only an In Transit transfer can be received. Destination-only control (Pyae, 2026-12-11): only staff belonging to the destination location may receive — the creator and the mover (source side) are refused server-side; an Admin login may always receive. The receive must carry checkerUserId (လက်ခံစစ်ဆေးသူ, picked from destination staff, re-validated here) plus evidence photos attached BEFORE Received: sheetImage (the one printed transfer sheet that travelled with the goods) and goodsImages (1–3 photos of the received goods, JPEG/PNG, stored as owned blobs). The header stamps received_by from the verified LOGIN (the supervisor who tapped Received), checker_name from the pick, and the photo keys. Returns the shortfall total and the adjustment's Reference No when one was written. Permission-gated: the login in viewerAuth must hold the stock.transfer_receive permission (the Admin role always does) — receiving confirms stock in and writes the shortfall adjustment, so it is its own Roles toggle, separate from stock.transfer.",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       transferId: z.number().int().positive(),
       // Checker (လက်ခံစစ်ဆေးသူ): staff user id picked from the
@@ -5751,7 +6184,10 @@ export const Actions = {
   updateTransfer: defineAction({
     description:
       "Edits a stock transfer from its edit form. While the transfer is Pending, its lines (products + picked batches, each optionally carrying a weightKg that saves back to the product), from/to locations, shipping, the picked mover (moverUserId, re-validated against source staff) and note can be edited freely — the creator stamp never changes (a NORMAL transfer's edited shipping re-syncs its auto Delivery expense row) — but the save may NOT move it forward: Pending → In Transit happens only through approveTransfer (owner-approval gate, 2026-12-09), Pending → Completed is likewise refused, and editing a rejected transfer clears its rejection stamp (resubmitted; the decision stays in the approval log). Edit rule (Pyae, 2026-12-11): a non-Admin login may edit ONLY while the transfer is Pending — once an Admin has approved the send (In Transit / Completed) every edit from a non-Admin login is refused here server-side (the client hides the Edit option entirely instead of opening a locked form); an Admin login keeps editing at every status, where the document stays locked to note + status change (move it back to Pending to edit the lines again). In Transit → Completed is refused here: receipt is confirmed only via receiveTransfer (checker pick + sheet/goods photos), never by changing Status in this form. Moving OUT of Completed (to Pending or In Transit) is Admin-only: the request must carry adminApproval (phone + PIN of a staff user holding the Admin role), verified server-side — that approval is the authorization for that move, so it also passes the non-Admin edit refusal above. Every other edit is permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does).",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       transferId: z.number().int().positive(),
       note: z.string().trim().max(500).optional(),
@@ -6439,7 +6875,10 @@ export const Actions = {
   createStockAdjustment: defineAction({
     description:
       "Creates a stock adjustment document from a physical stock count (monthly count): auto Reference No (SA-YYYYMMDD-NNNN), ONE location, a REQUIRED reason (count_error / damaged / expired / lost / other — 'other' also requires the note), created-by, and one or more lines. Each line names ONE exact batch and the PHYSICAL counted qty; the server reads the batch's live qty as the system qty and computes the difference (counted − system) itself — the +/− is never typed by hand. The change applies to that batch in the same write (increase also grows the batch's qty_in; a decrease is blocked when the counted qty would take the batch below zero, i.e. counted < 0, and when the batch no longer matches). Lines with zero difference are refused — there is nothing to adjust. Cost impact per line is the batch cost × qty change, snapshotted on the record. Permission-gated like voucher Edit: the login in viewerAuth must hold the stock.adjustment permission (the Admin role always does).",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       location: stockLocation,
       reason: z.enum(schema.ADJUSTMENT_REASONS),
@@ -6941,7 +7380,10 @@ export const Actions = {
   completeSale: defineAction({
     description:
       "Completes a sale from one location (retail or wholesale): deducts stock FIFO from batches in that location only (earliest-expiry batch first — or, when a line names batchId, from that expiry batch staff picked in the cart's Exp dropdown, with any remainder continuing to the next batches in expiry order), snapshots real batch costs, computes change, and returns the finished voucher. Every voucher carries a customer: a picked/typed customer is linked (reused by phone, else created), and when no customer is chosen the sale attaches to the ONE shared Walk-In customer record. The customer's Facebook name is snapshotted onto the voucher at sale time (customerFacebookName overrides the record's name for this voucher and fills the record when it is blank; Walk-In vouchers carry none), so staff can find Messenger customers from the voucher even if the record changes later. Optional sellNote / staffNote are stored on the voucher. Shipping Details (which deli / collection — COLLECTION by default, ROYAL / KKL / SAFE / AWAY / DEF / Other free text) and the delivery fee (ပို့ခ) are stored on the voucher; the fee is NEVER part of the total / due / profit — it is shown separately and paid on delivery, and COLLECTION always carries fee 0. Source records where the order came from: sourceChannel counter (default) / website / messenger, with sourcePage naming the Page for Messenger orders (required then, cleared otherwise; the Page list is Settings-editable) — the same fields the website / Messenger bot will fill automatically when connected. Discounts carry how they were entered — discountType/discountValue for the voucher and lineDiscountType/lineDiscountValue per line ('percent' + entered %, or 'fixed' + Ks) — stored as display metadata only (the Ks amounts stay the money truth) so a % discount prints with its % and a fixed one without. The voucher's Sales Person is stamped automatically from the verified login name in viewerAuth (never a device-remembered name) and prints as 'Sales Person: <name>' on both the Retail thermal and Wholesale A5 vouchers; vouchers cut before this carry no name and stay blank. The returned profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login. Permission-gated (Pyae, 2026-12-09 — the Account role must not sell): the login in viewerAuth must hold the sell.add permission (the Admin role always does; setup mode open).",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       location: saleLocation.default("retail"),
       customerId: z.number().int().positive().optional(),
@@ -7332,7 +7774,10 @@ export const Actions = {
   voidSale: defineAction({
     description:
       "Voids a completed sale and returns its quantities to the exact batches (and therefore the exact location) they were deducted from. The void is recorded in the voucher's activity log. Admin-only (Pyae, 2026-12-09): the login in viewerAuth must hold the Admin role — managers/staff cannot void, and there is no Roles toggle for it (the old sell.void key is retired).",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       saleId: z.number().int().positive(),
       byWhom: z.string().trim().max(100).default(""),
@@ -7497,7 +7942,10 @@ export const Actions = {
   updateSale: defineAction({
     description:
       "Edits a completed voucher (the Edit action in the Sales list / Sell Details): replaces its lines (products, qty, per-voucher unit price, item discount), customer, the voucher's Facebook name snapshot (customerFacebookName — omitted keeps the snapshot, or re-snapshots from the newly picked customer; clearing the customer to Walk-In clears it; a non-empty value also fills the customer record when it has none), voucher discount, sell note, staff note, Shipping Details and delivery fee (ပို့ခ, never part of the total; omitted shipping fields keep the voucher's current values; Source channel + Messenger Page (omitted keeps the voucher's current Source, so a legacy voucher stays unset unless staff picks one); clearing the customer attaches the voucher to the shared Walk-In customer). The original stock deductions are restored to their exact batches first, then the new lines are re-deducted FIFO at the SAME sale location, and totals / COGS / profit are recomputed from the real batch costs. Permission-gated: the login in viewerAuth must hold the sell.edit permission (the Admin role always does). Voided vouchers cannot be edited. Payments are never touched — the counter payment and every recorded sale payment stay exactly as they are, so Paid / Due / payment status simply follow the new total against the same recorded payments. Discount type/value (voucher + per line) are stored as display metadata exactly as entered; sending an empty type keeps a legacy voucher's legacy discount display. Audit trail (2026-12-11): requestedByUserId (who asked for the edit, picked from active staff) and editReason are REQUIRED — the save is refused without either — and every edit auto-writes an 'edited' activity carrying the item-level changes (added/removed, qty/price/discount old → new, total change), the editor (verified login name), the requested-by name snapshot and the reason.",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({
       saleId: z.number().int().positive(),
       customerId: z.number().int().positive().optional(),
@@ -9545,7 +9993,7 @@ export const Actions = {
 
   updateWebsiteSync: defineAction({
     description:
-      "Flips the website↔POS connection master switch (Settings → Website ချိတ်ဆက်မှု — Pyae, 2026-12-09). Stored in app_settings as website_sync_enabled, OFF by default. OFF = nothing is enqueued or sent and the website works standalone exactly as today; ON = POS product price / Retail in-stock / paused changes are pushed to the website via the sync outbox. Permission-gated: settings.access (Admin-only Settings tab; no separate Roles toggle).",
+      "Flips the website↔POS connection master switch (Settings → Website ချိတ်ဆက်မှု — Pyae, 2026-12-09). Stored in app_settings as website_sync_enabled, OFF by default. OFF = nothing is enqueued or sent and the website works standalone exactly as today; ON = POS product price / Retail in-stock / paused changes are pushed to the website via the sync outbox, and a newly saved POS product is auto-created on the website (name / brand / category / description / photo / options at retail price). Permission-gated: settings.access (Admin-only Settings tab; no separate Roles toggle).",
     request: z.object({
       enabled: z.boolean(),
       viewerAuth,
@@ -9582,14 +10030,18 @@ export const Actions = {
 
   syncWebsiteNow: defineAction({
     description:
-      "Manual full re-sync (Settings → Website ချိတ်ဆက်မှု → Sync now, Phase 2): queues EVERY product-option SKU (retail price, Retail-location in_stock, paused — never sale_price) into the sync outbox and sends immediately, also retrying anything already waiting. When the master switch is OFF nothing is enqueued or sent and enabled comes back false. Permission-gated: settings.access.",
-    privileged: [websiteSyncContracts.pushWebsiteSync],
+      "Manual full re-sync (Settings → Website ချိတ်ဆက်မှု → Sync now, Phase 2): queues EVERY product-option SKU (retail price, Retail-location in_stock, paused — never sale_price) into the sync outbox and sends immediately, also retrying anything already waiting (including product auto-create payloads — created counts products newly created on the website). When the master switch is OFF nothing is enqueued or sent and enabled comes back false. Permission-gated: settings.access.",
+    privileged: [
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
     request: z.object({ viewerAuth }),
     response: z.object({
       ok: z.literal(true),
       enabled: z.boolean(),
       queued: z.number(),
       attempted: z.number(),
+      created: z.number(),
       updated: z.number(),
       skipped: z.number(),
       failed: z.number(),
@@ -9603,6 +10055,7 @@ export const Actions = {
           enabled: false,
           queued: 0,
           attempted: 0,
+          created: 0,
           updated: 0,
           skipped: 0,
           failed: 0,
@@ -9621,6 +10074,7 @@ export const Actions = {
         enabled: true,
         queued,
         attempted: flushed.attempted,
+        created: flushed.created,
         updated: flushed.updated,
         skipped: flushed.skipped,
         failed: flushed.failed,
@@ -9631,13 +10085,14 @@ export const Actions = {
 
   listWebsiteSyncLog: defineAction({
     description:
-      "Latest 50 website sync log entries (Settings → Website ချိတ်ဆက်မှု, Phase 2): per SKU what was sent (price / in_stock / paused), when, and the result — updated, skipped (website has no such SKU; nothing is auto-created in POS), or failed with the website response / error. Also returns how many SKUs are still waiting in the outbox. Permission-gated: settings.access.",
+      "Latest 50 website sync log entries (Settings → Website ချိတ်ဆက်မှု, Phase 2): what was sent, when, and the result — created (product auto-created on the website), updated, skipped, or failed with the website response / error. kind sku entries carry price / in_stock / paused; kind product entries are auto-create payloads (sku shows the product name). Also returns how many rows are still waiting in the outbox. Permission-gated: settings.access.",
     request: z.object({ viewerAuth }),
     response: z.object({
       pendingCount: z.number(),
       entries: z.array(
         z.object({
           id: z.number(),
+          kind: z.string(),
           sku: z.string(),
           price: z.number().nullable(),
           inStock: z.boolean().nullable(),
@@ -9666,22 +10121,32 @@ export const Actions = {
           let price: number | null = null;
           let inStock: boolean | null = null;
           let paused: boolean | null = null;
+          // Product auto-create entries show the product name where
+          // SKU entries show the SKU.
+          let label = r.sku;
           try {
             const parsed = JSON.parse(r.payload) as {
               price?: unknown;
               in_stock?: unknown;
               paused?: unknown;
+              name?: unknown;
             };
-            if (typeof parsed.price === "number") price = parsed.price;
-            if (typeof parsed.in_stock === "boolean")
-              inStock = parsed.in_stock;
-            if (typeof parsed.paused === "boolean") paused = parsed.paused;
+            if (r.kind === "product") {
+              if (typeof parsed.name === "string" && parsed.name)
+                label = parsed.name;
+            } else {
+              if (typeof parsed.price === "number") price = parsed.price;
+              if (typeof parsed.in_stock === "boolean")
+                inStock = parsed.in_stock;
+              if (typeof parsed.paused === "boolean") paused = parsed.paused;
+            }
           } catch {
             // Corrupt payload — show the row without the figures.
           }
           return {
             id: r.id,
-            sku: r.sku,
+            kind: r.kind,
+            sku: label,
             price,
             inStock,
             paused,

@@ -152,7 +152,8 @@ function makeBlobs(query: QueryFn) {
 // In the demo the runtime runs server/src/privileged.ts in a separate
 // host bundle; in production this process IS the host, so
 // ctx.executePrivileged dispatches straight to those handlers
-// (pushWebsiteSync + websiteSyncEnvInfo), matched by contract name —
+// (pushWebsiteSync + pushWebsiteSyncProductCreate +
+// websiteSyncEnvInfo), matched by contract name —
 // the descriptors action code carries come from the generated
 // @space/privileged module, a separate instance of the same contracts.
 // createPrivilegedExecutor keeps the demo's guarantees: only contracts

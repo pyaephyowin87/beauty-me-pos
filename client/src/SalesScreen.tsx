@@ -6,7 +6,8 @@ import { useAuth } from "./auth";
 import { useLocations } from "./locations";
 import { useLang } from "./i18n";
 import { DateRangeFilter, presetRangeMs, type DateRange } from "./DateRangeFilter";
-import { SalePayChip, ShippingBadge } from "./Payments";
+import { SalePayChip, ShippingBadge, nextShippingStatus } from "./Payments";
+import { WebsiteOrdersScreen } from "./WebsiteOrdersScreen";
 import { SellDetailsModal } from "./SellDetails";
 import { sourceLabel, sourceTagLabel } from "./SourceFields";
 import { EditSaleModal } from "./SellEdit";
@@ -48,6 +49,22 @@ export function SalesScreen() {
   const { viewerAuth, isAdmin, can } = useAuth();
   const { t, lang } = useLang();
   const canEditSale = can("sell.edit");
+  // Website Orders queue (Phase 3): lives in this tab behind its own
+  // sell.website_orders toggle — the segment + badge only exist for
+  // logins holding it. A toggle-only login (no sell.view) lands
+  // straight on the queue and never sees the sales list segment.
+  const canWebsiteOrders = can("sell.website_orders");
+  const canSellView = can("sell.view");
+  const [view, setView] = useState<"sales" | "website">(
+    canSellView ? "sales" : "website",
+  );
+  const websiteBadge = useQuery({
+    queryKey: ["websiteOrdersBadge"],
+    queryFn: () => api.getWebsiteOrdersBadge({ viewerAuth }),
+    enabled: canWebsiteOrders,
+    refetchInterval: 60000,
+  });
+  const websitePending = websiteBadge.data?.pendingCount ?? 0;
   // The ONE standard Date Range filter (default: Today) — the date
   // range bounds the server query, and the text search below filters
   // invoice no / customer name / phone WITHIN that range, so customer
@@ -60,7 +77,9 @@ export function SalesScreen() {
   const [voidError, setVoidError] = useState("");
   const [saleQuery, setSaleQuery] = useState("");
   const [payChip, setPayChip] = useState<"all" | "paid" | "partial" | "due">("all");
-  const [shipChip, setShipChip] = useState<"all" | "ordered" | "delivered">("all");
+  const [shipChip, setShipChip] = useState<
+    "all" | "ordered" | "delivering" | "delivered"
+  >("all");
   const [shipError, setShipError] = useState("");
   // Source filter (Pyae, 2026-12-09): all / counter / website /
   // messenger (every Page) / page:<name> / unset (legacy "—").
@@ -94,14 +113,22 @@ export function SalesScreen() {
   });
 
   const shipMut = useMutation({
-    mutationFn: async (v: { saleId: number; next: "ordered" | "delivered" }) =>
+    mutationFn: async (v: {
+      saleId: number;
+      next: "ordered" | "delivering" | "delivered";
+    }) =>
       await api.updateSaleShippingStatus({
         saleId: v.saleId,
         shippingStatus: v.next,
         viewerAuth,
       }),
-    onSuccess: () => {
-      setShipError("");
+    onSuccess: (r) => {
+      // A website-order voucher pushes its delivery state back; a
+      // failed push is recorded server-side and retried on the next
+      // poll — surface it so staff know the website lags behind.
+      setShipError(
+        r.websiteStatusPushed === false ? r.websiteStatusError : "",
+      );
       queryClient.invalidateQueries();
     },
     onError: (e) =>
@@ -132,6 +159,7 @@ export function SalesScreen() {
       s.sellNote.toLowerCase().includes(q) ||
       s.staffNote.toLowerCase().includes(q) ||
       s.shippingDetails.toLowerCase().includes(q) ||
+      s.websiteOrderNo.toLowerCase().includes(q) ||
       sourceLabel(s.sourceChannel, s.sourcePage).toLowerCase().includes(q)
     );
   });
@@ -151,6 +179,49 @@ export function SalesScreen() {
 
   return (
     <div className="mx-auto max-w-[1800px] px-3 pb-28 pt-3 sm:px-4 lg:px-6 lg:pb-8">
+      {canWebsiteOrders && (
+        <div
+          className="mb-3 flex rounded-lg bg-[var(--surface-alt)] p-0.5"
+          role="group"
+          aria-label={t("wo.title")}
+        >
+          {canSellView && (
+            <button
+              type="button"
+              onClick={() => setView("sales")}
+              aria-pressed={view === "sales"}
+              className={`flex-1 rounded-md px-3.5 py-2 text-sm font-bold sm:flex-none ${
+                view === "sales"
+                  ? "bg-[var(--surface)] text-[var(--text)]"
+                  : "text-[var(--dim)]"
+              }`}
+            >
+              {t("sales.title")}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setView("website")}
+            aria-pressed={view === "website"}
+            className={`flex-1 rounded-md px-3.5 py-2 text-sm font-bold sm:flex-none ${
+              view === "website"
+                ? "bg-[var(--surface)] text-[var(--text)]"
+                : "text-[var(--dim)]"
+            }`}
+          >
+            {t("wo.title")}
+            {websitePending > 0 && (
+              <span className="ml-2 rounded-full bg-[var(--danger)] px-2 py-0.5 text-[12px] font-bold text-white">
+                {t("wo.newBadge")} {num(websitePending)}
+              </span>
+            )}
+          </button>
+        </div>
+      )}
+      {canWebsiteOrders && view === "website" ? (
+        <WebsiteOrdersScreen />
+      ) : (
+        <>
       {/* Date Range (the standard filter) + location picker */}
       <DateRangeFilter defaultPreset="today" onChange={setRange} />
       <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -219,8 +290,9 @@ export function SalesScreen() {
               [
                 ["all", t("sales.shippingAll")],
                 ["ordered", "Ordered"],
+                ["delivering", t("sales.delivering")],
                 ["delivered", "Delivered"],
-              ] as ["all" | "ordered" | "delivered", string][]
+              ] as ["all" | "ordered" | "delivering" | "delivered", string][]
             ).map(([v, label]) => (
               <button
                 key={v}
@@ -317,7 +389,9 @@ export function SalesScreen() {
                     ? ""
                     : s.shippingStatus === "delivered"
                       ? "Delivered"
-                      : "Ordered",
+                      : s.shippingStatus === "delivering"
+                        ? "Delivering"
+                        : "Ordered",
                   s.total,
                   s.status === "completed" ? s.paidAmount : "",
                   s.status === "completed" ? s.dueAmount : "",
@@ -457,7 +531,10 @@ export function SalesScreen() {
                           onClick={() =>
                             shipMut.mutate({
                               saleId: s.id,
-                              next: s.shippingStatus === "delivered" ? "ordered" : "delivered",
+                              next: nextShippingStatus(
+                                s.shippingStatus,
+                                s.sourceChannel,
+                              ),
                             })
                           }
                           ariaLabel={`${s.voucherNo} shipping status ပြောင်းမယ်`}
@@ -511,6 +588,8 @@ export function SalesScreen() {
         )}
       </section>
 
+        </>
+      )}
       {detailSaleId !== null && (
         <SellDetailsModal
           saleId={detailSaleId}

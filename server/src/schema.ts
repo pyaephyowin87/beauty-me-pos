@@ -742,7 +742,13 @@ export const sales = pgTable("sales", {
   // Delivery state of the voucher (Sell list / Sell Details): every sale
   // starts "ordered" and staff flip it to "delivered" when the goods
   // reach the customer (in-store collection counts as delivered too).
-  shippingStatus: text("shipping_status", { enum: ["ordered", "delivered"] })
+  // Website-order vouchers (Phase 3, 2026-12-11) get the middle
+  // "delivering" (ပို့နေပြီ) step — ordered → delivering → delivered —
+  // and each flip is pushed back to the website; counter / Messenger
+  // vouchers keep the two-state flip exactly as before.
+  shippingStatus: text("shipping_status", {
+    enum: ["ordered", "delivering", "delivered"],
+  })
     .notNull()
     .default("ordered"),
   // Staff name that rang up the sale (device-remembered; Phase 1 has no
@@ -787,6 +793,11 @@ export const sales = pgTable("sales", {
     .notNull()
     .default(""),
   sourcePage: text("source_page").notNull().default(""),
+  // Website order no. (Phase 3, 2026-12-11): stamped on the voucher
+  // when staff confirm a queued website order (website_orders.order_no),
+  // so the voucher and the website order find each other both ways.
+  // Empty on every non-website voucher.
+  websiteOrderNo: text("website_order_no").notNull().default(""),
   createdAt: timestampMs("created_at")
     .notNull()
     .$defaultFn(() => new Date()),
@@ -1224,6 +1235,79 @@ export const websiteSyncLog = pgTable("website_sync_log", {
     .default("failed"),
   response: text("response").notNull().default(""),
   createdAt: timestampMs("created_at")
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+/** Website orders queue (Phase 3, 2026-12-11 — built now, switched on
+ * in January): one row per website order the POS has polled in
+ * (GET /api/pos-sync/orders). order_no is UNIQUE — that is the dedupe
+ * key, so re-polling an overlapping window never queues an order
+ * twice. The row snapshots exactly what the website charged (items
+ * JSON with sku/name/option/qty/unit_price/discount, subtotal,
+ * discount_total, total, delivery_fee) — confirming cuts the voucher
+ * at THOSE prices, never recomputed from POS prices. status:
+ * pending (waiting in the queue, no stock touched) → confirmed
+ * (staff checked the payment screenshot and cut the voucher —
+ * confirmed_sale_id links it, sales.website_order_no links back) or
+ * cancelled (staff cancelled with a reason; the website is told so
+ * it auto-cancels there too). status_push_pending holds the latest
+ * website status (confirmed / delivering / delivered / cancelled)
+ * not yet acknowledged by the website — a failed or switch-OFF push
+ * is retried on the next poll, never lost; status_push_error keeps
+ * the last failure for staff to see. Rows are only ever created
+ * while the master switch (website_sync_enabled) is ON. The poll
+ * watermark itself lives in app_settings
+ * (website_orders_watermark, an ISO timestamp). */
+export const websiteOrders = pgTable("website_orders", {
+  id: integer("id").primaryKey().generatedByDefaultAsIdentity(),
+  orderNo: text("order_no").notNull().unique(),
+  // The status the website itself reported when polled (raw text).
+  websiteStatus: text("website_status").notNull().default(""),
+  customerName: text("customer_name").notNull().default(""),
+  // Normalized to the 09... identity format at ingest (normalizePhone).
+  customerPhone: text("customer_phone").notNull().default(""),
+  customerAddress: text("customer_address").notNull().default(""),
+  // JSON array: [{sku, name, option, qty, unit_price, discount}]
+  itemsJson: text("items_json").notNull().default("[]"),
+  subtotal: integer("subtotal").notNull().default(0),
+  discountTotal: integer("discount_total").notNull().default(0),
+  total: integer("total").notNull().default(0),
+  // ပို့ခ — separate line, paid on delivery, never in the total.
+  deliveryFee: integer("delivery_fee").notNull().default(0),
+  // Raw payment method text from the website (e.g. "kbzpay", "cod").
+  paymentMethod: text("payment_method").notNull().default(""),
+  // The website's screenshot reference. It points at a SECRET-GATED
+  // endpoint (GET /api/pos-sync/orders/:order_no/screenshot), so the
+  // browser can never load it directly — the POS server fetches it
+  // with the sync secret on first view and caches the bytes as an
+  // owned blob (payment_screenshot_blob_key); staff only ever see
+  // the cached copy. Empty = COD / no screenshot uploaded.
+  paymentScreenshotUrl: text("payment_screenshot_url").notNull().default(""),
+  paymentScreenshotBlobKey: text("payment_screenshot_blob_key"),
+  note: text("note").notNull().default(""),
+  status: text("status", { enum: ["pending", "confirmed", "cancelled"] })
+    .notNull()
+    .default("pending"),
+  confirmedSaleId: integer("confirmed_sale_id").references(() => sales.id),
+  cancelReason: text("cancel_reason").notNull().default(""),
+  statusPushPending: text("status_push_pending").notNull().default(""),
+  statusPushError: text("status_push_error").notNull().default(""),
+  // Who/what queued the row ("Website (poll)" / "Website (manual import)").
+  createdBy: text("created_by").notNull().default(""),
+  // When the customer placed the order on the website.
+  createdAt: timestampMs("created_at")
+    .notNull()
+    .$defaultFn(() => new Date()),
+  // When the POS first polled it into the queue.
+  receivedAt: timestampMs("received_at")
+    .notNull()
+    .$defaultFn(() => new Date()),
+  confirmedBy: text("confirmed_by").notNull().default(""),
+  confirmedAt: timestampMs("confirmed_at"),
+  cancelledBy: text("cancelled_by").notNull().default(""),
+  cancelledAt: timestampMs("cancelled_at"),
+  updatedAt: timestampMs("updated_at")
     .notNull()
     .$defaultFn(() => new Date()),
 });

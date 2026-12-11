@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useState, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api } from "./api";
 import {
@@ -172,7 +172,9 @@ const ICONS: Record<Tab, ReactNode> = {
 const TAB_ACCESS: Record<Tab, string[] | null> = {
   home: null,
   sell: ["sell.add"],
-  sales: ["sell.view"],
+  // The Website Orders queue lives in the Sales tab (Phase 3), so
+  // its toggle alone also opens the tab — straight onto the queue.
+  sales: ["sell.view", "sell.website_orders"],
   products: ["products.view"],
   stock: ["stock.view"],
   adjustment: ["stock.adjustment"],
@@ -300,6 +302,45 @@ function Shell({
   const showMlmBadge =
     tabVisible("mlm") && (dash.data?.pendingMlmTransferCount ?? 0) > 0;
   const showAlertBadge = tabVisible("stock") && alertTotal > 0;
+  // Website Orders (Phase 3): pending-count badge on the Sales nav
+  // item + a poll when the POS opens and every 2 minutes while it
+  // stays open. Only for logins holding sell.website_orders; the
+  // server no-ops the poll while the master switch is OFF (no
+  // network call), so this is inert until the January connection.
+  const queryClient = useQueryClient();
+  const canWebsiteOrders = can("sell.website_orders");
+  const websiteBadge = useQuery({
+    queryKey: ["websiteOrdersBadge"],
+    queryFn: () => api.getWebsiteOrdersBadge({ viewerAuth }),
+    enabled: loggedIn && canWebsiteOrders,
+    refetchInterval: 60000,
+  });
+  const websitePending = websiteBadge.data?.pendingCount ?? 0;
+  useEffect(() => {
+    if (!loggedIn || !canWebsiteOrders) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const r = await api.pollWebsiteOrders({ viewerAuth });
+        if (!cancelled && r.inserted > 0) queryClient.invalidateQueries();
+        else if (!cancelled)
+          queryClient.invalidateQueries({
+            queryKey: ["websiteOrdersBadge"],
+          });
+      } catch {
+        // Poll failures surface on the queue screen's manual refresh;
+        // the background poll stays silent.
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), 120000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+    // viewerAuth identity changes only on login/logout.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loggedIn, canWebsiteOrders, viewerAuth?.phone]);
 
   if (!authReady) {
     return (
@@ -503,7 +544,7 @@ function Shell({
               type="button"
               onClick={() => setTab(tb.id)}
               aria-pressed={activeTab === tb.id}
-              className={`flex min-w-0 flex-col items-center gap-0.5 overflow-hidden px-0 py-2 text-center text-[9px] font-semibold leading-tight lg:min-w-fit lg:flex-row lg:gap-1.5 lg:whitespace-nowrap lg:px-3 lg:py-2.5 lg:text-[13px] ${
+              className={`relative flex min-w-0 flex-col items-center gap-0.5 overflow-hidden px-0 py-2 text-center text-[9px] font-semibold leading-tight lg:min-w-fit lg:flex-row lg:gap-1.5 lg:whitespace-nowrap lg:px-3 lg:py-2.5 lg:text-[13px] ${
                 activeTab === tb.id
                   ? "text-[var(--accent)] lg:bg-[var(--surface-alt)] lg:shadow-[inset_0_-2px_0_var(--accent)]"
                   : "text-[var(--dim)]"
@@ -511,6 +552,14 @@ function Shell({
             >
               {ICONS[tb.id]}
               <span className="w-full break-words lg:w-auto lg:break-normal">{t(tb.labelKey)}</span>
+              {tb.id === "sales" && websitePending > 0 && (
+                <span
+                  aria-label={`${t("wo.newBadge")} ${num(websitePending)}`}
+                  className="absolute right-0.5 top-0.5 rounded-full bg-[var(--danger)] px-1.5 py-px text-[10px] font-extrabold leading-tight text-white lg:static lg:px-2 lg:text-[11px]"
+                >
+                  {num(websitePending)}
+                </span>
+              )}
             </button>
           ))}
         </div>

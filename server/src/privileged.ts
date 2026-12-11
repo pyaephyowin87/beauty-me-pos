@@ -23,6 +23,30 @@
 //    options:[{name, sku, price}]} so a NEW POS item is created on
 //    the website (retail price only; wholesale price and qty are
 //    never sent).
+//
+// Website orders (Phase 3, 2026-12-11 — built now, switched on in
+// January) share the same config and secret:
+//  - fetchWebsiteOrders: GET {base}/api/pos-sync/orders?since=<ISO>
+//    → {ok, orders:[...]} — the POS polls; the website never calls in.
+//  - pushWebsiteOrderStatus: POST {base}/api/pos-sync/orders/status
+//    body {order_no, status} (confirmed / delivering / delivered /
+//    cancelled) → {ok}.
+// Both refuse with configured:false and NO network call when the base
+// URL or the secret is missing, exactly like the pushes. Action code
+// additionally gate-checks the master switch before ever calling
+// these, so switch OFF means these handlers are never even invoked.
+//
+// Telegram new-order alert (Phase 3): sendTelegramMessage posts to
+// the Telegram Bot API with TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
+// from the server env only. Either missing → configured:false, no
+// network call, never an error — the caller logs the skip.
+//
+// Payment screenshot (Phase 3): payment_screenshot_url points at a
+// secret-gated endpoint (GET /api/pos-sync/orders/:order_no/
+// screenshot) — a browser <img> cannot send the secret header, so
+// fetchWebsiteOrderScreenshot fetches the bytes here with the
+// header and hands them back base64; action code caches them as an
+// owned blob and staff view the cached copy.
 
 import {
 definePrivilegedContracts,
@@ -93,6 +117,67 @@ export const websiteSyncContracts = definePrivilegedContracts({
     request: z.object({}),
     response: z.object({ urlFromEnv: z.boolean() }),
   },
+  fetchWebsiteOrders: {
+    request: z.object({
+      settingsUrl: z.string().max(500),
+      // ISO watermark — only orders created after this are returned.
+      since: z.string().max(64),
+    }),
+    response: z.object({
+      configured: z.boolean(),
+      missing: z.enum(["", "url", "secret"]),
+      urlFromEnv: z.boolean(),
+      status: z.number(),
+      body: z.string(),
+    }),
+    timeoutMs: 20000,
+  },
+  pushWebsiteOrderStatus: {
+    request: z.object({
+      settingsUrl: z.string().max(500),
+      orderNo: z.string().min(1).max(100),
+      status: z.enum(["confirmed", "delivering", "delivered", "cancelled"]),
+    }),
+    response: z.object({
+      configured: z.boolean(),
+      missing: z.enum(["", "url", "secret"]),
+      urlFromEnv: z.boolean(),
+      status: z.number(),
+      body: z.string(),
+    }),
+    timeoutMs: 15000,
+  },
+  sendTelegramMessage: {
+    request: z.object({
+      text: z.string().min(1).max(1000),
+    }),
+    response: z.object({
+      configured: z.boolean(),
+      status: z.number(),
+      body: z.string(),
+    }),
+    timeoutMs: 15000,
+  },
+  fetchWebsiteOrderScreenshot: {
+    request: z.object({
+      settingsUrl: z.string().max(500),
+      orderNo: z.string().min(1).max(100),
+      // The payment_screenshot_url the website sent. Only its PATH is
+      // ever used, and only when it is a /api/pos-sync/ path — the
+      // secret header must never be sent to an arbitrary host named
+      // by a payload.
+      screenshotUrl: z.string().max(2000),
+    }),
+    response: z.object({
+      configured: z.boolean(),
+      missing: z.enum(["", "url", "secret"]),
+      status: z.number(),
+      contentType: z.string(),
+      dataBase64: z.string().max(12000000),
+      body: z.string(),
+    }),
+    timeoutMs: 30000,
+  },
 });
 
 type PushResult = {
@@ -102,6 +187,24 @@ type PushResult = {
   status: number;
   body: string;
 };
+
+/** Resolve base URL + secret: env WEBSITE_SYNC_URL wins over the
+ * Admin Settings field; the secret is env-only. missing says which
+ * piece is absent — callers then return configured:false and make
+ * NO network call. */
+function resolveWebsiteConfig(settingsUrl: string): {
+  baseUrl: string;
+  secret: string;
+  urlFromEnv: boolean;
+  missing: "" | "url" | "secret";
+} {
+  const envUrl = (process.env.WEBSITE_SYNC_URL ?? "").trim();
+  const baseUrl = (envUrl || settingsUrl.trim()).replace(/\/+$/, "");
+  const secret = (process.env.WEBSITE_SYNC_SECRET ?? "").trim();
+  const urlFromEnv = envUrl !== "";
+  const missing = !baseUrl ? "url" : !secret ? "secret" : "";
+  return { baseUrl, secret, urlFromEnv, missing };
+}
 
 /** Shared send: resolves base URL + secret from the env, refuses
  * with configured:false (no network call) when either is missing,
@@ -113,22 +216,12 @@ async function pushToWebsite(
   payload: Record<string, unknown>,
   timeoutMs: number,
 ): Promise<PushResult> {
-  const envUrl = (process.env.WEBSITE_SYNC_URL ?? "").trim();
-  const baseUrl = envUrl || settingsUrl.trim();
-  const secret = (process.env.WEBSITE_SYNC_SECRET ?? "").trim();
-  const urlFromEnv = envUrl !== "";
-  if (!baseUrl)
+  const { baseUrl, secret, urlFromEnv, missing } =
+    resolveWebsiteConfig(settingsUrl);
+  if (missing)
     return {
       configured: false,
-      missing: "url" as const,
-      urlFromEnv,
-      status: 0,
-      body: "",
-    };
-  if (!secret)
-    return {
-      configured: false,
-      missing: "secret" as const,
+      missing,
       urlFromEnv,
       status: 0,
       body: "",
@@ -191,6 +284,180 @@ export const websiteSyncHandlers = definePrivilegedHandlers(
       return {
         urlFromEnv: (process.env.WEBSITE_SYNC_URL ?? "").trim() !== "",
       };
+    },
+    async fetchWebsiteOrders(args) {
+      const { baseUrl, secret, urlFromEnv, missing } =
+        resolveWebsiteConfig(args.settingsUrl);
+      if (missing)
+        return { configured: false, missing, urlFromEnv, status: 0, body: "" };
+      try {
+        const res = await fetch(
+          `${baseUrl}/api/pos-sync/orders?since=${encodeURIComponent(args.since)}`,
+          {
+            method: "GET",
+            headers: { "X-POS-Sync-Secret": secret },
+            signal: AbortSignal.timeout(15000),
+          },
+        );
+        // Orders payloads are bigger than a push ack — keep up to
+        // ~2 MB of body (hundreds of orders) instead of the 4 KB cap.
+        const body = (await res.text()).slice(0, 2000000);
+        return {
+          configured: true,
+          missing: "" as const,
+          urlFromEnv,
+          status: res.status,
+          body,
+        };
+      } catch (e) {
+        return {
+          configured: true,
+          missing: "" as const,
+          urlFromEnv,
+          status: 0,
+          body: e instanceof Error ? e.message : "website ကို ဆက်သွယ်လို့ မရပါ",
+        };
+      }
+    },
+    async pushWebsiteOrderStatus(args) {
+      const { baseUrl, secret, urlFromEnv, missing } =
+        resolveWebsiteConfig(args.settingsUrl);
+      if (missing)
+        return { configured: false, missing, urlFromEnv, status: 0, body: "" };
+      try {
+        const res = await fetch(`${baseUrl}/api/pos-sync/orders/status`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-POS-Sync-Secret": secret,
+          },
+          // Contract body exactly: {order_no, status}.
+          body: JSON.stringify({
+            order_no: args.orderNo,
+            status: args.status,
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        const body = (await res.text()).slice(0, 4000);
+        return {
+          configured: true,
+          missing: "" as const,
+          urlFromEnv,
+          status: res.status,
+          body,
+        };
+      } catch (e) {
+        return {
+          configured: true,
+          missing: "" as const,
+          urlFromEnv,
+          status: 0,
+          body: e instanceof Error ? e.message : "website ကို ဆက်သွယ်လို့ မရပါ",
+        };
+      }
+    },
+    async fetchWebsiteOrderScreenshot(args) {
+      const { baseUrl, secret, missing } = resolveWebsiteConfig(
+        args.settingsUrl,
+      );
+      if (missing)
+        return {
+          configured: false,
+          missing,
+          status: 0,
+          contentType: "",
+          dataBase64: "",
+          body: "",
+        };
+      // Path only, and only a pos-sync path: the secret header goes
+      // to the configured website base and nowhere else, whatever
+      // host the payload named. Fallback is the contract endpoint.
+      let path = `/api/pos-sync/orders/${encodeURIComponent(args.orderNo)}/screenshot`;
+      try {
+        const parsed = new URL(args.screenshotUrl, baseUrl);
+        if (parsed.pathname.startsWith("/api/pos-sync/"))
+          path = parsed.pathname;
+      } catch {
+        // Keep the contract endpoint path.
+      }
+      try {
+        const res = await fetch(`${baseUrl}${path}`, {
+          method: "GET",
+          headers: { "X-POS-Sync-Secret": secret },
+          signal: AbortSignal.timeout(20000),
+        });
+        const contentType = res.headers.get("content-type") ?? "";
+        if (res.status < 200 || res.status >= 300) {
+          const body = (await res.text()).slice(0, 1000);
+          return {
+            configured: true,
+            missing: "" as const,
+            status: res.status,
+            contentType,
+            dataBase64: "",
+            body,
+          };
+        }
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        // Screenshots are phone photos — cap well above that, refuse
+        // anything absurd instead of hauling it through the action.
+        if (bytes.length > 8000000)
+          return {
+            configured: true,
+            missing: "" as const,
+            status: 413,
+            contentType,
+            dataBase64: "",
+            body: "screenshot file က ကြီးလွန်းပါတယ်",
+          };
+        let binary = "";
+        const chunk = 32768;
+        for (let i = 0; i < bytes.length; i += chunk)
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+        return {
+          configured: true,
+          missing: "" as const,
+          status: res.status,
+          contentType,
+          dataBase64: btoa(binary),
+          body: "",
+        };
+      } catch (e) {
+        return {
+          configured: true,
+          missing: "" as const,
+          status: 0,
+          contentType: "",
+          dataBase64: "",
+          body: e instanceof Error ? e.message : "website ကို ဆက်သွယ်လို့ မရပါ",
+        };
+      }
+    },
+    async sendTelegramMessage(args) {
+      const token = (process.env.TELEGRAM_BOT_TOKEN ?? "").trim();
+      const chatId = (process.env.TELEGRAM_CHAT_ID ?? "").trim();
+      // No env → skip quietly, no network call, never an error.
+      if (!token || !chatId)
+        return { configured: false, status: 0, body: "" };
+      try {
+        const res = await fetch(
+          `https://api.telegram.org/bot${token}/sendMessage`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chat_id: chatId, text: args.text }),
+            signal: AbortSignal.timeout(10000),
+          },
+        );
+        const body = (await res.text()).slice(0, 1000);
+        return { configured: true, status: res.status, body };
+      } catch (e) {
+        return {
+          configured: true,
+          status: 0,
+          body: e instanceof Error ? e.message : "Telegram ပို့လို့ မရပါ",
+        };
+      }
     },
   },
 );

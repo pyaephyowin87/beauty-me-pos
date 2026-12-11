@@ -641,6 +641,13 @@ const PERMISSION_SECTIONS: {
       { key: "sell.add", label: "ရောင်းရန် (POS)" },
       { key: "sell.edit", label: "ဘောင်ချာ ပြင်ရန် (Voucher Edit)" },
       { key: "sell.payment", label: "Payment ထည့်/ပြင်/ဖျက် (Sale Payment)" },
+      // Website orders queue (Phase 3, 2026-12-11): its OWN toggle,
+      // default off for every non-Admin role (Admin always holds
+      // every key) — Pyae ticks it for the staff who check payment
+      // screenshots and confirm/cancel website orders. Without it
+      // the queue + nav badge never render and every website-order
+      // action refuses server-side.
+      { key: "sell.website_orders", label: "Website order စီမံခွင့်" },
       // No sell.void toggle (Pyae, 2026-12-09): voiding a voucher is
       // Admin-login only, hard-gated in voidSale like transfer
       // approval — a role toggle would let it be granted away.
@@ -3041,6 +3048,1177 @@ function normalizeShipping(
   const shippingFee =
     shippingDetails.toLowerCase() === "collection" ? 0 : Math.max(0, fee);
   return { shippingDetails, shippingFee };
+}
+
+// ---------- Website orders Phase 3: website → POS order queue ----------
+//
+// Contract (agreed with the website side, 2026-12-11 — built now,
+// switched on in January):
+//   GET  {WEBSITE_BASE}/api/pos-sync/orders?since=<ISO watermark>
+//        Header: X-POS-Sync-Secret
+//        → { ok, orders: [{ order_no, created_at, status,
+//            customer: {name, phone, address},
+//            items: [{sku, name, option, qty, unit_price, discount}],
+//            subtotal, discount_total, total, delivery_fee,
+//            payment_method, payment_screenshot_url, note }] }
+//   POST {WEBSITE_BASE}/api/pos-sync/orders/status
+//        Header: X-POS-Sync-Secret, body {order_no, status}
+//        status: confirmed | delivering | delivered | cancelled → {ok}
+//
+// Flow (Pyae's decisions from the preview): a website order lands in
+// the POS queue (website_orders) and staff are alerted (nav badge +
+// Telegram); NOTHING is sold and NO stock moves until staff check
+// the payment screenshot and confirm — confirming cuts the voucher
+// at the website's own prices/discounts (never recomputed), deducts
+// Retail stock FIFO, and pushes status confirmed back. Cancelling
+// pushes cancelled so the website auto-cancels there too. Delivery
+// flips on the voucher (delivering / delivered) push the same way.
+//
+// GATE RULE (the master switch, same as Phase 2): when
+// website_sync_enabled is OFF, poll is a no-op — no network call, no
+// queue rows, no Telegram. When the URL/secret config is missing the
+// privileged host returns configured:false and again no network call
+// is made. Confirming/cancelling an ALREADY-queued order still works
+// locally with the switch OFF (the shop keeps running); only the
+// status push back to the website waits, recorded in
+// status_push_pending and retried on the next poll after switch-ON.
+//
+// The HTTP calls themselves run in the privileged host
+// (server/src/privileged.ts) — the only place the sync secret and
+// the Telegram token are read. The existing Phase 2 product sync
+// above is untouched by this section.
+
+const WEBSITE_ORDERS_WATERMARK_KEY = "website_orders_watermark";
+
+type WebsiteOrderRow = typeof schema.websiteOrders.$inferSelect;
+
+type WebsiteOrderItem = {
+  sku: string;
+  name: string;
+  option: string;
+  qty: number;
+  unit_price: number;
+  discount: number;
+};
+
+const websiteOrderItemPayload = z.object({
+  sku: z.string().trim().max(100).default(""),
+  name: z.string().trim().max(300).default(""),
+  option: z.string().trim().max(200).default(""),
+  qty: z.number().positive().max(100000),
+  unit_price: z.number().min(0).max(100000000),
+  discount: z.number().min(0).max(100000000).default(0),
+});
+
+/** One website order exactly as the contract sends it. Also the
+ * request shape of importWebsiteOrders (manual / sample ingest), so
+ * the manual path and the poll path ingest identical data. */
+const websiteOrderPayload = z.object({
+  order_no: z.string().trim().min(1).max(100),
+  created_at: z.string().max(64).default(""),
+  status: z.string().trim().max(50).default(""),
+  customer: z
+    .object({
+      name: z.string().trim().max(200).default(""),
+      phone: z.string().trim().max(50).default(""),
+      address: z.string().trim().max(1000).default(""),
+    })
+    .default({ name: "", phone: "", address: "" }),
+  items: z.array(websiteOrderItemPayload).min(1).max(200),
+  subtotal: z.number().min(0).max(1000000000).default(0),
+  discount_total: z.number().min(0).max(1000000000).default(0),
+  total: z.number().min(0).max(1000000000).default(0),
+  delivery_fee: z.number().min(0).max(100000000).default(0),
+  payment_method: z.string().trim().max(100).default(""),
+  payment_screenshot_url: z.string().trim().max(2000).default(""),
+  note: z.string().trim().max(1000).default(""),
+});
+
+type WebsiteOrderIngest = {
+  orderNo: string;
+  websiteStatus: string;
+  customerName: string;
+  customerPhone: string;
+  customerAddress: string;
+  items: WebsiteOrderItem[];
+  subtotal: number;
+  discountTotal: number;
+  total: number;
+  deliveryFee: number;
+  paymentMethod: string;
+  paymentScreenshotUrl: string;
+  note: string;
+  createdAt: Date;
+};
+
+/** Validate + normalize one raw contract order. Returns null for a
+ * malformed order and for one the website already cancelled — a
+ * cancelled order never enters the staff queue. Money is rounded to
+ * whole Ks; the phone is normalized to the 09... identity format. */
+function parseWebsiteOrder(raw: unknown): WebsiteOrderIngest | null {
+  const parsed = websiteOrderPayload.safeParse(raw);
+  if (!parsed.success) return null;
+  const o = parsed.data;
+  const statusNorm = o.status.toLowerCase();
+  if (
+    statusNorm === "cancelled" ||
+    statusNorm === "canceled" ||
+    statusNorm === "refunded"
+  )
+    return null;
+  const items: WebsiteOrderItem[] = o.items
+    .map((it) => ({
+      sku: it.sku.trim(),
+      name: it.name.trim(),
+      option: it.option.trim(),
+      qty: Math.round(it.qty),
+      unit_price: Math.round(it.unit_price),
+      discount: Math.round(it.discount),
+    }))
+    .filter((it) => it.qty > 0);
+  if (items.length === 0) return null;
+  const itemsSubtotal = items.reduce(
+    (s, it) => s + it.qty * it.unit_price,
+    0,
+  );
+  const subtotal = Math.round(o.subtotal) || itemsSubtotal;
+  const discountTotal = Math.round(o.discount_total);
+  const total =
+    Math.round(o.total) ||
+    Math.max(
+      0,
+      items.reduce(
+        (s, it) => s + it.qty * it.unit_price - it.discount,
+        0,
+      ) - discountTotal,
+    );
+  const created = o.created_at ? new Date(o.created_at) : new Date();
+  return {
+    orderNo: o.order_no.trim(),
+    websiteStatus: o.status.trim(),
+    customerName: o.customer.name.trim(),
+    customerPhone: normalizePhone(o.customer.phone),
+    customerAddress: o.customer.address.trim(),
+    items,
+    subtotal,
+    discountTotal,
+    total,
+    deliveryFee: Math.round(o.delivery_fee),
+    paymentMethod: o.payment_method.trim(),
+    paymentScreenshotUrl: o.payment_screenshot_url.trim(),
+    note: o.note.trim(),
+    createdAt: Number.isNaN(created.getTime()) ? new Date() : created,
+  };
+}
+
+function parseWebsiteOrderItems(itemsJson: string): WebsiteOrderItem[] {
+  try {
+    const parsed = JSON.parse(itemsJson) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: WebsiteOrderItem[] = [];
+    for (const raw of parsed) {
+      const it = websiteOrderItemPayload.safeParse(raw);
+      if (it.success)
+        out.push({
+          sku: it.data.sku,
+          name: it.data.name,
+          option: it.data.option,
+          qty: Math.round(it.data.qty),
+          unit_price: Math.round(it.data.unit_price),
+          discount: Math.round(it.data.discount),
+        });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function pendingWebsiteOrderCount(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({ c: sql<number>`count(*)` })
+    .from(schema.websiteOrders)
+    .where(eq(schema.websiteOrders.status, "pending"));
+  return rows[0]?.c ?? 0;
+}
+
+/** Queue freshly fetched orders, deduped by order_no (the unique
+ * key): an order already in the queue — pending, confirmed or
+ * cancelled — is counted as a duplicate and never re-queued, so the
+ * poll's overlapping watermark window is always safe. Callers gate
+ * on the master switch BEFORE calling this. */
+async function ingestWebsiteOrders(
+  ctx: Ctx,
+  rawOrders: unknown[],
+  createdBy: string,
+): Promise<{
+  inserted: WebsiteOrderRow[];
+  duplicates: number;
+  skipped: number;
+  maxCreatedAt: Date | null;
+}> {
+  const db = ctx.db<typeof schema>();
+  const parsedOrders: WebsiteOrderIngest[] = [];
+  let skipped = 0;
+  let maxCreatedAt: Date | null = null;
+  for (const raw of rawOrders) {
+    // The watermark still advances past a skipped/cancelled order —
+    // its created_at counts even though it never queues.
+    if (typeof raw === "object" && raw !== null) {
+      const ca = (raw as { created_at?: unknown }).created_at;
+      if (typeof ca === "string" && ca) {
+        const d = new Date(ca);
+        if (
+          !Number.isNaN(d.getTime()) &&
+          (maxCreatedAt === null || d > maxCreatedAt)
+        )
+          maxCreatedAt = d;
+      }
+    }
+    const parsed = parseWebsiteOrder(raw);
+    if (!parsed) {
+      skipped++;
+      continue;
+    }
+    parsedOrders.push(parsed);
+  }
+  if (parsedOrders.length === 0)
+    return { inserted: [], duplicates: 0, skipped, maxCreatedAt };
+  const existing = await db
+    .select({ orderNo: schema.websiteOrders.orderNo })
+    .from(schema.websiteOrders)
+    .where(
+      inArray(
+        schema.websiteOrders.orderNo,
+        parsedOrders.map((o) => o.orderNo),
+      ),
+    );
+  const known = new Set(existing.map((r) => r.orderNo));
+  const inserted: WebsiteOrderRow[] = [];
+  let duplicates = 0;
+  const now = new Date();
+  for (const o of parsedOrders) {
+    if (known.has(o.orderNo)) {
+      duplicates++;
+      continue;
+    }
+    known.add(o.orderNo);
+    try {
+      const ins = await db
+        .insert(schema.websiteOrders)
+        .values({
+          orderNo: o.orderNo,
+          websiteStatus: o.websiteStatus,
+          customerName: o.customerName,
+          customerPhone: o.customerPhone,
+          customerAddress: o.customerAddress,
+          itemsJson: JSON.stringify(o.items),
+          subtotal: o.subtotal,
+          discountTotal: o.discountTotal,
+          total: o.total,
+          deliveryFee: o.deliveryFee,
+          paymentMethod: o.paymentMethod,
+          paymentScreenshotUrl: o.paymentScreenshotUrl,
+          note: o.note,
+          status: "pending",
+          createdBy,
+          createdAt: o.createdAt,
+          receivedAt: now,
+          updatedAt: now,
+        })
+        .returning();
+      const row = ins[0];
+      if (row) inserted.push(row);
+    } catch {
+      // Unique order_no raced another poll — that IS the dedupe.
+      duplicates++;
+    }
+  }
+  return { inserted, duplicates, skipped, maxCreatedAt };
+}
+
+/** Telegram alert for each newly queued order (Pyae's preview
+ * decision: badge + Telegram). Env missing → skipped and logged,
+ * never an error; a failed send is logged and counted, never thrown
+ * into the poll. Message format is Pyae's, verbatim. */
+async function notifyTelegramNewWebsiteOrders(
+  ctx: Ctx,
+  rows: WebsiteOrderRow[],
+): Promise<{ sent: number; skipped: number; failed: number }> {
+  let sent = 0;
+  let skipped = 0;
+  let failed = 0;
+  for (const row of rows) {
+    const itemQty = parseWebsiteOrderItems(row.itemsJson).reduce(
+      (s, it) => s + it.qty,
+      0,
+    );
+    const text = `[Website] order အသစ် ${row.orderNo} — ${row.customerName || row.customerPhone || "Customer"}, ${row.total.toLocaleString("en-US")} Ks, item ${itemQty} ခု`;
+    try {
+      const res = await ctx.executePrivileged(
+        websiteSyncContracts.sendTelegramMessage,
+        { text },
+      );
+      if (!res.configured) {
+        skipped++;
+      } else if (res.status >= 200 && res.status < 300) {
+        sent++;
+      } else {
+        failed++;
+        console.error(
+          `[website-orders] Telegram ပို့တာ မအောင်မြင်ပါ (order ${row.orderNo}, HTTP ${res.status}): ${res.body.slice(0, 300)}`,
+        );
+      }
+    } catch (e) {
+      failed++;
+      console.error(
+        `[website-orders] Telegram ပို့တာ မအောင်မြင်ပါ (order ${row.orderNo}): ${e instanceof Error ? e.message : "unknown error"}`,
+      );
+    }
+  }
+  if (skipped > 0)
+    console.log(
+      `[website-orders] TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID env မရှိလို့ Telegram အသိပေးတာ ကျော်လိုက်ပါတယ် (order အသစ် ${skipped} ခု — queue ထဲတော့ ဝင်ပြီးသားပါ)`,
+    );
+  return { sent, skipped, failed };
+}
+
+type WebsiteOrderStatusPush =
+  | "confirmed"
+  | "delivering"
+  | "delivered"
+  | "cancelled";
+
+/** Record the desired website status on the queue row, then push it
+ * now when the master switch is ON. A switch-OFF / not-configured /
+ * failed push stays in status_push_pending (with the error kept for
+ * staff) and is retried on the next poll — the local confirm /
+ * cancel / delivery flip itself never rolls back over the network. */
+async function attemptWebsiteOrderStatusPush(
+  ctx: Ctx,
+  orderId: number,
+  status: WebsiteOrderStatusPush,
+): Promise<{ pushed: boolean; error: string }> {
+  const db = ctx.db<typeof schema>();
+  const now = new Date();
+  await db
+    .update(schema.websiteOrders)
+    .set({ statusPushPending: status, updatedAt: now })
+    .where(eq(schema.websiteOrders.id, orderId));
+  if (!(await isWebsiteSyncEnabled(ctx)))
+    return {
+      pushed: false,
+      error: "Website ချိတ်ဆက်မှု switch ပိတ်ထားလို့ website ကို status မပို့ရသေးပါ — switch ဖွင့်ရင် auto ပြန်ပို့ပါမယ်",
+    };
+  const [row] = await db
+    .select()
+    .from(schema.websiteOrders)
+    .where(eq(schema.websiteOrders.id, orderId))
+    .limit(1);
+  if (!row) return { pushed: false, error: "Website order မတွေ့ပါ" };
+  const settingsUrl = settingValue(
+    await loadSettingsMap(ctx),
+    "website_sync_url",
+  );
+  let error = "";
+  try {
+    const res = await ctx.executePrivileged(
+      websiteSyncContracts.pushWebsiteOrderStatus,
+      { settingsUrl, orderNo: row.orderNo, status },
+    );
+    if (!res.configured) {
+      error = websiteSyncNotConfiguredMessage(res.missing);
+    } else if (res.status >= 200 && res.status < 300) {
+      let ok = true;
+      try {
+        const body = JSON.parse(res.body) as { ok?: unknown };
+        if (body.ok === false) ok = false;
+      } catch {
+        // A 2xx with a non-JSON body still counts as acknowledged.
+      }
+      if (ok) {
+        await db
+          .update(schema.websiteOrders)
+          .set({ statusPushPending: "", statusPushError: "", updatedAt: new Date() })
+          .where(eq(schema.websiteOrders.id, orderId));
+        return { pushed: true, error: "" };
+      }
+      error = `website က status ကို လက်မခံပါ: ${res.body.slice(0, 300)}`;
+    } else {
+      error = `website ကို status ပို့တာ မအောင်မြင်ပါ (HTTP ${res.status}): ${res.body.slice(0, 300)}`;
+    }
+  } catch (e) {
+    error = `website ကို status ပို့တာ မအောင်မြင်ပါ: ${e instanceof Error ? e.message : "unknown error"}`;
+  }
+  await db
+    .update(schema.websiteOrders)
+    .set({ statusPushError: error, updatedAt: new Date() })
+    .where(eq(schema.websiteOrders.id, orderId));
+  console.error(
+    `[website-orders] status push failed (order ${row.orderNo} → ${status}): ${error}`,
+  );
+  return { pushed: false, error };
+}
+
+/** Retry every status push still waiting (called from the poll, so
+ * a push that failed while the website was down lands by itself
+ * once it is back). Switch must already be ON. */
+async function retryPendingWebsiteOrderStatusPushes(
+  ctx: Ctx,
+): Promise<{ pushed: number; failed: number }> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.websiteOrders)
+    .where(sql`${schema.websiteOrders.statusPushPending} != ''`)
+    .orderBy(asc(schema.websiteOrders.id))
+    .limit(50);
+  let pushed = 0;
+  let failed = 0;
+  for (const row of rows) {
+    const status = row.statusPushPending as WebsiteOrderStatusPush;
+    if (
+      status !== "confirmed" &&
+      status !== "delivering" &&
+      status !== "delivered" &&
+      status !== "cancelled"
+    )
+      continue;
+    const res = await attemptWebsiteOrderStatusPush(ctx, row.id, status);
+    if (res.pushed) pushed++;
+    else failed++;
+  }
+  return { pushed, failed };
+}
+
+type WebsiteOrdersPollResult = {
+  enabled: boolean;
+  configured: boolean;
+  missing: "" | "url" | "secret";
+  fetched: number;
+  inserted: number;
+  duplicates: number;
+  skipped: number;
+  pendingCount: number;
+  telegramSent: number;
+  telegramSkipped: number;
+  statusPushed: number;
+  statusPushFailed: number;
+  message: string;
+};
+
+/** One poll pass: fetch orders since the watermark, queue the new
+ * ones (deduped), Telegram-alert them, retry waiting status pushes,
+ * advance the watermark. Master switch OFF = complete no-op (the
+ * privileged host is never even called, so no network traffic of
+ * any kind). The watermark overlaps by 5 minutes on every fetch —
+ * dedupe by order_no makes the overlap harmless and a boundary
+ * order can never be missed. */
+async function pollWebsiteOrdersCore(
+  ctx: Ctx,
+): Promise<WebsiteOrdersPollResult> {
+  const base: WebsiteOrdersPollResult = {
+    enabled: false,
+    configured: false,
+    missing: "",
+    fetched: 0,
+    inserted: 0,
+    duplicates: 0,
+    skipped: 0,
+    pendingCount: await pendingWebsiteOrderCount(ctx),
+    telegramSent: 0,
+    telegramSkipped: 0,
+    statusPushed: 0,
+    statusPushFailed: 0,
+    message: "",
+  };
+  if (!(await isWebsiteSyncEnabled(ctx))) {
+    return {
+      ...base,
+      message:
+        "Website ချိတ်ဆက်မှု switch ပိတ်ထားပါတယ် — website order poll မလုပ်ပါ (January ချိတ်မှ ဖွင့်ပါ)",
+    };
+  }
+  base.enabled = true;
+  const map = await loadSettingsMap(ctx);
+  const settingsUrl = settingValue(map, "website_sync_url");
+  const watermarkRaw = map.get(WEBSITE_ORDERS_WATERMARK_KEY) ?? "";
+  const watermark = watermarkRaw ? new Date(watermarkRaw) : null;
+  const watermarkValid =
+    watermark !== null && !Number.isNaN(watermark.getTime())
+      ? watermark
+      : null;
+  const now = new Date();
+  // First poll ever (no watermark): look back 24h only, so flipping
+  // the switch in January does not flood the queue with orders the
+  // website already handled standalone. Enabling the switch also
+  // stamps the watermark (updateWebsiteSync), so this is a fallback.
+  const since = watermarkValid
+    ? new Date(watermarkValid.getTime() - 5 * 60 * 1000)
+    : new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  let fetchRes: {
+    configured: boolean;
+    missing: "" | "url" | "secret";
+    urlFromEnv: boolean;
+    status: number;
+    body: string;
+  };
+  try {
+    fetchRes = await ctx.executePrivileged(
+      websiteSyncContracts.fetchWebsiteOrders,
+      { settingsUrl, since: since.toISOString() },
+    );
+  } catch (e) {
+    return {
+      ...base,
+      configured: true,
+      message: `Website order ဆွဲတာ မအောင်မြင်ပါ: ${e instanceof Error ? e.message : "unknown error"}`,
+    };
+  }
+  if (!fetchRes.configured) {
+    return {
+      ...base,
+      configured: false,
+      missing: fetchRes.missing,
+      message: websiteSyncNotConfiguredMessage(fetchRes.missing),
+    };
+  }
+  base.configured = true;
+  if (fetchRes.status < 200 || fetchRes.status >= 300) {
+    return {
+      ...base,
+      message: `Website order ဆွဲတာ မအောင်မြင်ပါ (HTTP ${fetchRes.status}): ${fetchRes.body.slice(0, 300)}`,
+    };
+  }
+  let rawOrders: unknown[] = [];
+  try {
+    const body = JSON.parse(fetchRes.body) as {
+      ok?: unknown;
+      orders?: unknown;
+    };
+    if (body.ok === false || !Array.isArray(body.orders)) {
+      return {
+        ...base,
+        message: `Website က order စာရင်း ပြန်မပေးပါ: ${fetchRes.body.slice(0, 300)}`,
+      };
+    }
+    rawOrders = body.orders;
+  } catch {
+    return {
+      ...base,
+      message: "Website က ပြန်ပေးတဲ့ order စာရင်း ဖတ်လို့ မရပါ — ပြန်စမ်းပါ",
+    };
+  }
+  base.fetched = rawOrders.length;
+  const ingested = await ingestWebsiteOrders(ctx, rawOrders, "Website (poll)");
+  base.inserted = ingested.inserted.length;
+  base.duplicates = ingested.duplicates;
+  base.skipped = ingested.skipped;
+  // Advance the watermark past everything fetched; an empty fetch
+  // advances to an hour ago so the window cannot grow forever while
+  // still overlapping enough to never miss a just-placed order.
+  const candidates = [
+    watermarkValid?.getTime() ?? 0,
+    ingested.maxCreatedAt?.getTime() ?? 0,
+    rawOrders.length === 0 ? now.getTime() - 60 * 60 * 1000 : 0,
+  ];
+  const newWatermark = Math.max(...candidates);
+  if (newWatermark > 0 && newWatermark !== watermarkValid?.getTime()) {
+    await writeSettings(ctx, [
+      {
+        key: WEBSITE_ORDERS_WATERMARK_KEY,
+        value: new Date(newWatermark).toISOString(),
+      },
+    ]);
+  }
+  if (ingested.inserted.length > 0) {
+    const tg = await notifyTelegramNewWebsiteOrders(ctx, ingested.inserted);
+    base.telegramSent = tg.sent;
+    base.telegramSkipped = tg.skipped;
+    ctx.invalidateQueries();
+  }
+  const retry = await retryPendingWebsiteOrderStatusPushes(ctx);
+  base.statusPushed = retry.pushed;
+  base.statusPushFailed = retry.failed;
+  base.pendingCount = await pendingWebsiteOrderCount(ctx);
+  base.message =
+    base.inserted > 0
+      ? `Website order အသစ် ${base.inserted} ခု queue ထဲ ဝင်လာပါတယ်`
+      : "Website order အသစ် မရှိပါ";
+  return base;
+}
+
+/** Production interval entry point (production/server.ts polls every
+ * 2 minutes so Telegram alerts fire even with the POS closed). Not
+ * an action — the production server imports this directly and hands
+ * it a ctx whose declared privileged contracts include the Phase 3
+ * ones. Same master-switch gate: OFF = no-op, no network. */
+export async function pollWebsiteOrdersSystem(
+  ctx: Ctx,
+): Promise<WebsiteOrdersPollResult> {
+  return pollWebsiteOrdersCore(ctx);
+}
+
+/** Map the website's free-text payment method onto a POS payment
+ * method CODE (Settings registry). Known wallets map to their
+ * built-in codes; an unknown method keeps its own slug so the money
+ * is never misattributed (the label falls back to the code). */
+async function mapWebsitePaymentMethod(
+  ctx: Ctx,
+  raw: string,
+): Promise<string> {
+  const norm = raw.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (!norm) return "cash";
+  if (norm.includes("kbz")) return "kbzpay";
+  if (norm.includes("cbpay") || norm === "cb") return "cbpay";
+  if (norm.includes("aya")) return "ayapay";
+  if (norm.includes("wave")) return "wavepay";
+  if (norm.includes("uab")) return "uabpay";
+  if (norm === "cod" || norm.includes("cash")) return "cash";
+  if (norm.includes("bank") || norm.includes("transfer")) return "bank";
+  const methods = await loadPaymentMethods(ctx);
+  const byCode = methods.find(
+    (m) => m.code.toLowerCase().replace(/[^a-z0-9]/g, "") === norm,
+  );
+  if (byCode) return byCode.code;
+  const byLabel = methods.find(
+    (m) => m.label.toLowerCase().replace(/[^a-z0-9]/g, "") === norm,
+  );
+  if (byLabel) return byLabel.code;
+  return norm.slice(0, 60);
+}
+
+/** Fetch + cache an order's payment screenshot as an owned blob.
+ * The website's screenshot endpoint is secret-gated, so the bytes
+ * come through the privileged host (header attached there) and are
+ * stored once; staff then view the cached copy like any POS photo.
+ * Best-effort: returns the blob key, or null when there is no
+ * screenshot, the master switch is OFF (no network call is made),
+ * config is missing, or the fetch fails — viewing/confirming never
+ * breaks over the screenshot fetch. */
+async function ensureWebsiteOrderScreenshot(
+  ctx: Ctx,
+  row: WebsiteOrderRow,
+): Promise<string | null> {
+  if (row.paymentScreenshotBlobKey) return row.paymentScreenshotBlobKey;
+  if (!row.paymentScreenshotUrl.trim()) return null;
+  if (!(await isWebsiteSyncEnabled(ctx))) return null;
+  try {
+    const settingsUrl = settingValue(
+      await loadSettingsMap(ctx),
+      "website_sync_url",
+    );
+    const res = await ctx.executePrivileged(
+      websiteSyncContracts.fetchWebsiteOrderScreenshot,
+      {
+        settingsUrl,
+        orderNo: row.orderNo,
+        screenshotUrl: row.paymentScreenshotUrl,
+      },
+    );
+    if (!res.configured || res.status < 200 || res.status >= 300 || !res.dataBase64) {
+      console.error(
+        `[website-orders] screenshot fetch failed (order ${row.orderNo}, HTTP ${res.status}): ${res.body.slice(0, 300)}`,
+      );
+      return null;
+    }
+    const contentType = res.contentType.split(";")[0]?.trim() || "image/jpeg";
+    if (!contentType.startsWith("image/")) {
+      console.error(
+        `[website-orders] screenshot fetch returned non-image (order ${row.orderNo}): ${contentType}`,
+      );
+      return null;
+    }
+    const bytes = b64ToBytes(res.dataBase64);
+    const ext =
+      contentType === "image/png"
+        ? "png"
+        : contentType === "image/webp"
+          ? "webp"
+          : "jpg";
+    const key = `website-orders/${row.orderNo.replace(/[^A-Za-z0-9_-]/g, "_")}-screenshot.${ext}`;
+    await ctx.blobs.put(key, bytes, { contentType });
+    const db = ctx.db<typeof schema>();
+    await db
+      .update(schema.websiteOrders)
+      .set({ paymentScreenshotBlobKey: key, updatedAt: new Date() })
+      .where(eq(schema.websiteOrders.id, row.id));
+    return key;
+  } catch (e) {
+    console.error(
+      `[website-orders] screenshot fetch failed (order ${row.orderNo}): ${e instanceof Error ? e.message : "unknown error"}`,
+    );
+    return null;
+  }
+}
+
+/** Confirm one queued website order: cut the sale voucher at the
+ * website's own prices/discounts (never recomputed from POS prices),
+ * deduct Retail stock FIFO (earliest expiry first, real batch costs
+ * snapshotted — same engine rules as completeSale), find-or-create
+ * the customer by normalized phone, and mark Paid when a payment
+ * screenshot came with the order (a sale payment in the mapped
+ * method) or Due for COD / no screenshot. Source=Website and the
+ * website order no. are stamped on the voucher; the activity log
+ * carries the confirming login's name automatically. Throws with a
+ * staff-readable reason (unknown SKU, short Retail stock, totals
+ * that do not reconcile) and leaves the order pending — nothing is
+ * written until every line is validated. */
+async function confirmWebsiteOrderCore(
+  ctx: Ctx,
+  orderId: number,
+  actorName: string,
+): Promise<{
+  saleId: number;
+  voucherNo: string;
+  total: number;
+  paid: boolean;
+  paymentMethodCode: string;
+}> {
+  const db = ctx.db<typeof schema>();
+  const [order] = await db
+    .select()
+    .from(schema.websiteOrders)
+    .where(eq(schema.websiteOrders.id, orderId))
+    .limit(1);
+  if (!order) throw new Error("Website order မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပါ");
+  if (order.status === "confirmed")
+    throw new Error(
+      `ဒီ order ကို အတည်ပြုပြီးသားပါ (voucher ဖြတ်ပြီးသား) — ထပ်ဖြတ်လို့ မရပါ`,
+    );
+  if (order.status === "cancelled")
+    throw new Error("ဒီ order ကို ပယ်ဖျက်ပြီးသားပါ — အတည်ပြုလို့ မရပါ");
+  const items = parseWebsiteOrderItems(order.itemsJson);
+  if (items.length === 0)
+    throw new Error("ဒီ order မှာ ပစ္စည်း မပါပါ — website ဘက်ကို စစ်ခိုင်းပါ");
+  for (const it of items) {
+    if (it.discount > it.qty * it.unit_price)
+      throw new Error(
+        `Order ${order.orderNo} ရဲ့ item discount က ပစ္စည်းတန်ဖိုးထက် များနေပါတယ် — website ဘက်ကို စစ်ခိုင်းပါ`,
+      );
+  }
+  // Voucher totals reconcile to the website total EXACTLY: line
+  // totals keep the website unit price + line discount, and the
+  // voucher discount is whatever bridges them to the website total
+  // (the website's discount_total in the normal consistent case).
+  const subtotal = items.reduce(
+    (s, it) => s + it.qty * it.unit_price - it.discount,
+    0,
+  );
+  const voucherDiscount = subtotal - order.total;
+  if (voucherDiscount < 0)
+    throw new Error(
+      `Order ${order.orderNo} ရဲ့ စုစုပေါင်း (${order.total.toLocaleString("en-US")} Ks) က item တွေရဲ့ တန်ဖိုးထက် များနေပါတယ် — website ဘက်ကို စစ်ခိုင်းပြီး ပြန်အတည်ပြုပါ`,
+    );
+
+  // Resolve every SKU to its POS option first — an unknown SKU
+  // refuses the whole confirm before anything is written.
+  const optionRows = await db
+    .select({
+      id: schema.productOptions.id,
+      sku: schema.productOptions.sku,
+      optionName: schema.productOptions.name,
+      productName: schema.products.name,
+    })
+    .from(schema.productOptions)
+    .innerJoin(
+      schema.products,
+      eq(schema.productOptions.productId, schema.products.id),
+    );
+  const bySku = new Map<string, (typeof optionRows)[number]>();
+  const bySkuLower = new Map<string, (typeof optionRows)[number]>();
+  for (const r of optionRows) {
+    const sku = r.sku.trim();
+    if (!sku) continue;
+    if (!bySku.has(sku)) bySku.set(sku, r);
+    const lower = sku.toLowerCase();
+    if (!bySkuLower.has(lower)) bySkuLower.set(lower, r);
+  }
+  type PlanLine = {
+    item: WebsiteOrderItem;
+    optionId: number;
+    productName: string;
+    optionName: string;
+    allocs: { batchId: number; qty: number; costPrice: number }[];
+    cogs: number;
+    lineTotal: number;
+  };
+  const resolved: { item: WebsiteOrderItem; opt: (typeof optionRows)[number] }[] =
+    [];
+  const missingSkus: string[] = [];
+  for (const it of items) {
+    const opt =
+      bySku.get(it.sku.trim()) ?? bySkuLower.get(it.sku.trim().toLowerCase());
+    if (!opt) missingSkus.push(it.sku || it.name || "?");
+    else resolved.push({ item: it, opt });
+  }
+  if (missingSkus.length > 0)
+    throw new Error(
+      `POS မှာ မရှိတဲ့ SKU ပါနေပါတယ်: ${[...new Set(missingSkus)].join(", ")} — Products မှာ အဲ့ SKU နဲ့ ပစ္စည်း အရင် သွင်းပြီးမှ အတည်ပြုပါ`,
+    );
+
+  // FIFO plan per line from Retail batches only (earliest expiry
+  // first, no-expiry last, then oldest received — completeSale's
+  // order). Batch remainders are tracked in memory across lines so
+  // two lines of one option can never double-spend a batch.
+  const remainingByBatch = new Map<number, number>();
+  const plans: PlanLine[] = [];
+  let totalCogs = 0;
+  for (const { item, opt } of resolved) {
+    const batchRows = await db
+      .select()
+      .from(schema.batches)
+      .where(
+        and(
+          eq(schema.batches.optionId, opt.id),
+          eq(schema.batches.location, "retail"),
+          sql`${schema.batches.qtyRemaining} > 0`,
+        ),
+      )
+      .orderBy(
+        sql`(${schema.batches.expiryDate} is null)`,
+        asc(schema.batches.expiryDate),
+        asc(schema.batches.receivedAt),
+        asc(schema.batches.id),
+      );
+    const available = batchRows.reduce(
+      (s, b) => s + (remainingByBatch.get(b.id) ?? b.qtyRemaining),
+      0,
+    );
+    if (available < item.qty)
+      throw new Error(
+        `Retail stock မလုံလောက်ပါ — ${opt.productName}${opt.optionName ? ` (${opt.optionName})` : ""}: လိုတာ ${item.qty} ခု၊ လက်ကျန် ${available} ပဲ ရှိပါတယ်။ Stock ဖြည့်ပြီးမှ အတည်ပြုပါ`,
+      );
+    let need = item.qty;
+    const allocs: PlanLine["allocs"] = [];
+    let cogs = 0;
+    for (const b of batchRows) {
+      if (need <= 0) break;
+      const left = remainingByBatch.get(b.id) ?? b.qtyRemaining;
+      if (left <= 0) continue;
+      const take = Math.min(need, left);
+      remainingByBatch.set(b.id, left - take);
+      allocs.push({ batchId: b.id, qty: take, costPrice: b.costPrice });
+      cogs += take * b.costPrice;
+      need -= take;
+    }
+    if (need > 0)
+      throw new Error("Retail stock မလုံလောက်ပါ — ပြန်စစ်ပေးပါ");
+    totalCogs += cogs;
+    plans.push({
+      item,
+      optionId: opt.id,
+      productName: opt.productName,
+      optionName: opt.optionName,
+      allocs,
+      cogs,
+      lineTotal: item.qty * item.unit_price - item.discount,
+    });
+  }
+
+  // Customer find-or-create by normalized phone (the 09... identity
+  // key). An existing record keeps its name; a blank address is
+  // filled from the order, never overwritten.
+  let customerId: number | null = null;
+  let customerName = order.customerName;
+  if (order.customerPhone) {
+    const found = await db
+      .select()
+      .from(schema.customers)
+      .where(
+        or(
+          eq(schema.customers.phone, order.customerPhone),
+          eq(schema.customers.secondPhone, order.customerPhone),
+        ),
+      )
+      .limit(1);
+    const existing = found[0];
+    if (existing && !isWalkInName(existing.name)) {
+      customerId = existing.id;
+      customerName = existing.name;
+      if (!existing.address && order.customerAddress) {
+        await db
+          .update(schema.customers)
+          .set({ address: order.customerAddress })
+          .where(eq(schema.customers.id, existing.id));
+      }
+    }
+  }
+  if (!customerId) {
+    const ins = await db
+      .insert(schema.customers)
+      .values({
+        name: order.customerName || order.customerPhone || "Website Customer",
+        phone: order.customerPhone,
+        address: order.customerAddress,
+      })
+      .returning({ id: schema.customers.id });
+    customerId = ins[0]?.id ?? null;
+    if (!customerName) customerName = order.customerPhone;
+  }
+  if (!customerId) throw new Error("Customer သိမ်းလို့ မရပါ — ပြန်စမ်းပါ");
+
+  const paid = order.paymentScreenshotUrl.trim() !== "";
+  const paymentMethodCode = paid
+    ? await mapWebsitePaymentMethod(ctx, order.paymentMethod)
+    : "credit";
+  const total = order.total;
+  const profit = total - totalCogs;
+  const now = new Date();
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const todayCount = await db
+    .select({ c: sql<number>`count(*)` })
+    .from(schema.sales)
+    .where(gte(schema.sales.createdAt, dayStart));
+  const voucherNo = voucherNoFor(now, (todayCount[0]?.c ?? 0) + 1);
+  const discMeta = normalizeDiscountMeta(
+    voucherDiscount > 0 ? "fixed" : "",
+    voucherDiscount,
+    voucherDiscount,
+  );
+  const saleIns = await db
+    .insert(schema.sales)
+    .values({
+      voucherNo,
+      location: "retail",
+      customerId,
+      customerName,
+      customerFacebookName: "",
+      subtotal,
+      discount: voucherDiscount,
+      discountType: discMeta.type,
+      discountValue: discMeta.value,
+      total,
+      cogs: totalCogs,
+      profit,
+      paymentMethod: paymentMethodCode,
+      amountPaid: 0,
+      changeGiven: 0,
+      shippingStatus: "ordered",
+      createdBy: actorName,
+      sellNote: `Website order ${order.orderNo}`,
+      staffNote: order.note,
+      // Delivery fee rides separately (ပစ္စည်းရောက်မှ ပေးပါ) and is
+      // never in the total; a fee means it goes out for delivery
+      // (DEF default — staff can change Shipping Details on the
+      // voucher), no fee means collection.
+      ...normalizeShipping(
+        order.deliveryFee > 0 ? "DEF" : "COLLECTION",
+        order.deliveryFee,
+      ),
+      sourceChannel: "website",
+      sourcePage: "",
+      websiteOrderNo: order.orderNo,
+    })
+    .returning({ id: schema.sales.id });
+  const saleId = saleIns[0]?.id;
+  if (!saleId) throw new Error("ဘောင်ချာ သိမ်းလို့ မရပါ");
+
+  const statements: BatchItem<"pg">[] = [];
+  for (const plan of plans) {
+    const lineDiscMeta = normalizeDiscountMeta(
+      plan.item.discount > 0 ? "fixed" : "",
+      plan.item.discount,
+      plan.item.discount,
+    );
+    const itemIns = await db
+      .insert(schema.saleItems)
+      .values({
+        saleId,
+        optionId: plan.optionId,
+        productName: plan.productName,
+        optionName: plan.optionName,
+        qty: plan.item.qty,
+        unitPrice: plan.item.unit_price,
+        lineDiscount: plan.item.discount,
+        lineDiscountType: lineDiscMeta.type,
+        lineDiscountValue: lineDiscMeta.value,
+        lineTotal: plan.lineTotal,
+        cogs: plan.cogs,
+        profit: plan.lineTotal - plan.cogs,
+      })
+      .returning({ id: schema.saleItems.id });
+    const saleItemId = itemIns[0]?.id;
+    if (!saleItemId) throw new Error("ဘောင်ချာအသေးစိတ် သိမ်းလို့ မရပါ");
+    for (const a of plan.allocs) {
+      statements.push(
+        db.insert(schema.saleItemBatches).values({
+          saleItemId,
+          batchId: a.batchId,
+          qty: a.qty,
+          costPrice: a.costPrice,
+        }),
+        db
+          .update(schema.batches)
+          .set({ qtyRemaining: sql`${schema.batches.qtyRemaining} - ${a.qty}` })
+          .where(eq(schema.batches.id, a.batchId)),
+      );
+    }
+  }
+  // Paid (screenshot checked by staff): record the payment in the
+  // website's method so Sell Details / payment reports show it like
+  // any staff-recorded payment. The screenshot itself stays on the
+  // website order row (its URL), linked both ways.
+  if (paid && total > 0) {
+    const referenceNo = await nextPaymentRef(ctx, "sale");
+    // Attach the cached screenshot to the payment record itself, so
+    // Sell Details shows the very image staff checked. Best-effort:
+    // a fetch failure never blocks the confirm.
+    const screenshotBlobKey = await ensureWebsiteOrderScreenshot(ctx, order);
+    statements.push(
+      db.insert(schema.salePayments).values({
+        saleId,
+        amount: total,
+        method: paymentMethodCode,
+        note: `Website order ${order.orderNo} — payment screenshot စစ်ပြီး`,
+        imageBlobKey: screenshotBlobKey,
+        referenceNo,
+        paidAt: now,
+      }),
+    );
+  }
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
+
+  await logSaleActivity(
+    ctx,
+    saleId,
+    "added",
+    actorName,
+    null,
+    paid ? "paid" : "due",
+    `Website order ${order.orderNo} ကနေ အတည်ပြုပြီး voucher ဖြတ်သည်${paid ? " (payment screenshot စစ်ပြီး — Paid)" : " (COD — Due)"}`,
+  );
+  await db
+    .update(schema.websiteOrders)
+    .set({
+      status: "confirmed",
+      confirmedSaleId: saleId,
+      confirmedBy: actorName,
+      confirmedAt: now,
+      updatedAt: now,
+    })
+    .where(eq(schema.websiteOrders.id, order.id));
+  // Retail stock was deducted — the Phase 2 per-SKU sync picks it up
+  // (gate-checked inside; switch OFF queues nothing).
+  await queueWebsiteSync(
+    ctx,
+    plans.map((p) => p.optionId),
+  );
+  ctx.invalidateQueries();
+  return { saleId, voucherNo, total, paid, paymentMethodCode };
+}
+
+const websiteOrderOut = z.object({
+  id: z.number(),
+  orderNo: z.string(),
+  websiteStatus: z.string(),
+  customerName: z.string(),
+  customerPhone: z.string(),
+  customerAddress: z.string(),
+  items: z.array(
+    z.object({
+      sku: z.string(),
+      name: z.string(),
+      option: z.string(),
+      qty: z.number(),
+      unitPrice: z.number(),
+      discount: z.number(),
+      lineTotal: z.number(),
+    }),
+  ),
+  itemCount: z.number(),
+  subtotal: z.number(),
+  discountTotal: z.number(),
+  total: z.number(),
+  deliveryFee: z.number(),
+  paymentMethod: z.string(),
+  paymentScreenshotUrl: z.string(),
+  note: z.string(),
+  status: z.string(),
+  confirmedSaleId: z.number().nullable(),
+  confirmedVoucherNo: z.string(),
+  cancelReason: z.string(),
+  statusPushPending: z.string(),
+  statusPushError: z.string(),
+  createdAt: z.string(),
+  receivedAt: z.string(),
+  confirmedBy: z.string(),
+  confirmedAt: z.string().nullable(),
+  cancelledBy: z.string(),
+  cancelledAt: z.string().nullable(),
+});
+
+type WebsiteOrderOut = z.infer<typeof websiteOrderOut>;
+
+function shapeWebsiteOrder(
+  row: WebsiteOrderRow,
+  voucherNoBySaleId: Map<number, string>,
+): WebsiteOrderOut {
+  const items = parseWebsiteOrderItems(row.itemsJson);
+  return {
+    id: row.id,
+    orderNo: row.orderNo,
+    websiteStatus: row.websiteStatus,
+    customerName: row.customerName,
+    customerPhone: row.customerPhone,
+    customerAddress: row.customerAddress,
+    items: items.map((it) => ({
+      sku: it.sku,
+      name: it.name,
+      option: it.option,
+      qty: it.qty,
+      unitPrice: it.unit_price,
+      discount: it.discount,
+      lineTotal: it.qty * it.unit_price - it.discount,
+    })),
+    itemCount: items.reduce((s, it) => s + it.qty, 0),
+    subtotal: row.subtotal,
+    discountTotal: row.discountTotal,
+    total: row.total,
+    deliveryFee: row.deliveryFee,
+    paymentMethod: row.paymentMethod,
+    paymentScreenshotUrl: row.paymentScreenshotUrl,
+    note: row.note,
+    status: row.status,
+    confirmedSaleId: row.confirmedSaleId,
+    confirmedVoucherNo:
+      row.confirmedSaleId !== null
+        ? (voucherNoBySaleId.get(row.confirmedSaleId) ?? "")
+        : "",
+    cancelReason: row.cancelReason,
+    statusPushPending: row.statusPushPending,
+    statusPushError: row.statusPushError,
+    createdAt: row.createdAt.toISOString(),
+    receivedAt: row.receivedAt.toISOString(),
+    confirmedBy: row.confirmedBy,
+    confirmedAt: row.confirmedAt?.toISOString() ?? null,
+    cancelledBy: row.cancelledBy,
+    cancelledAt: row.cancelledAt?.toISOString() ?? null,
+  };
+}
+
+async function voucherNoMapForOrders(
+  ctx: Ctx,
+  rows: WebsiteOrderRow[],
+): Promise<Map<number, string>> {
+  const saleIds = [
+    ...new Set(
+      rows
+        .map((r) => r.confirmedSaleId)
+        .filter((x): x is number => x !== null),
+    ),
+  ];
+  const map = new Map<number, string>();
+  if (saleIds.length === 0) return map;
+  const db = ctx.db<typeof schema>();
+  const sales = await db
+    .select({ id: schema.sales.id, voucherNo: schema.sales.voucherNo })
+    .from(schema.sales)
+    .where(inArray(schema.sales.id, saleIds));
+  for (const s of sales) map.set(s.id, s.voucherNo);
+  return map;
 }
 
 /** How a discount was entered (Pyae, 2026-12-09): "percent" (value =
@@ -8457,6 +9635,7 @@ export const Actions = {
         shippingFee: z.number(),
         sourceChannel: z.string(),
         sourcePage: z.string(),
+        websiteOrderNo: z.string(),
         createdAt: z.string(),
         items: z.array(
           z.object({
@@ -8575,6 +9754,7 @@ export const Actions = {
           shippingFee: s.shippingFee,
           sourceChannel: s.sourceChannel,
           sourcePage: s.sourcePage,
+          websiteOrderNo: s.websiteOrderNo,
           createdAt: s.createdAt.toISOString(),
           items: outItems,
         },
@@ -8618,6 +9798,7 @@ export const Actions = {
           shippingFee: z.number(),
           sourceChannel: z.string(),
           sourcePage: z.string(),
+          websiteOrderNo: z.string(),
           itemCount: z.number(),
           createdAt: z.string(),
         }),
@@ -8690,6 +9871,7 @@ export const Actions = {
           shippingFee: s.shippingFee,
           sourceChannel: s.sourceChannel,
           sourcePage: s.sourcePage,
+          websiteOrderNo: s.websiteOrderNo,
           itemCount: cnt[0]?.c ?? 0,
           createdAt: s.createdAt.toISOString(),
         });
@@ -8735,6 +9917,7 @@ export const Actions = {
         shippingFee: z.number(),
         sourceChannel: z.string(),
         sourcePage: z.string(),
+        websiteOrderNo: z.string(),
         createdAt: z.string(),
         items: z.array(
           z.object({
@@ -8872,6 +10055,7 @@ export const Actions = {
           shippingFee: s.shippingFee,
           sourceChannel: s.sourceChannel,
           sourcePage: s.sourcePage,
+          websiteOrderNo: s.websiteOrderNo,
           createdAt: s.createdAt.toISOString(),
           items: items.map((it) => ({
             optionId: it.optionId,
@@ -9125,17 +10309,28 @@ export const Actions = {
 
   updateSaleShippingStatus: defineAction({
     description:
-      "Changes a voucher's shipping status (ordered ↔ delivered) — tapped from the Sell list badge or inside Sell Details. Completed vouchers only; the change is recorded in the voucher's activity log with the verified login name (viewerAuth), stamped server-side.",
+      "Changes a voucher's shipping status — tapped from the Sell list badge or inside Sell Details. Counter / Messenger vouchers flip ordered ↔ delivered as always; a website-order voucher (Phase 3) steps ordered → delivering (ပို့နေပြီ) → delivered (ရောက်ပြီ), and each flip pushes the matching status to the website (delivering / delivered; flipping back to ordered pushes confirmed) so the customer's order page follows. A failed or switch-OFF push is recorded on the queue row and retried on the next poll — the flip itself never rolls back. Completed vouchers only; the change is recorded in the voucher's activity log with the verified login name (viewerAuth), stamped server-side.",
+    privileged: [websiteSyncContracts.pushWebsiteOrderStatus],
     request: z.object({
       saleId: z.number().int().positive(),
-      shippingStatus: z.enum(["ordered", "delivered"]),
+      shippingStatus: z.enum(["ordered", "delivering", "delivered"]),
       viewerAuth,
     }),
-    response: z.object({ ok: z.literal(true), shippingStatus: z.string() }),
+    response: z.object({
+      ok: z.literal(true),
+      shippingStatus: z.string(),
+      websiteStatusPushed: z.boolean().nullable(),
+      websiteStatusError: z.string(),
+    }),
     async handler(
       ctx,
       args,
-    ): Promise<{ ok: true; shippingStatus: string }> {
+    ): Promise<{
+      ok: true;
+      shippingStatus: string;
+      websiteStatusPushed: boolean | null;
+      websiteStatusError: string;
+    }> {
       const db = ctx.db<typeof schema>();
       const [s] = await db
         .select()
@@ -9151,7 +10346,12 @@ export const Actions = {
         .update(schema.sales)
         .set({ shippingStatus: args.shippingStatus })
         .where(eq(schema.sales.id, s.id));
-      const label = (v: string) => (v === "delivered" ? "Delivered" : "Ordered");
+      const label = (v: string) =>
+        v === "delivered"
+          ? "Delivered"
+          : v === "delivering"
+            ? "Delivering (ပို့နေပြီ)"
+            : "Ordered";
       await logSaleActivity(
         ctx,
         s.id,
@@ -9161,8 +10361,38 @@ export const Actions = {
         null,
         `Shipping: ${label(s.shippingStatus)} → ${label(args.shippingStatus)}`,
       );
+      // Phase 3: a voucher cut from a website order pushes its
+      // delivery state back to the website. Manually-created
+      // website-source vouchers have no queue row and push nothing.
+      let websiteStatusPushed: boolean | null = null;
+      let websiteStatusError = "";
+      const [linkedOrder] = await db
+        .select()
+        .from(schema.websiteOrders)
+        .where(eq(schema.websiteOrders.confirmedSaleId, s.id))
+        .limit(1);
+      if (linkedOrder) {
+        const pushStatus: WebsiteOrderStatusPush =
+          args.shippingStatus === "delivering"
+            ? "delivering"
+            : args.shippingStatus === "delivered"
+              ? "delivered"
+              : "confirmed";
+        const push = await attemptWebsiteOrderStatusPush(
+          ctx,
+          linkedOrder.id,
+          pushStatus,
+        );
+        websiteStatusPushed = push.pushed;
+        websiteStatusError = push.error;
+      }
       ctx.invalidateQueries();
-      return { ok: true as const, shippingStatus: args.shippingStatus };
+      return {
+        ok: true as const,
+        shippingStatus: args.shippingStatus,
+        websiteStatusPushed,
+        websiteStatusError,
+      };
     },
   }),
 
@@ -9993,7 +11223,7 @@ export const Actions = {
 
   updateWebsiteSync: defineAction({
     description:
-      "Flips the website↔POS connection master switch (Settings → Website ချိတ်ဆက်မှု — Pyae, 2026-12-09). Stored in app_settings as website_sync_enabled, OFF by default. OFF = nothing is enqueued or sent and the website works standalone exactly as today; ON = POS product price / Retail in-stock / paused changes are pushed to the website via the sync outbox, and a newly saved POS product is auto-created on the website (name / brand / category / description / photo / options at retail price). Permission-gated: settings.access (Admin-only Settings tab; no separate Roles toggle).",
+      "Flips the website↔POS connection master switch (Settings → Website ချိတ်ဆက်မှု — Pyae, 2026-12-09). Stored in app_settings as website_sync_enabled, OFF by default. OFF = nothing is enqueued or sent, website orders are never polled, and the website works standalone exactly as today; ON = POS product price / Retail in-stock / paused changes are pushed to the website via the sync outbox, a newly saved POS product is auto-created on the website (name / brand / category / description / photo / options at retail price), and website orders poll into the POS queue (Phase 3). The first switch-ON also stamps the website-order poll watermark to now, so orders the website handled standalone before the connection never flood the queue. Permission-gated: settings.access (Admin-only Settings tab; no separate Roles toggle).",
     request: z.object({
       enabled: z.boolean(),
       viewerAuth,
@@ -10001,9 +11231,22 @@ export const Actions = {
     response: z.object({ ok: z.literal(true), websiteSyncEnabled: z.boolean() }),
     async handler(ctx, args): Promise<{ ok: true; websiteSyncEnabled: boolean }> {
       await requirePermission(ctx, args.viewerAuth, "settings.access", "Settings ပြင်ခွင့်");
-      await writeSettings(ctx, [
+      const entries = [
         { key: "website_sync_enabled", value: args.enabled ? "true" : "false" },
-      ]);
+      ];
+      // Phase 3: first switch-ON stamps the order-poll watermark so
+      // only orders placed from the connection moment queue up. An
+      // existing watermark is kept — re-enabling after a pause polls
+      // from where it left off (dedupe makes the overlap safe).
+      if (args.enabled) {
+        const map = await loadSettingsMap(ctx);
+        if (!map.get(WEBSITE_ORDERS_WATERMARK_KEY))
+          entries.push({
+            key: WEBSITE_ORDERS_WATERMARK_KEY,
+            value: new Date().toISOString(),
+          });
+      }
+      await writeSettings(ctx, entries);
       ctx.invalidateQueries();
       return { ok: true as const, websiteSyncEnabled: await isWebsiteSyncEnabled(ctx) };
     },
@@ -10155,6 +11398,380 @@ export const Actions = {
             createdAt: r.createdAt.toISOString(),
           };
         }),
+      };
+    },
+  }),
+
+  pollWebsiteOrders: defineAction({
+    description:
+      "Polls the website for new orders (Phase 3 — GET /api/pos-sync/orders?since=<watermark>) and queues them in the Website Orders queue, deduped by website order no.; newly queued orders fire the Telegram alert (when TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID env are set — missing env skips quietly and logs), and any website status push still waiting is retried. MASTER SWITCH GATE: when website_sync_enabled is OFF this is a complete no-op — no network call, nothing queued — and enabled comes back false; when the URL/secret config is missing, configured comes back false and again no network call is made. Called when the POS opens, when the queue screen opens, on manual refresh, and every 2 minutes by the production server. Permission-gated: sell.website_orders (Admin always).",
+    privileged: [
+      websiteSyncContracts.fetchWebsiteOrders,
+      websiteSyncContracts.pushWebsiteOrderStatus,
+      websiteSyncContracts.sendTelegramMessage,
+    ],
+    request: z.object({ viewerAuth }),
+    response: z.object({
+      ok: z.literal(true),
+      enabled: z.boolean(),
+      configured: z.boolean(),
+      missing: z.string(),
+      fetched: z.number(),
+      inserted: z.number(),
+      duplicates: z.number(),
+      skipped: z.number(),
+      pendingCount: z.number(),
+      telegramSent: z.number(),
+      telegramSkipped: z.number(),
+      statusPushed: z.number(),
+      statusPushFailed: z.number(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "sell.website_orders",
+        "Website order စီမံခွင့်",
+      );
+      const r = await pollWebsiteOrdersCore(ctx);
+      return { ok: true as const, ...r };
+    },
+  }),
+
+  importWebsiteOrders: defineAction({
+    description:
+      "Manually imports website orders in the exact contract payload shape into the Website Orders queue (deduped by order no., Telegram alert for newly queued orders) — the fallback path if polling is ever unavailable, and how a sample payload is tested before the January connection. Same master-switch gate as polling: switch OFF = nothing is queued and enabled comes back false. Permission-gated: sell.website_orders (Admin always).",
+    privileged: [websiteSyncContracts.sendTelegramMessage],
+    request: z.object({
+      orders: z.array(websiteOrderPayload).min(1).max(100),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      enabled: z.boolean(),
+      inserted: z.number(),
+      duplicates: z.number(),
+      skipped: z.number(),
+      pendingCount: z.number(),
+      telegramSent: z.number(),
+      telegramSkipped: z.number(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "sell.website_orders",
+        "Website order စီမံခွင့်",
+      );
+      if (!(await isWebsiteSyncEnabled(ctx))) {
+        return {
+          ok: true as const,
+          enabled: false,
+          inserted: 0,
+          duplicates: 0,
+          skipped: 0,
+          pendingCount: await pendingWebsiteOrderCount(ctx),
+          telegramSent: 0,
+          telegramSkipped: 0,
+          message:
+            "Website ချိတ်ဆက်မှု switch ပိတ်ထားပါတယ် — order တွေ queue ထဲ မထည့်ပါ",
+        };
+      }
+      const ingested = await ingestWebsiteOrders(
+        ctx,
+        args.orders,
+        "Website (manual import)",
+      );
+      let telegramSent = 0;
+      let telegramSkipped = 0;
+      if (ingested.inserted.length > 0) {
+        const tg = await notifyTelegramNewWebsiteOrders(ctx, ingested.inserted);
+        telegramSent = tg.sent;
+        telegramSkipped = tg.skipped;
+        ctx.invalidateQueries();
+      }
+      return {
+        ok: true as const,
+        enabled: true,
+        inserted: ingested.inserted.length,
+        duplicates: ingested.duplicates,
+        skipped: ingested.skipped,
+        pendingCount: await pendingWebsiteOrderCount(ctx),
+        telegramSent,
+        telegramSkipped,
+        message:
+          ingested.inserted.length > 0
+            ? `Website order အသစ် ${ingested.inserted.length} ခု queue ထဲ ဝင်လာပါတယ်`
+            : "Order အသစ် မဝင်ပါ (ရှိပြီးသား / ပယ်ဖျက်ပြီးသား ဖြစ်နိုင်ပါတယ်)",
+      };
+    },
+  }),
+
+  getWebsiteOrdersBadge: defineAction({
+    description:
+      "Pending website-order count for the nav badge (\"Website order အသစ် N\") plus the master-switch state. Permission-gated: sell.website_orders — logins without the toggle never see the badge and this action refuses them.",
+    request: z.object({ viewerAuth }),
+    response: z.object({
+      pendingCount: z.number(),
+      enabled: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "sell.website_orders",
+        "Website order စီမံခွင့်",
+      );
+      return {
+        pendingCount: await pendingWebsiteOrderCount(ctx),
+        enabled: await isWebsiteSyncEnabled(ctx),
+      };
+    },
+  }),
+
+  listWebsiteOrders: defineAction({
+    description:
+      "The Website Orders queue: pending orders oldest-first (staff work them in arrival order), confirmed/cancelled newest-first — order no, customer, phone, items, total, delivery fee (separate, paid on delivery), payment method, payment screenshot URL, note, status, the confirmed voucher no, and any website status push still waiting. Also returns the pending count and the master-switch state so the screen can say when the connection is still switched off. Permission-gated: sell.website_orders (Admin always).",
+    request: z.object({
+      status: z
+        .enum(["pending", "confirmed", "cancelled", "all"])
+        .default("pending"),
+      viewerAuth,
+    }),
+    response: z.object({
+      orders: z.array(websiteOrderOut),
+      pendingCount: z.number(),
+      enabled: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "sell.website_orders",
+        "Website order စီမံခွင့်",
+      );
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.websiteOrders)
+        .where(
+          args.status === "all"
+            ? undefined
+            : eq(schema.websiteOrders.status, args.status),
+        )
+        .orderBy(desc(schema.websiteOrders.id))
+        .limit(300);
+      const sorted = [...rows].sort((a, b) => {
+        if (a.status === "pending" && b.status === "pending")
+          return (
+            a.receivedAt.getTime() - b.receivedAt.getTime() || a.id - b.id
+          );
+        if (a.status === "pending") return -1;
+        if (b.status === "pending") return 1;
+        return b.id - a.id;
+      });
+      const voucherNos = await voucherNoMapForOrders(ctx, sorted);
+      return {
+        orders: sorted.map((r) => shapeWebsiteOrder(r, voucherNos)),
+        pendingCount: await pendingWebsiteOrderCount(ctx),
+        enabled: await isWebsiteSyncEnabled(ctx),
+      };
+    },
+  }),
+
+  getWebsiteOrder: defineAction({
+    description:
+      "One website order in full for the review screen: customer block, item lines at the website's prices/discounts, subtotal / discount / total, the delivery fee as its own line (paid on delivery), payment method + screenshot URL, note, queue status, confirmed voucher link, and confirm/cancel stamps. Permission-gated: sell.website_orders (Admin always).",
+    request: z.object({
+      orderId: z.number().int().positive(),
+      viewerAuth,
+    }),
+    response: z.object({
+      order: websiteOrderOut,
+      enabled: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "sell.website_orders",
+        "Website order စီမံခွင့်",
+      );
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.websiteOrders)
+        .where(eq(schema.websiteOrders.id, args.orderId))
+        .limit(1);
+      if (!row) throw new Error("Website order မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပါ");
+      const voucherNos = await voucherNoMapForOrders(ctx, [row]);
+      return {
+        order: shapeWebsiteOrder(row, voucherNos),
+        enabled: await isWebsiteSyncEnabled(ctx),
+      };
+    },
+  }),
+
+  getWebsiteOrderScreenshot: defineAction({
+    description:
+      "The payment screenshot for one website order, as a viewable POS photo URL. The website's screenshot endpoint is secret-gated (a browser img cannot send the secret header), so the POS server fetches the bytes with the header on first view and caches them as an owned blob; later views serve the cached copy. Master switch OFF or missing config = no network call and available comes back false (a previously cached copy still shows). Permission-gated: sell.website_orders (Admin always).",
+    privileged: [websiteSyncContracts.fetchWebsiteOrderScreenshot],
+    request: z.object({
+      orderId: z.number().int().positive(),
+      viewerAuth,
+    }),
+    response: z.object({
+      available: z.boolean(),
+      imageUrl: z.string().nullable(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "sell.website_orders",
+        "Website order စီမံခွင့်",
+      );
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.websiteOrders)
+        .where(eq(schema.websiteOrders.id, args.orderId))
+        .limit(1);
+      if (!row) throw new Error("Website order မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပါ");
+      if (!row.paymentScreenshotUrl.trim() && !row.paymentScreenshotBlobKey)
+        return {
+          available: false,
+          imageUrl: null,
+          message: "Payment screenshot မပါပါ (COD)",
+        };
+      const key = await ensureWebsiteOrderScreenshot(ctx, row);
+      if (!key)
+        return {
+          available: false,
+          imageUrl: null,
+          message:
+            "Payment screenshot ကို website ကနေ ဆွဲလို့ မရသေးပါ — ချိတ်ဆက်မှု switch / config စစ်ပြီး ပြန်ဖွင့်ကြည့်ပါ",
+        };
+      return {
+        available: true,
+        imageUrl: await ctx.blobs.getUrl(key),
+        message: "",
+      };
+    },
+  }),
+
+  confirmWebsiteOrder: defineAction({
+    description:
+      "Confirms a queued website order after staff check the payment screenshot: cuts the sale voucher (Retail, Source=Website, website order no. stamped) at the website's own item prices/discounts — never recomputed — deducts Retail stock FIFO with real batch costs, finds-or-creates the customer by normalized phone, and marks Paid in the website's payment method when a screenshot came with the order, otherwise Due (COD). The confirming login's name is stamped on the voucher and its activity log automatically. Then status confirmed is pushed to the website; a failed or switch-OFF push is recorded and retried on the next poll, never rolling the voucher back. Refuses (order stays pending) on an unknown SKU or short Retail stock. Permission-gated: sell.website_orders (Admin always).",
+    privileged: [
+      websiteSyncContracts.pushWebsiteOrderStatus,
+      websiteSyncContracts.fetchWebsiteOrderScreenshot,
+      websiteSyncContracts.pushWebsiteSync,
+      websiteSyncContracts.pushWebsiteSyncProductCreate,
+    ],
+    request: z.object({
+      orderId: z.number().int().positive(),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      saleId: z.number(),
+      voucherNo: z.string(),
+      total: z.number(),
+      paid: z.boolean(),
+      websiteStatusPushed: z.boolean(),
+      websiteStatusError: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "sell.website_orders",
+        "Website order စီမံခွင့်",
+      );
+      const actorName = await verifiedLoginName(ctx, args.viewerAuth);
+      const confirmed = await confirmWebsiteOrderCore(
+        ctx,
+        args.orderId,
+        actorName,
+      );
+      const push = await attemptWebsiteOrderStatusPush(
+        ctx,
+        args.orderId,
+        "confirmed",
+      );
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        saleId: confirmed.saleId,
+        voucherNo: confirmed.voucherNo,
+        total: confirmed.total,
+        paid: confirmed.paid,
+        websiteStatusPushed: push.pushed,
+        websiteStatusError: push.error,
+      };
+    },
+  }),
+
+  cancelWebsiteOrder: defineAction({
+    description:
+      "Cancels a queued (still pending) website order with a short reason: the queue row becomes cancelled with the cancelling login's name stamped, and status cancelled is pushed to the website so it auto-cancels there too. No voucher was ever cut for a pending order, so no stock moves. A failed or switch-OFF push is recorded and retried on the next poll. Confirmed orders cannot be cancelled here (void the voucher instead). Permission-gated: sell.website_orders (Admin always).",
+    privileged: [websiteSyncContracts.pushWebsiteOrderStatus],
+    request: z.object({
+      orderId: z.number().int().positive(),
+      reason: z.string().trim().min(1).max(500),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      websiteStatusPushed: z.boolean(),
+      websiteStatusError: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "sell.website_orders",
+        "Website order စီမံခွင့်",
+      );
+      const db = ctx.db<typeof schema>();
+      const [order] = await db
+        .select()
+        .from(schema.websiteOrders)
+        .where(eq(schema.websiteOrders.id, args.orderId))
+        .limit(1);
+      if (!order) throw new Error("Website order မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပါ");
+      if (order.status === "confirmed")
+        throw new Error(
+          "အတည်ပြုပြီး voucher ဖြတ်ပြီးသား order ကို ဒီက ပယ်ဖျက်လို့ မရပါ — voucher ကို void လုပ်ပါ",
+        );
+      if (order.status === "cancelled")
+        throw new Error("ဒီ order ကို ပယ်ဖျက်ပြီးသားပါ");
+      const actorName = await verifiedLoginName(ctx, args.viewerAuth);
+      const now = new Date();
+      await db
+        .update(schema.websiteOrders)
+        .set({
+          status: "cancelled",
+          cancelReason: args.reason,
+          cancelledBy: actorName,
+          cancelledAt: now,
+          updatedAt: now,
+        })
+        .where(eq(schema.websiteOrders.id, order.id));
+      const push = await attemptWebsiteOrderStatusPush(
+        ctx,
+        order.id,
+        "cancelled",
+      );
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        websiteStatusPushed: push.pushed,
+        websiteStatusError: push.error,
       };
     },
   }),

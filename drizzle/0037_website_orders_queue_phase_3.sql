@@ -1,0 +1,32 @@
+CREATE TABLE `website_orders` (
+	`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+	`order_no` text NOT NULL,
+	`website_status` text DEFAULT '' NOT NULL,
+	`customer_name` text DEFAULT '' NOT NULL,
+	`customer_phone` text DEFAULT '' NOT NULL,
+	`customer_address` text DEFAULT '' NOT NULL,
+	`items_json` text DEFAULT '[]' NOT NULL,
+	`subtotal` integer DEFAULT 0 NOT NULL,
+	`discount_total` integer DEFAULT 0 NOT NULL,
+	`total` integer DEFAULT 0 NOT NULL,
+	`delivery_fee` integer DEFAULT 0 NOT NULL,
+	`payment_method` text DEFAULT '' NOT NULL,
+	`payment_screenshot_url` text DEFAULT '' NOT NULL,
+	`payment_screenshot_blob_key` text,
+	`note` text DEFAULT '' NOT NULL,
+	`status` text DEFAULT 'pending' NOT NULL,
+	`confirmed_sale_id` integer REFERENCES `sales`(`id`),
+	`cancel_reason` text DEFAULT '' NOT NULL,
+	`status_push_pending` text DEFAULT '' NOT NULL,
+	`status_push_error` text DEFAULT '' NOT NULL,
+	`created_by` text DEFAULT '' NOT NULL,
+	`created_at` integer NOT NULL,
+	`received_at` integer NOT NULL,
+	`confirmed_by` text DEFAULT '' NOT NULL,
+	`confirmed_at` integer,
+	`cancelled_by` text DEFAULT '' NOT NULL,
+	`cancelled_at` integer,
+	`updated_at` integer NOT NULL
+);--> statement-breakpoint
+CREATE UNIQUE INDEX `website_orders_order_no_unique` ON `website_orders` (`order_no`);--> statement-breakpoint
+ALTER TABLE `sales` ADD `website_order_no` text DEFAULT '' NOT NULL;

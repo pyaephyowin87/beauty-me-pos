@@ -98,7 +98,11 @@ export function VoucherInfoLines({
   if (showShippingStatus)
     lines.push([
       "Shipping status",
-      info.shippingStatus === "delivered" ? "Delivered" : "Ordered",
+      info.shippingStatus === "delivered"
+        ? "Delivered"
+        : info.shippingStatus === "delivering"
+          ? "Delivering (ပို့နေပြီ)"
+          : "Ordered",
     ]);
   // Sales Person (Pyae, 2026-12-10): who cut the voucher, stamped
   // from the login name at sale time — prints on Retail + Wholesale.

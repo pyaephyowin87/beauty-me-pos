@@ -117,8 +117,10 @@ export function SalePayChip({
   );
 }
 
-/** Shipping status badge (Ordered / Delivered) for the Sell list and
- * Sell Details. Tappable when `onClick` is given — tapping flips it. */
+/** Shipping status badge (Ordered / Delivering / Delivered) for the
+ * Sell list and Sell Details. Tappable when `onClick` is given —
+ * tapping flips it. Delivering (ပို့နေပြီ) is the website-order
+ * middle step (Phase 3). */
 export function ShippingBadge({
   status,
   onClick,
@@ -128,19 +130,41 @@ export function ShippingBadge({
   onClick?: () => void;
   ariaLabel?: string;
 }) {
-  const delivered = status === "delivered";
   const cls = `rounded px-2 py-0.5 text-[11px] font-bold ${
-    delivered
+    status === "delivered"
       ? "bg-[var(--ok-bg)] text-[var(--ok)]"
-      : "bg-[var(--warn-bg)] text-[var(--warn)]"
+      : status === "delivering"
+        ? "bg-[var(--accent)] text-[var(--accent-ink)]"
+        : "bg-[var(--warn-bg)] text-[var(--warn)]"
   }`;
-  const label = delivered ? "Delivered" : "Ordered";
+  const label =
+    status === "delivered"
+      ? "Delivered"
+      : status === "delivering"
+        ? "Delivering (ပို့နေပြီ)"
+        : "Ordered";
   if (!onClick) return <span className={cls}>{label}</span>;
   return (
     <button type="button" onClick={onClick} aria-label={ariaLabel} className={cls}>
       {label}
     </button>
   );
+}
+
+/** Next shipping status when the badge is tapped: a website-order
+ * voucher steps ordered → delivering (ပို့နေပြီ) → delivered →
+ * ordered (each flip pushes to the website server-side); every
+ * other voucher keeps the two-state ordered ↔ delivered flip. */
+export function nextShippingStatus(
+  status: string,
+  sourceChannel: string,
+): "ordered" | "delivering" | "delivered" {
+  if (sourceChannel === "website" || status === "delivering") {
+    if (status === "ordered") return "delivering";
+    if (status === "delivering") return "delivered";
+    return "ordered";
+  }
+  return status === "delivered" ? "ordered" : "delivered";
 }
 
 /** The payments table of a View Payments / Sell Details popup: one row

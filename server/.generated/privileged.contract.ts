@@ -64,4 +64,65 @@ export const websiteSyncContracts = definePrivilegedContracts({
     request: z.object({}),
     response: z.object({ urlFromEnv: z.boolean() }),
   },
+  fetchWebsiteOrders: {
+    request: z.object({
+      settingsUrl: z.string().max(500),
+      // ISO watermark — only orders created after this are returned.
+      since: z.string().max(64),
+    }),
+    response: z.object({
+      configured: z.boolean(),
+      missing: z.enum(["", "url", "secret"]),
+      urlFromEnv: z.boolean(),
+      status: z.number(),
+      body: z.string(),
+    }),
+    timeoutMs: 20000,
+  },
+  pushWebsiteOrderStatus: {
+    request: z.object({
+      settingsUrl: z.string().max(500),
+      orderNo: z.string().min(1).max(100),
+      status: z.enum(["confirmed", "delivering", "delivered", "cancelled"]),
+    }),
+    response: z.object({
+      configured: z.boolean(),
+      missing: z.enum(["", "url", "secret"]),
+      urlFromEnv: z.boolean(),
+      status: z.number(),
+      body: z.string(),
+    }),
+    timeoutMs: 15000,
+  },
+  sendTelegramMessage: {
+    request: z.object({
+      text: z.string().min(1).max(1000),
+    }),
+    response: z.object({
+      configured: z.boolean(),
+      status: z.number(),
+      body: z.string(),
+    }),
+    timeoutMs: 15000,
+  },
+  fetchWebsiteOrderScreenshot: {
+    request: z.object({
+      settingsUrl: z.string().max(500),
+      orderNo: z.string().min(1).max(100),
+      // The payment_screenshot_url the website sent. Only its PATH is
+      // ever used, and only when it is a /api/pos-sync/ path — the
+      // secret header must never be sent to an arbitrary host named
+      // by a payload.
+      screenshotUrl: z.string().max(2000),
+    }),
+    response: z.object({
+      configured: z.boolean(),
+      missing: z.enum(["", "url", "secret"]),
+      status: z.number(),
+      contentType: z.string(),
+      dataBase64: z.string().max(12000000),
+      body: z.string(),
+    }),
+    timeoutMs: 30000,
+  },
 });

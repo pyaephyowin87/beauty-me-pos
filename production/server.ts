@@ -21,8 +21,11 @@ import {
   createPrivilegedExecutor,
   type PrivilegedContract,
 } from "@hatch/space-sdk";
-import { Actions } from "../server/src/actions";
-import { websiteSyncHandlers } from "../server/src/privileged";
+import { Actions, pollWebsiteOrdersSystem } from "../server/src/actions";
+import {
+  websiteSyncContracts,
+  websiteSyncHandlers,
+} from "../server/src/privileged";
 import { runMigrations } from "./migrate";
 
 const DATABASE_URL = process.env.DATABASE_URL;
@@ -153,7 +156,9 @@ function makeBlobs(query: QueryFn) {
 // host bundle; in production this process IS the host, so
 // ctx.executePrivileged dispatches straight to those handlers
 // (pushWebsiteSync + pushWebsiteSyncProductCreate +
-// websiteSyncEnvInfo), matched by contract name —
+// websiteSyncEnvInfo + the Phase 3 fetchWebsiteOrders /
+// pushWebsiteOrderStatus / sendTelegramMessage), matched by
+// contract name —
 // the descriptors action code carries come from the generated
 // @space/privileged module, a separate instance of the same contracts.
 // createPrivilegedExecutor keeps the demo's guarantees: only contracts
@@ -365,6 +370,48 @@ const server = Bun.serve({
 });
 
 console.log(`[pos] Beauty & Me POS listening on port ${server.port}`);
+
+// --- Website orders poll (Phase 3, 2026-12-11) ---
+// Every 2 minutes the server polls the website for new orders and
+// queues them, so the Telegram alert fires even when nobody has the
+// POS open. pollWebsiteOrdersSystem gate-checks the master switch
+// first: switch OFF (the default until January) = complete no-op,
+// no network call, no queue rows — this interval is then just a
+// cheap settings read. Missing WEBSITE_SYNC_URL / WEBSITE_SYNC_SECRET
+// env likewise returns configured:false with no network call, and
+// missing Telegram env skips the alert quietly (logged). Failures
+// are logged and retried on the next tick; the interval never takes
+// the server down.
+const WEBSITE_ORDERS_POLL_MS = 2 * 60 * 1000;
+let websiteOrdersPollRunning = false;
+async function pollWebsiteOrdersTick() {
+  if (websiteOrdersPollRunning) return;
+  websiteOrdersPollRunning = true;
+  const client = await pool.connect();
+  try {
+    const result = await pollWebsiteOrdersSystem(
+      makeCtx(client, [
+        websiteSyncContracts.fetchWebsiteOrders,
+        websiteSyncContracts.pushWebsiteOrderStatus,
+        websiteSyncContracts.sendTelegramMessage,
+      ]) as never,
+    );
+    if (result.inserted > 0 || result.statusPushFailed > 0) {
+      console.log(
+        `[website-orders] poll: inserted=${result.inserted} pending=${result.pendingCount} telegramSent=${result.telegramSent} telegramSkipped=${result.telegramSkipped} statusPushed=${result.statusPushed} statusPushFailed=${result.statusPushFailed}`,
+      );
+    }
+  } catch (error) {
+    console.error("[website-orders] poll failed", error);
+  } finally {
+    client.release();
+    websiteOrdersPollRunning = false;
+  }
+}
+const websiteOrdersPollTimer = setInterval(() => {
+  void pollWebsiteOrdersTick();
+}, WEBSITE_ORDERS_POLL_MS);
+websiteOrdersPollTimer.unref?.();
 
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
   process.on(signal, async () => {

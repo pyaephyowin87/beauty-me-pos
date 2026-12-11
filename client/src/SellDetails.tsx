@@ -12,6 +12,7 @@ import {
 PaymentFormModal,
 PaymentsList,
 ShippingBadge,
+nextShippingStatus,
 todayPaidAt,
 type PaymentFormValues,
 type PaymentRecord,
@@ -158,13 +159,17 @@ export function SellDetailsModal({
       setListError(e instanceof Error ? e.message : "ဖျက်လို့ မရပါ"),
   });
   const shipMut = useMutation({
-    mutationFn: async (next: "ordered" | "delivered") =>
+    mutationFn: async (next: "ordered" | "delivering" | "delivered") =>
       await api.updateSaleShippingStatus({
         saleId,
         shippingStatus: next,
         viewerAuth,
       }),
-    onSuccess: () => queryClient.invalidateQueries(),
+    onSuccess: (r) => {
+      if (r.websiteStatusPushed === false)
+        setListError(r.websiteStatusError);
+      queryClient.invalidateQueries();
+    },
     onError: (e) =>
       setListError(e instanceof Error ? e.message : "ပြောင်းလို့ မရပါ"),
   });
@@ -286,6 +291,16 @@ export function SellDetailsModal({
                       {sourceLabel(s.sourceChannel, s.sourcePage)}
                     </span>
                   </p>
+                  {s.websiteOrderNo && (
+                    <p>
+                      <span className="font-semibold text-[var(--dim)]">
+                        Website order:
+                      </span>{" "}
+                      <span className="font-semibold">
+                        {s.websiteOrderNo}
+                      </span>
+                    </p>
+                  )}
                   <p>
                     <span className="font-semibold text-[var(--dim)]">
                       ACN:
@@ -311,9 +326,10 @@ export function SellDetailsModal({
                         status={s.shippingStatus}
                         onClick={() =>
                           shipMut.mutate(
-                            s.shippingStatus === "delivered"
-                              ? "ordered"
-                              : "delivered",
+                            nextShippingStatus(
+                              s.shippingStatus,
+                              s.sourceChannel,
+                            ),
                           )
                         }
                         ariaLabel={`Shipping status ပြောင်းမယ် (အခု ${s.shippingStatus})`}

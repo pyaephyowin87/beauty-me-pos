@@ -458,7 +458,7 @@ export function ProductsScreen({
   onEditProductHandled?: () => void;
 }) {
   const queryClient = useQueryClient();
-  const { can, viewerAuth } = useAuth();
+  const { can, viewerAuth, isAdmin } = useAuth();
   // Permission split (Pyae, 2026-12-11): photo-only staff
   // (products.photo) get this list read-only + a 📷 button per
   // product — no edit form, no create, no Excel import, no price
@@ -469,7 +469,17 @@ export function ProductsScreen({
   const canEdit = can("products.edit");
   const canPhoto = can("products.photo");
   const canPriceUpdate = can("products.price_update");
-  const catalog = useQuery({ queryKey: ["catalog"], queryFn: () => api.getCatalog({}) });
+  // Cost column (Pyae, 2026-12-11 — Admin could not see ဝယ်ဈေး
+  // here at all): the catalog request carries viewerAuth so the
+  // server can fill lastCost for an Admin login; every other login
+  // gets null costs. The query key splits admin/staff (like the
+  // Stock screen) so a cached Admin catalog can never be served to
+  // a staff login on the same device after logout/login.
+  const catalog = useQuery({
+    queryKey: ["catalog", isAdmin ? "admin" : "staff"],
+    queryFn: () => api.getCatalog({ viewerAuth }),
+  });
+  const showCost = isAdmin && (catalog.data?.canViewCost ?? false);
   const [search, setSearch] = useState("");
   // List filters (Pyae, 2026-12-10): Brand + Category + Stock
   // ရှိတယ်/ကုန်ပြီ dropdowns above the table, combined with search.
@@ -1111,6 +1121,11 @@ export function ProductsScreen({
           total stock (view-only; per-location detail lives in Stock),
           nearest expiry (Pyae, 2026-12-11 — same badge cell as Stock,
           right after Total Stock, so expiry is glanceable here too).
+          Admin logins also get a ဝယ်ဈေး (နောက်ဆုံး) column after
+          Wholesale Price (Pyae, 2026-12-11 — Admin could not see
+          cost here at all): the latest batch's cost, server-filled
+          only for Admin, so the column simply does not exist for
+          Manager / Cashier / photo-only logins (export included).
           The edit form and option editing are unchanged; only the
           list became a table. Phone: horizontal scroll. */}
       {catalog.isPending && <p className="py-10 text-center text-[var(--dim)]">ဖွင့်နေပါတယ်…</p>}
@@ -1141,6 +1156,7 @@ export function ProductsScreen({
                 "Category",
                 "Retail Price",
                 "Wholesale Price",
+                ...(showCost ? ["Purchase Price (Last Cost)"] : []),
                 "Total Stock",
                 "Expiry",
                 "Active",
@@ -1155,6 +1171,7 @@ export function ProductsScreen({
                   p.category,
                   o.price,
                   o.wholesalePrice,
+                  ...(showCost ? [o.lastCost ?? ""] : []),
                   o.stock,
                   o.nextExpiry ? fmtDate(o.nextExpiry) : "",
                   p.active ? "Yes" : "No",
@@ -1163,7 +1180,7 @@ export function ProductsScreen({
             }}
           />
           )}
-          <DataTable ariaLabel="Products" minWidth={1100}>
+          <DataTable ariaLabel="Products" minWidth={showCost ? 1240 : 1100}>
             <thead>
               <tr>
                 <Th>Action</Th>
@@ -1173,6 +1190,7 @@ export function ProductsScreen({
                 <Th>Category</Th>
                 <Th numeric>Retail Price</Th>
                 <Th numeric>Wholesale Price</Th>
+                {showCost && <Th numeric>ဝယ်ဈေး (နောက်ဆုံး)</Th>}
                 <Th numeric>Total Stock</Th>
                 <Th>Expiry</Th>
               </tr>
@@ -1254,6 +1272,9 @@ export function ProductsScreen({
                     <Td className="whitespace-nowrap">{p.category || "—"}</Td>
                     <Td numeric className="font-semibold">{ks(o.price)}</Td>
                     <Td numeric>{o.wholesalePrice > 0 ? ks(o.wholesalePrice) : "—"}</Td>
+                    {showCost && (
+                      <Td numeric>{o.lastCost !== null ? ks(o.lastCost) : "—"}</Td>
+                    )}
                     <Td numeric className="font-semibold">{num(o.stock)} ခု</Td>
                     <ExpiryCell expiryDate={o.nextExpiry} />
                   </tr>

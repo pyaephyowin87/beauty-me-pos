@@ -1677,9 +1677,10 @@ export function StockScreen({
   // Group the per-location stock groups into ONE row per product option:
   // total + per-location quantities on the row, batches grouped by
   // location for the expanded detail. SKU / selling price / photo come
-  // from the catalog (the stock report carries none of them); NO purchase
-  // price is computed for the row — batch cost shows only inside the
-  // expanded batch detail, because it differs per batch.
+  // from the catalog (the stock report carries none of them). The row's
+  // ဝယ်ဈေး cell (Admin only, rowCostLabel below) is derived from these
+  // batches' costs — a range when batches differ — with the exact
+  // per-batch costs inside the expanded batch detail.
   const stockRows = useMemo<ProductStockRow[]>(() => {
     const flatByOption = new Map(flat.map((f) => [f.option.id, f]));
     const byOption = new Map<number, ProductStockRow>();
@@ -1814,6 +1815,30 @@ export function StockScreen({
         ? stock.data.stockValue
         : (stock.data.stockValueByLocation[loc] ?? 0);
     return v === null ? "🔒 Admin view မှာပဲ ပြပါတယ်" : ks(v);
+  };
+
+  // Row-level ဝယ်ဈေး (Pyae, 2026-12-11 — Admin could not see cost
+  // on the Stock list without expanding every row): the column
+  // exists only when the server sent costs (canViewCost = verified
+  // Admin login; staff batches carry costPrice null). Batch costs
+  // differ, so the cell is the live batches' cost — one figure
+  // when they agree, a min–max range when they differ, "—" with
+  // no live batch. Scope follows the location tab, like the
+  // expiry filter; exact per-batch costs stay in the expanded
+  // batch detail below.
+  const showCost = stock.data?.canViewCost ?? false;
+  const rowCostLabel = (r: ProductStockRow): string => {
+    const batches =
+      locFilter === "all"
+        ? r.byLoc.flatMap((g) => g.batches)
+        : (r.byLoc.find((g) => g.location === locFilter)?.batches ?? []);
+    const costs = batches
+      .map((b) => b.costPrice)
+      .filter((c): c is number => c !== null);
+    if (costs.length === 0) return "—";
+    const lo = Math.min(...costs);
+    const hi = Math.max(...costs);
+    return lo === hi ? ks(lo) : `${num(lo)}–${num(hi)} Ks`;
   };
 
   return (
@@ -1992,8 +2017,11 @@ export function StockScreen({
           used to be the LAST column, so on a phone staff had to
           scroll sideways past every location to see it); batch
           detail (with batch cost) and movement history expand under
-          the row. No purchase price on the row itself — cost
-          differs per batch. */}
+          the row. Admin logins also get a ဝယ်ဈေး column after
+          Selling Price (Pyae, 2026-12-11 — Admin could not see cost
+          on this list): live-batch cost, a min–max range when
+          batches differ; the column does not exist for staff
+          logins (server sends them null batch costs). */}
       {stock.isPending && <p className="py-10 text-center text-[var(--dim)]">ဖွင့်နေပါတယ်…</p>}
       {stock.data && stockRows.length === 0 && (
         <p className="py-10 text-center text-[var(--dim)]">
@@ -2015,6 +2043,7 @@ export function StockScreen({
                 "Option",
                 "SKU",
                 "Selling Price",
+                ...(showCost ? ["Purchase Price"] : []),
                 "Total Stock",
                 "Expiry",
                 ...stockLocCodes.map((loc) => locLabel(loc)),
@@ -2024,19 +2053,21 @@ export function StockScreen({
                 r.optionName,
                 r.sku,
                 r.price,
+                ...(showCost ? [rowCostLabel(r)] : []),
                 r.total,
                 r.nearestExpiry ? fmtDate(r.nearestExpiry) : "",
                 ...stockLocCodes.map((loc) => r.perLoc[loc] ?? 0),
               ]),
             }}
           />
-          <DataTable ariaLabel="Stock" minWidth={920}>
+          <DataTable ariaLabel="Stock" minWidth={showCost ? 1040 : 920}>
             <thead>
               <tr>
                 <Th>Action</Th>
                 <Th>Product</Th>
                 <Th>SKU</Th>
                 <Th numeric>Selling Price</Th>
+                {showCost && <Th numeric>ဝယ်ဈေး</Th>}
                 <Th numeric>Total Stock</Th>
                 <Th>Expiry</Th>
                 {stockLocCodes.map((loc) => (
@@ -2108,6 +2139,11 @@ export function StockScreen({
                       </Td>
                       <Td className="whitespace-nowrap tabular-nums">{r.sku || "—"}</Td>
                       <Td numeric>{ks(r.price)}</Td>
+                      {showCost && (
+                        <Td numeric className="whitespace-nowrap">
+                          {rowCostLabel(r)}
+                        </Td>
+                      )}
                       <Td
                         numeric
                         className={`text-base font-bold ${
@@ -2133,7 +2169,7 @@ export function StockScreen({
                     </tr>
                     {expanded && (
                       <tr>
-                        <Td colSpan={6 + stockLocCodes.length}>
+                        <Td colSpan={(showCost ? 7 : 6) + stockLocCodes.length}>
             {expanded?.mode === "batches" && (
               <div className="mt-2 space-y-2.5">
                 {r.byLoc.length === 0 && (

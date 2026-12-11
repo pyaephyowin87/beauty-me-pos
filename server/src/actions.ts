@@ -76,6 +76,16 @@ const optionOut = z.object({
   // fields above stay for the built-ins.
   stockByLocation: z.record(z.string(), z.number()),
   nextExpiry: z.string().nullable(),
+  // Latest batch cost (ဝယ်ဈေး — the most recently received batch's
+  // costPrice), Admin-view only (Pyae, 2026-12-11: "Admin ကလေ
+  // products ရော stock ရောမှာ ဝယ်ဈေး ကြည့်မရဝူး" — the Products
+  // list carried no cost at all, so even Admin saw none there).
+  // null for every non-Admin login (the real number never leaves
+  // the server) and null when the option has never had a batch.
+  // Batch costs differ per batch, so this is labelled "နောက်ဆုံး"
+  // (latest) in the UI; exact per-batch costs stay in the Stock
+  // batch detail / Purchase list.
+  lastCost: z.number().nullable(),
 });
 
 const productOut = z.object({
@@ -94,7 +104,12 @@ const productOut = z.object({
 
 type ProductOut = z.infer<typeof productOut>;
 
-async function loadCatalog(ctx: Ctx): Promise<ProductOut[]> {
+/** Catalog with live stock. `canViewCost` is true ONLY when the
+ * caller verified an Admin login (getCatalog does; every internal
+ * caller leaves it false) — only then is each option's lastCost
+ * filled in, otherwise it stays null so cost never rides along in
+ * a staff-facing payload. */
+async function loadCatalog(ctx: Ctx, canViewCost = false): Promise<ProductOut[]> {
   const db = ctx.db<typeof schema>();
   const prods = await db
     .select()
@@ -116,6 +131,22 @@ async function loadCatalog(ctx: Ctx): Promise<ProductOut[]> {
     const m = byOption.get(r.optionId) ?? new Map<StockLocationT, LocStock>();
     m.set(r.location, { stock: r.stock, nextExpiry: r.nextExpiry });
     byOption.set(r.optionId, m);
+  }
+  // Latest batch cost per option (Admin view only — skipped
+  // entirely otherwise): batches in received order, last one wins.
+  // qtyIn > 0 keeps empty placeholder rows out; a sold-out option
+  // still shows what it last cost.
+  const lastCostByOption = new Map<number, number>();
+  if (canViewCost) {
+    const costRows = await db
+      .select({
+        optionId: schema.batches.optionId,
+        costPrice: schema.batches.costPrice,
+      })
+      .from(schema.batches)
+      .where(sql`${schema.batches.qtyIn} > 0`)
+      .orderBy(asc(schema.batches.receivedAt), asc(schema.batches.id));
+    for (const r of costRows) lastCostByOption.set(r.optionId, r.costPrice);
   }
   // Resolve each product photo's blob URL once per catalog load.
   const imageUrls = new Map<number, string | null>();
@@ -166,6 +197,7 @@ async function loadCatalog(ctx: Ctx): Promise<ProductOut[]> {
           stockWarehouse: warehouse.stock,
           stockByLocation,
           nextExpiry: expiries[0] ?? null,
+          lastCost: canViewCost ? (lastCostByOption.get(o.id) ?? null) : null,
         };
       });
     return {
@@ -5192,11 +5224,15 @@ export const Actions = {
 
   getCatalog: defineAction({
     description:
-      "Lists all products with their options (variations), retail + wholesale selling prices, and live stock totals split by location (retail / wholesale / warehouse).",
-    request: z.object({}),
-    response: z.object({ products: z.array(productOut) }),
-    async handler(ctx) {
-      return { products: await loadCatalog(ctx) };
+      "Lists all products with their options (variations), retail + wholesale selling prices, and live stock totals split by location (retail / wholesale / warehouse). Each option's lastCost (ဝယ်ဈေး — the most recently received batch's cost) is Admin-view only: filled in (with canViewCost true) only when viewerAuth verifies as an Admin-role login, null for every other login — Manager, Cashier and products.photo-only staff never receive a cost figure here. Callers that omit viewerAuth (Sell / Purchase / Stock pickers) always get null costs.",
+    request: z.object({ viewerAuth }),
+    response: z.object({
+      canViewCost: z.boolean(),
+      products: z.array(productOut),
+    }),
+    async handler(ctx, args) {
+      const canViewCost = await viewerIsAdmin(ctx, args.viewerAuth);
+      return { canViewCost, products: await loadCatalog(ctx, canViewCost) };
     },
   }),
 

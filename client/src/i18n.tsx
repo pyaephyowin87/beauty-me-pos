@@ -171,6 +171,8 @@ const STRINGS: Record<string, Entry> = {
   "reports.searchAria": { my: "Profit breakdown ထဲမှာ ရှာရန်", en: "Search in the profit breakdown" },
   "reports.clearSearch": { my: "ရှာထားတာ ရှင်းမယ်", en: "Clear search" },
   "reports.profitTabsAria": { my: "အမြတ် ခွဲကြည့်ရန်", en: "Profit breakdown" },
+  "reports.expiry90": { my: "ရက် ၉၀ အတွင်း", en: "Within 90 days" },
+  "reports.expiryViewAria": { my: "Expiry ကြည့်ပုံ ရွေးရန်", en: "Choose expiry view" },
   "ptab.products": { my: "ပစ္စည်း (Products)", en: "Products" },
   "ptab.categories": { my: "အမျိုးအစား (Categories)", en: "Categories" },
   "ptab.brands": { my: "Brand", en: "Brands" },

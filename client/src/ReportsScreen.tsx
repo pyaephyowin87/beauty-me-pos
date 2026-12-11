@@ -796,6 +796,10 @@ export function ReportsScreen() {
   const [range, setRange] = useState<DateRange>(() => presetRangeMs("today"));
   const [locFilter, setLocFilter] = useState<"all" | SaleLocation>("all");
   const [selectedId, setSelectedId] = useState<ReportId>("pnl");
+  // Stock Expiry view (Pyae, 2026-12-11): the 90-day view stays the
+  // default; "အားလုံး" (All) shows every live batch that has an
+  // expiry date, soonest first.
+  const [expiryView, setExpiryView] = useState<"90" | "all">("90");
   // Only the reports this login's role may view (per-report Roles
   // checkboxes). If the selected one is not allowed (e.g. Manager
   // lands here with Profit & Loss preselected), fall back to the
@@ -888,13 +892,17 @@ export function ReportsScreen() {
   const h = hub.data;
   const s = stock.data;
 
-  // Stock Expiry rows: every live batch expiring within 90 days (or
-  // already expired), soonest first — derived from the stock report.
-  const expiryRows = s
+  // Stock Expiry rows — derived from the stock report (which already
+  // carries every live batch). "အားလုံး" (All): every live batch WITH
+  // an expiry date, soonest first (low to high). Default 90-day view:
+  // only batches expiring within 90 days or already expired. Batches
+  // with no expiry date can't be sorted by date, so they stay out of
+  // both lists — their count shows as a note instead.
+  const expiryAllRows = s
     ? s.groups
         .flatMap((g) =>
           g.batches
-            .filter((b) => b.daysToExpiry !== null && b.daysToExpiry <= 90)
+            .filter((b) => b.daysToExpiry !== null)
             .map((b) => ({
               key: `${g.optionId}-${g.location}-${b.id}`,
               name: g.optionName ? `${g.productName} (${g.optionName})` : g.productName,
@@ -906,6 +914,16 @@ export function ReportsScreen() {
         )
         .sort((a, b) => a.daysToExpiry - b.daysToExpiry)
     : [];
+  const expiryRows =
+    expiryView === "all"
+      ? expiryAllRows
+      : expiryAllRows.filter((b) => b.daysToExpiry <= 90);
+  const noExpiryBatchCount = s
+    ? s.groups.reduce(
+        (n, g) => n + g.batches.filter((b) => b.daysToExpiry === null).length,
+        0,
+      )
+    : 0;
 
   const adjDocs = adjustments.data?.adjustments ?? [];
   const adjNetChange = adjDocs.reduce((sum, a) => sum + a.totalChange, 0);
@@ -1260,8 +1278,49 @@ export function ReportsScreen() {
                   <span className="font-bold text-[var(--warn)]">{num(s.expiringSoonCount)} ခု</span>
                 </p>
               </Panel>
+              {/* 90-day view (default) / အားလုံး — every dated live
+                  batch, soonest first (Pyae, 2026-12-11). */}
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <div
+                  className="flex rounded-lg bg-[var(--surface-alt)] p-0.5"
+                  role="group"
+                  aria-label={t("reports.expiryViewAria")}
+                >
+                  {(
+                    [
+                      ["90", t("reports.expiry90")],
+                      ["all", t("common.all")],
+                    ] as ["90" | "all", string][]
+                  ).map(([v, label]) => (
+                    <button
+                      key={v}
+                      type="button"
+                      onClick={() => setExpiryView(v)}
+                      aria-pressed={expiryView === v}
+                      className={`rounded-md px-3.5 py-1.5 text-sm font-semibold ${expiryView === v ? "bg-[var(--surface)] text-[var(--text)]" : "text-[var(--dim)]"}`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {noExpiryBatchCount > 0 && (
+                <p className="mt-2 text-[13px] font-semibold text-[var(--warn)]">
+                  {lang === "en"
+                    ? `⚠ ${num(noExpiryBatchCount)} batches have no expiry date — they can't be sorted by date, so they are not in this list`
+                    : `⚠ Expiry date မရှိတဲ့ batch ${num(noExpiryBatchCount)} ခု ရှိပါတယ် — date နဲ့ စီလို့ မရလို့ ဒီစာရင်းထဲ မပါပါ`}
+                </p>
+              )}
               {expiryRows.length === 0 ? (
-                <EmptyNote text="ရက် ၉၀ အတွင်း သက်တမ်းကုန်မယ့် batch မရှိပါ" />
+                <EmptyNote
+                  text={
+                    expiryView === "all"
+                      ? lang === "en"
+                        ? "No batches with an expiry date"
+                        : "Expiry date ရှိတဲ့ batch မရှိပါ"
+                      : "ရက် ၉၀ အတွင်း သက်တမ်းကုန်မယ့် batch မရှိပါ"
+                  }
+                />
               ) : (
                 (() => {
                   const rows = expiryRows.filter((b) =>
@@ -1308,7 +1367,9 @@ export function ReportsScreen() {
                                   className={`rounded-md px-2 py-1 text-xs font-bold ${
                                     b.daysToExpiry < 0
                                       ? "bg-[var(--danger-bg)] text-[var(--danger)]"
-                                      : "bg-[var(--warn-bg)] text-[var(--warn)]"
+                                      : b.daysToExpiry <= 90
+                                        ? "bg-[var(--warn-bg)] text-[var(--warn)]"
+                                        : "bg-[var(--surface-alt)] text-[var(--dim)]"
                                   }`}
                                 >
                                   {b.daysToExpiry < 0

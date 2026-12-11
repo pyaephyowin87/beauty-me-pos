@@ -33,9 +33,13 @@ resolveShippingDetails,
 import { SourceFields, type SourceChannel } from "./SourceFields";
 
 const FIELDS = actionFields<typeof Actions>();
-// Payment choices come from the Settings → Payment Methods registry
-// (visible methods) plus "credit" (အကြွေး), which is never a registry
-// entry.
+// Due-first selling (Pyae, 2026-12-12): the Sell screen records NO
+// money received — every voucher (Retail + Wholesale) opens Due, and
+// only Account records money in afterwards via Add Payment on the
+// voucher (sell.payment). Staff DO pick "Payment by" (the method the
+// customer pays / will pay by — registry buttons + Credit); it is
+// stored on the voucher and printed, but there is no ပေးငွေ amount
+// field and no ပြန်အမ်း, and picking a method never makes it Paid.
 
 type DiscType = "fixed" | "percent";
 
@@ -141,7 +145,13 @@ export function SellScreen() {
   // Account / Stock Keeper logins cannot sell): the checkout button
   // disables with a note, and completeSale enforces the same gate.
   const canSell = can("sell.add");
-  const { saleLocs, label: locLabel, shippingMethods, messengerPages, visiblePaymentMethods, paymentLabel } = useLocations();
+  const {
+    saleLocs,
+    label: locLabel,
+    shippingMethods,
+    messengerPages,
+    visiblePaymentMethods,
+  } = useLocations();
   const catalog = useQuery({ queryKey: ["catalog"], queryFn: () => api.getCatalog({}) });
   const [location, setLocation] = useState<SaleLocation>(() => loadSaleLocation());
   const [brand, setBrand] = useState<string>("all");
@@ -215,21 +225,24 @@ export function SellScreen() {
   // the Page in a note; the bot fills the same fields when connected.
   const [sourceChannel, setSourceChannel] = useState<SourceChannel>("counter");
   const [sourcePage, setSourcePage] = useState("");
+  // "Payment by" (Pyae, 2026-12-12): which method the customer pays /
+  // will pay by. Defaults to the first visible registry method (Cash);
+  // "credit" = အကြွေး. Label only — the voucher still opens Due.
+  const [paymentBy, setPaymentBy] = useState<string>(
+    () => visiblePaymentMethods[0]?.code ?? "cash",
+  );
+  // If Settings hid/removed the picked method, fall back to the first
+  // visible one instead of selling with a vanished method.
+  useEffect(() => {
+    if (
+      paymentBy !== "credit" &&
+      !visiblePaymentMethods.some((m) => m.code === paymentBy)
+    )
+      setPaymentBy(visiblePaymentMethods[0]?.code ?? "credit");
+  }, [visiblePaymentMethods, paymentBy]);
   const shippingDetails = resolveShippingDetails(shippingChoice, shippingOther);
   const shippingFeeMmk =
     isCollection(shippingDetails) || shippingFee === "" ? 0 : shippingFee;
-  const [payment, setPayment] = useState<string>("cash");
-  // If Settings hid the chosen method, fall back to the first visible
-  // one instead of selling with a vanished value ("credit" stays).
-  useEffect(() => {
-    if (
-      payment !== "credit" &&
-      visiblePaymentMethods.length > 0 &&
-      !visiblePaymentMethods.some((m) => m.code === payment)
-    )
-      setPayment(visiblePaymentMethods[0]?.code ?? "cash");
-  }, [visiblePaymentMethods, payment]);
-  const [amountPaid, setAmountPaid] = useState<number | "">("");
   const [error, setError] = useState("");
   const [receiptSaleId, setReceiptSaleId] = useState<number | null>(null);
   // Desktop counter flow (Pyae, 2026-12-09): the product search box is
@@ -337,7 +350,7 @@ export function SellScreen() {
     setShippingFee("");
     setSourceChannel("counter");
     setSourcePage("");
-    setAmountPaid("");
+    setPaymentBy(visiblePaymentMethods[0]?.code ?? "cash");
     setError("");
     setEditLineId(null);
     setVoucherPopupOpen(false);
@@ -365,8 +378,6 @@ export function SellScreen() {
   const subtotal = gross - lineDiscountTotal;
   const voucherDiscount = discToMmk(subtotal, voucherDiscType, voucherDiscValue);
   const total = Math.max(0, subtotal - voucherDiscount);
-  const paid = payment === "credit" ? total : amountPaid === "" ? 0 : amountPaid;
-  const change = payment === "credit" ? 0 : Math.max(0, paid - total);
   const cartQty = cart.reduce((s, l) => s + l.qty, 0);
 
   const editLine = editLineId !== null ? cart.find((l) => l.optionId === editLineId) : undefined;
@@ -569,8 +580,10 @@ export function SellScreen() {
         shippingFee: shippingFeeMmk,
         sourceChannel: sourceChannel === "" ? "counter" : sourceChannel,
         sourcePage: sourceChannel === "messenger" ? sourcePage : "",
-        paymentMethod: payment,
-        amountPaid: payment === "credit" ? 0 : paid,
+        // "Payment by" method only — no amount is sent; the server
+        // refuses a paid amount at sell time and the voucher opens
+        // Due whatever method was picked.
+        paymentMethod: paymentBy,
         // Sales Person: the logged-in staff name (the server also
         // re-verifies it from viewerAuth and stamps that name).
         createdBy: session?.user.name ?? "",
@@ -588,8 +601,8 @@ export function SellScreen() {
       setShippingFee("");
       setSourceChannel("counter");
       setSourcePage("");
-      setAmountPaid("");
-      setCustomerText("");
+      setPaymentBy(visiblePaymentMethods[0]?.code ?? "cash");
+        setCustomerText("");
       setPickedCustomer(null);
       setError("");
       setReceiptSaleId(res.saleId);
@@ -617,10 +630,6 @@ export function SellScreen() {
     }
     if (sourceChannel === "messenger" && !sourcePage) {
       setError("Source — Messenger ရွေးထားရင် Page ရွေးပေးပါ");
-      return;
-    }
-    if (payment !== "credit" && paid < total) {
-      setError(`ပေးငွေ မလုံလောက်ပါ — ${ks(total)} လိုပါတယ်`);
       return;
     }
     setError("");
@@ -901,72 +910,43 @@ export function SellScreen() {
             </label>
           </div>
 
-          <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="ငွေပေးချေနည်း">
-            {[...visiblePaymentMethods.map((m) => m.code), "credit"].map((p) => (
-              <button
-                key={p}
-                type="button"
-                onClick={() => setPayment(p)}
-                aria-pressed={payment === p}
-                className={`rounded-md border px-1 py-1.5 text-[13px] font-semibold ${
-                  payment === p
-                    ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]"
-                    : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
-                }`}
-              >
-                {paymentLabel(p)}
-              </button>
-            ))}
-          </div>
-
-          {payment !== "credit" && (
-            <div>
-              <div className="flex items-center gap-2">
-                <label htmlFor="amount-paid" className="text-sm font-semibold text-[var(--text)]">
-                  ပေးငွေ
-                </label>
-                <input
-                  {...FIELDS.completeSale.amountPaid}
-                  id="amount-paid"
-                  type="number"
-                  inputMode="numeric"
-                  value={amountPaid}
-                  placeholder={String(total)}
-                  onChange={(e) =>
-                    setAmountPaid(e.target.value === "" ? "" : Number(e.target.value))
-                  }
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      checkout();
-                    }
-                  }}
-                  className="flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-right text-base font-bold tabular-nums text-[var(--text)]"
-                />
-                <span className="text-sm text-[var(--dim)]">
-                  ပြန်အမ်း{" "}
-                  <span className="font-bold tabular-nums text-[var(--ok)]">{ks(change)}</span>
-                </span>
-              </div>
-              <div className="mt-1.5 flex gap-1.5">
-                {[total, 50000, 100000, 200000].map((amt, i) => (
-                  <button
-                    key={amt + "-" + i}
-                    type="button"
-                    onClick={() => setAmountPaid(amt)}
-                    className="flex-1 rounded-md bg-[var(--surface-alt)] py-1 text-xs font-semibold tabular-nums text-[var(--text)]"
-                  >
-                    {i === 0 ? "အတိအကျ" : num(amt)}
-                  </button>
-                ))}
-              </div>
+          {/* "Payment by" (Pyae, 2026-12-12): staff pick the method
+              the customer pays / will pay by (registry + Credit).
+              No amount field, no change — the voucher always opens
+              Due; Account verifies the money in and records Add
+              Payment (which preselects this method). */}
+          <div>
+            <p className={labelCls}>Payment by</p>
+            <div
+              role="group"
+              aria-label="Payment by — ငွေပေးမယ့် နည်းလမ်း ရွေးရန်"
+              className="mt-1 grid grid-cols-3 gap-1.5"
+            >
+              {[
+                ...visiblePaymentMethods,
+                { code: "credit", label: "အကြွေး (Credit)", hidden: false },
+              ].map((m) => (
+                <button
+                  key={m.code}
+                  type="button"
+                  onClick={() => setPaymentBy(m.code)}
+                  aria-pressed={paymentBy === m.code}
+                  aria-label={`Payment by ${m.label}`}
+                  className={`rounded-md border px-2 py-2 text-sm font-semibold ${
+                    paymentBy === m.code
+                      ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]"
+                      : "border-[var(--border)] bg-[var(--bg)] text-[var(--text)]"
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
             </div>
-          )}
-          {payment === "credit" && (
-            <p className="rounded-md bg-[var(--warn-bg)] px-2.5 py-1.5 text-[13px] font-semibold text-[var(--warn)]">
-              အကြွေးရောင်းပါ — Customer ထည့်ထားမှ မှတ်တမ်းကျန်ပါမယ်
-            </p>
-          )}
+          </div>
+          <p className="rounded-md bg-[var(--warn-bg)] px-2.5 py-1.5 text-[13px] font-semibold text-[var(--warn)]">
+            Voucher က Due နဲ့ ဖွင့်ပါမယ် — Account က ငွေဝင်တာ စစ်ပြီးမှ Add
+            Payment မှတ်ရပါမယ်
+          </p>
 
           {error && (
             <p

@@ -43,6 +43,12 @@ tableActionCls,
 // + Custom Range, default Today) shared by every list in the POS; the
 // text search (invoice / customer name / phone) applies within the
 // chosen range, and location is picked beside it.
+// Under the list sits a summary bar that follows EVERY filter (date,
+// location, customer search, payment/shipping status, source) —
+// voucher count / total amount / Paid / Due over exactly the rows
+// shown (voided excluded) — for the daily shop-close retail Walk-In
+// cash handover (Pyae, 2026-12-12). It sticks to the bottom of the
+// list on phone and desktop.
 export function SalesScreen() {
   const queryClient = useQueryClient();
   const { saleLocs, label: locLabel, messengerPages } = useLocations();
@@ -151,9 +157,15 @@ export function SalesScreen() {
       return false;
     const q = saleQuery.trim().toLowerCase();
     if (!q) return true;
+    // "Walk-In" must be findable however staff type it — Walk-In /
+    // walk in / walkin (Pyae, 2026-12-12, the daily walk-in total):
+    // compare the customer name with spaces/hyphens stripped too.
+    const qNorm = q.replace(/[\s-]/g, "");
     return (
       s.voucherNo.toLowerCase().includes(q) ||
       s.customerName.toLowerCase().includes(q) ||
+      (qNorm !== "" &&
+        s.customerName.toLowerCase().replace(/[\s-]/g, "").includes(qNorm)) ||
       s.customerFacebookName.toLowerCase().includes(q) ||
       s.customerPhone.toLowerCase().includes(q) ||
       s.sellNote.toLowerCase().includes(q) ||
@@ -164,6 +176,22 @@ export function SalesScreen() {
       sourceLabel(s.sourceChannel, s.sourcePage).toLowerCase().includes(q)
     );
   });
+
+  // Filter-following summary (Pyae, 2026-12-12): over exactly the
+  // rows the current filters show. Voided vouchers never count
+  // (their money is not real); Paid is capped per voucher by the
+  // server already, so Paid + Due = total amount.
+  const summaryRows = sellRows.filter((s) => s.status === "completed");
+  const summary = {
+    vouchers: summaryRows.length,
+    amount: summaryRows.reduce((sum, s) => sum + s.total, 0),
+    paid: summaryRows.reduce((sum, s) => sum + s.paidAmount, 0),
+    due: summaryRows.reduce((sum, s) => sum + s.dueAmount, 0),
+    voided: sellRows.length - summaryRows.length,
+  };
+  // listSales loads at most 500 vouchers; at the cap the summary can
+  // only cover those, so say so instead of silently undercounting.
+  const summaryCapped = (sales.data?.sales.length ?? 0) >= 500;
 
   // Profit column only exists in the Admin view: the server returns
   // profit as null for staff logins, so the column (and its export
@@ -586,6 +614,59 @@ export function SalesScreen() {
               </tbody>
             </DataTable>
           </>
+        )}
+        {/* Filter-following summary (Pyae, 2026-12-12) — sticks to
+            the bottom of the list (above the phone nav bar) so the
+            daily Walk-In total stays in sight while scrolling, on
+            phone and desktop alike. Shows even at 0 rows, so a
+            filter that matches nothing reads as 0, not as missing. */}
+        {sales.data && (
+          <div
+            aria-label={t("sales.summary")}
+            className="sticky bottom-20 z-30 mt-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 shadow-lg lg:bottom-4"
+          >
+            <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1">
+              <span className="text-sm font-extrabold text-[var(--text)]">
+                {t("sales.summary")}
+              </span>
+              <span className="text-sm tabular-nums text-[var(--dim)]">
+                {t("sales.summaryVouchers")}{" "}
+                <span className="text-base font-extrabold text-[var(--text)]">
+                  {num(summary.vouchers)}
+                  {lang === "en" ? "" : " စောင်"}
+                </span>
+              </span>
+              <span className="text-sm tabular-nums text-[var(--dim)]">
+                {t("sales.summaryAmount")}{" "}
+                <span className="text-base font-extrabold text-[var(--text)]">
+                  {ks(summary.amount)}
+                </span>
+              </span>
+              <span className="text-sm tabular-nums text-[var(--dim)]">
+                Paid{" "}
+                <span className="text-base font-extrabold text-[var(--ok)]">
+                  {ks(summary.paid)}
+                </span>
+              </span>
+              <span className="text-sm tabular-nums text-[var(--dim)]">
+                Due{" "}
+                <span className="text-base font-extrabold text-[var(--warn)]">
+                  {ks(summary.due)}
+                </span>
+              </span>
+              {summary.voided > 0 && (
+                <span className="text-[13px] tabular-nums text-[var(--dim)]">
+                  ({t("sales.voided")} {num(summary.voided)}
+                  {lang === "en" ? "" : " စောင်"} — {t("sales.summaryVoided")})
+                </span>
+              )}
+            </div>
+            {summaryCapped && (
+              <p className="mt-1 text-[13px] font-semibold text-[var(--warn)]">
+                {t("sales.summaryCapped")}
+              </p>
+            )}
+          </div>
         )}
       </section>
 

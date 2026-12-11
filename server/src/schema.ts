@@ -731,9 +731,12 @@ export const sales = pgTable("sales", {
   total: integer("total").notNull().default(0),
   cogs: integer("cogs").notNull().default(0),
   profit: integer("profit").notNull().default(0),
-  // Payment method CODE from the Settings → Payment Methods registry
-  // (cash / kbzpay / cbpay / ayapay / bank + Admin-added), or
-  // "credit" for an အကြွေး voucher (never a registry entry).
+  // "Payment by" method CODE from the Settings → Payment Methods
+  // registry (cash / kbzpay / cbpay / ayapay / bank + Admin-added),
+  // or "credit" for an အကြွေး voucher (never a registry entry).
+  // Due-first (2026-12-12): this is the method the customer pays /
+  // will pay by, picked at sell time — it never means money is in;
+  // amountPaid stays 0 until Account records Add Payment.
   paymentMethod: text("payment_method").notNull().default("cash"),
   amountPaid: integer("amount_paid").notNull().default(0),
   changeGiven: integer("change_given").notNull().default(0),

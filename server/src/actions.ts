@@ -8957,7 +8957,7 @@ export const Actions = {
 
   completeSale: defineAction({
     description:
-      "Completes a sale from one location (retail or wholesale): deducts stock FIFO from batches in that location only (earliest-expiry batch first — or, when a line names batchId, from that expiry batch staff picked in the cart's Exp dropdown, with any remainder continuing to the next batches in expiry order), snapshots real batch costs, computes change, and returns the finished voucher. Every voucher carries a customer: a picked/typed customer is linked (reused by phone, else created), and when no customer is chosen the sale attaches to the ONE shared Walk-In customer record. The customer's Facebook name is snapshotted onto the voucher at sale time (customerFacebookName overrides the record's name for this voucher and fills the record when it is blank; Walk-In vouchers carry none), so staff can find Messenger customers from the voucher even if the record changes later. Optional sellNote / staffNote are stored on the voucher. Shipping Details (which deli / collection — COLLECTION by default, ROYAL / KKL / SAFE / AWAY / DEF / Other free text) and the delivery fee (ပို့ခ) are stored on the voucher; the fee is NEVER part of the total / due / profit — it is shown separately and paid on delivery, and COLLECTION always carries fee 0. Source records where the order came from: sourceChannel counter (default) / website / messenger, with sourcePage naming the Page for Messenger orders (required then, cleared otherwise; the Page list is Settings-editable) — the same fields the website / Messenger bot will fill automatically when connected. Discounts carry how they were entered — discountType/discountValue for the voucher and lineDiscountType/lineDiscountValue per line ('percent' + entered %, or 'fixed' + Ks) — stored as display metadata only (the Ks amounts stay the money truth) so a % discount prints with its % and a fixed one without. The voucher's Sales Person is stamped automatically from the verified login name in viewerAuth (never a device-remembered name) and prints as 'Sales Person: <name>' on both the Retail thermal and Wholesale A5 vouchers; vouchers cut before this carry no name and stay blank. The returned profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login. Permission-gated (Pyae, 2026-12-09 — the Account role must not sell): the login in viewerAuth must hold the sell.add permission (the Admin role always does; setup mode open).",
+      "Completes a sale from one location (retail or wholesale): deducts stock FIFO from batches in that location only (earliest-expiry batch first — or, when a line names batchId, from that expiry batch staff picked in the cart's Exp dropdown, with any remainder continuing to the next batches in expiry order), snapshots real batch costs, and returns the finished voucher. Due-first selling (Pyae, 2026-12-12): EVERY voucher from this action (Retail and Wholesale alike) opens Due with nothing paid — the seller never records money received; Account verifies the money in and records it afterwards with Add Payment (addSalePayment, sell.payment). paymentMethod is the 'Payment by' method staff picked on the Sell screen (a Settings → Payment Methods registry code, or 'credit' for အကြွေး) — it is stored on the voucher and shown in Sell Details / on the printed voucher next to the Due status, and Add Payment preselects it, but it NEVER makes the voucher Paid: amountPaid is always stored 0 and any amountPaid > 0 sent here is REFUSED (the sale does not go through). Website-order confirmation is separate and unchanged (screenshot = Paid, COD = Due). Every voucher carries a customer: a picked/typed customer is linked (reused by phone, else created), and when no customer is chosen the sale attaches to the ONE shared Walk-In customer record. The customer's Facebook name is snapshotted onto the voucher at sale time (customerFacebookName overrides the record's name for this voucher and fills the record when it is blank; Walk-In vouchers carry none), so staff can find Messenger customers from the voucher even if the record changes later. Optional sellNote / staffNote are stored on the voucher. Shipping Details (which deli / collection — COLLECTION by default, ROYAL / KKL / SAFE / AWAY / DEF / Other free text) and the delivery fee (ပို့ခ) are stored on the voucher; the fee is NEVER part of the total / due / profit — it is shown separately and paid on delivery, and COLLECTION always carries fee 0. Source records where the order came from: sourceChannel counter (default) / website / messenger, with sourcePage naming the Page for Messenger orders (required then, cleared otherwise; the Page list is Settings-editable) — the same fields the website / Messenger bot will fill automatically when connected. Discounts carry how they were entered — discountType/discountValue for the voucher and lineDiscountType/lineDiscountValue per line ('percent' + entered %, or 'fixed' + Ks) — stored as display metadata only (the Ks amounts stay the money truth) so a % discount prints with its % and a fixed one without. The voucher's Sales Person is stamped automatically from the verified login name in viewerAuth (never a device-remembered name) and prints as 'Sales Person: <name>' on both the Retail thermal and Wholesale A5 vouchers; vouchers cut before this carry no name and stay blank. The returned profit is Admin-view only: null unless viewerAuth verifies as an Admin-role login. Permission-gated (Pyae, 2026-12-09 — the Account role must not sell): the login in viewerAuth must hold the sell.add permission (the Admin role always does; setup mode open).",
     privileged: [
       websiteSyncContracts.pushWebsiteSync,
       websiteSyncContracts.pushWebsiteSyncProductCreate,
@@ -8997,8 +8997,15 @@ export const Actions = {
       // in discountValue, or "fixed" + Ks) — display metadata only.
       discountType,
       discountValue,
-      paymentMethod: paymentMethod, // registry code, or "credit" (အကြွေး)
-      amountPaid: z.number().int().min(0).max(1000000000),
+      // "Payment by" (Pyae, 2026-12-12): the method the customer
+      // pays / will pay by — a Payment Methods registry code, or
+      // "credit" (အကြွေး). Stored on the voucher for Sell Details /
+      // print / Add Payment preselect; it never pays the voucher.
+      paymentMethod: paymentMethod.default("credit"),
+      // Due-first: a paid amount at sell time is REFUSED in the
+      // handler (kept in the request so the refusal is explicit,
+      // not a silent schema strip).
+      amountPaid: z.number().int().min(0).max(1000000000).default(0),
       // Sell note + Staff note (both optional; `note` is the legacy
       // alias for the sell note, still accepted).
       sellNote: z.string().trim().max(500).default(""),
@@ -9036,6 +9043,16 @@ export const Actions = {
       // client-sent name, usually "".
       const salesPerson =
         (await verifiedLoginName(ctx, args.viewerAuth)) || args.createdBy;
+      // Due-first (Pyae, 2026-12-12): no money is recorded at sell
+      // time — an amountPaid > 0 is refused outright, before anything
+      // is written. The "Payment by" method IS stored (validated
+      // against the registry; "credit" is the Sell screen's own
+      // အကြွေး choice, never a registry entry), but the voucher
+      // still opens Due with amountPaid 0 whatever method was picked.
+      if (args.amountPaid > 0)
+        throw new Error(
+          "ရောင်းချိန်မှာ ငွေ ပမာဏ မှတ်လို့ မရပါ — voucher က Due နဲ့ ဖွင့်ပြီး Account က ငွေဝင်တာ စစ်ပြီးမှ Add Payment နဲ့ မှတ်ရပါမယ်",
+        );
       if (args.paymentMethod !== "credit")
         await requirePaymentMethod(ctx, args.paymentMethod);
       const db = ctx.db<typeof schema>();
@@ -9152,10 +9169,9 @@ export const Actions = {
         plans.push({ line, allocs, cogs });
       }
       const total = Math.max(0, subtotal - args.discount);
-      if (args.paymentMethod !== "credit" && args.amountPaid < total)
-        throw new Error("ပေးငွေ မလုံလောက်ပါ");
-      const changeGiven =
-        args.paymentMethod === "credit" ? 0 : args.amountPaid - total;
+      // Due-first: nothing is paid at sell time, so there is never
+      // change to give.
+      const changeGiven = 0;
       const profit = total - totalCogs;
 
       // Customer (Pyae, 2026-12-09): every voucher carries one. A picked
@@ -9263,8 +9279,9 @@ export const Actions = {
           total,
           cogs: totalCogs,
           profit,
+          // "Payment by" method as picked; Due-first, so 0 paid.
           paymentMethod: args.paymentMethod,
-          amountPaid: args.amountPaid,
+          amountPaid: 0,
           changeGiven,
           shippingStatus: "ordered",
           createdBy: salesPerson,
@@ -9322,15 +9339,15 @@ export const Actions = {
       }
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
-      // Activity log: the voucher's creation, with the payment status it
-      // starts in (credit sales start Due, counter-paid sales start Paid).
+      // Activity log: the voucher's creation — Due-first, so it
+      // always starts Due (a 0-total voucher is trivially Paid).
       await logSaleActivity(
         ctx,
         saleId,
         "added",
         salesPerson,
         null,
-        salePayStatus(total, args.amountPaid),
+        salePayStatus(total, 0),
       );
       // Website sync: Retail stock was deducted.
       if (args.location === "retail")
@@ -10408,8 +10425,9 @@ export const Actions = {
       }));
       if (activities.length === 0) {
         // Sold before the activity log existed: synthesize the creation
-        // entry from the sale itself (credit sales started Due, all
-        // others started Paid).
+        // entry from the sale itself — Due unless money was actually
+        // paid at sale time (a "Payment by" method alone, e.g. KPay,
+        // still opened Due).
         activities.push({
           id: 0,
           action: "added",
@@ -10418,7 +10436,7 @@ export const Actions = {
           requestedByName: "",
           editReason: "",
           statusFrom: null,
-          statusTo: s.paymentMethod === "credit" ? "due" : "paid",
+          statusTo: salePayStatus(s.total, Math.min(s.amountPaid, s.total)),
           createdAt: s.createdAt.toISOString(),
         });
       }

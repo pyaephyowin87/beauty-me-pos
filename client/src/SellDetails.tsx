@@ -273,6 +273,17 @@ export function SellDetailsModal({
                     </span>{" "}
                     <StatusChip status={s.paymentStatusDetail} />
                   </p>
+                  {/* "Payment by" (Pyae, 2026-12-12): the method picked
+                      at sell time, shown with the Due status — it does
+                      not mean the money is in. */}
+                  <p>
+                    <span className="font-semibold text-[var(--dim)]">
+                      Payment by:
+                    </span>{" "}
+                    <span className="font-semibold">
+                      {paymentLabel(s.paymentMethod)}
+                    </span>
+                  </p>
                   <p>
                     <span className="font-semibold text-[var(--dim)]">
                       Customer:
@@ -668,7 +679,14 @@ export function SellDetailsModal({
               form.mode === "add"
                 ? {
                     amount: s.dueAmount,
-                    method: visiblePaymentMethods[0]?.code ?? "cash",
+                    // Preselect the voucher's "Payment by" method
+                    // (Pyae, 2026-12-12) — Account can still change
+                    // it. Credit (အကြွေး) is not a payment method,
+                    // so those vouchers start on the first visible.
+                    method:
+                      s.paymentMethod !== "credit"
+                        ? s.paymentMethod
+                        : (visiblePaymentMethods[0]?.code ?? "cash"),
                     note: "",
                     paidAt: todayPaidAt(),
                   }
@@ -799,6 +817,13 @@ export function SellDetailsModal({
               <span>Total remaining</span>
               <span>{num(s.dueAmount)}</span>
             </div>
+            <div className="flex justify-between">
+              <span>Payment by</span>
+              <span className="font-semibold">
+                {paymentLabel(s.paymentMethod)}
+                {s.dueAmount > 0 ? " · Due" : ""}
+              </span>
+            </div>
             {s.shippingFee > 0 && (
               <div className="flex justify-between">
                 <span>Delivery fee (ပို့ခ — Total ထဲ မပါ)</span>
@@ -842,6 +867,11 @@ export function SellDetailsModal({
             </p>
           )}
           <VoucherInfoLines info={s} className="text-sm" />
+          <p className="text-sm">
+            <span className="font-semibold">Payment by:</span>{" "}
+            {paymentLabel(s.paymentMethod)}
+            {s.dueAmount > 0 ? " · Due" : ""}
+          </p>
           {s.dueAmount > 0 && (
             <p className="text-sm font-extrabold">
               Due (ကျန်ငွေ): {ks(s.dueAmount)}

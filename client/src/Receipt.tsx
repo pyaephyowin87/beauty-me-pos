@@ -256,14 +256,32 @@ function A5VoucherSheet({ sale: s }: { sale: SaleData }) {
               <span className="tabular-nums">{num(s.shippingFee)}</span>
             </div>
           )}
-          <div className="flex justify-between">
-            <span>{paymentLabel(s.paymentMethod)}</span>
-            <span className="tabular-nums">{num(s.amountPaid)}</span>
-          </div>
-          <div className="flex justify-between">
-            <span>Change</span>
-            <span className="tabular-nums">{num(s.changeGiven)}</span>
-          </div>
+          {/* "Payment by" (Pyae, 2026-12-12): method picked at sell
+              time, printed with the Due line below — money paid at
+              the counter (legacy / website-paid vouchers) still
+              shows its amount + change. */}
+          {s.amountPaid > 0 ? (
+            <>
+              <div className="flex justify-between">
+                <span>Payment by: {paymentLabel(s.paymentMethod)}</span>
+                <span className="tabular-nums">{num(s.amountPaid)}</span>
+              </div>
+              {s.changeGiven > 0 && (
+                <div className="flex justify-between">
+                  <span>Change</span>
+                  <span className="tabular-nums">{num(s.changeGiven)}</span>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="flex justify-between">
+              <span>Payment by</span>
+              <span className="font-semibold">
+                {paymentLabel(s.paymentMethod)}
+                {s.dueAmount > 0 ? " · Due" : ""}
+              </span>
+            </div>
+          )}
           {s.dueAmount > 0 && (
             <div className="flex justify-between text-base font-extrabold">
               <span>Due (ကျန်ငွေ)</span>
@@ -417,14 +435,29 @@ export function ReceiptView({ saleId }: { saleId: number }) {
             <span>{num(s.shippingFee)}</span>
           </div>
         )}
-        <div className="flex justify-between">
-          <span>{paymentLabel(s.paymentMethod)}</span>
-          <span>{num(s.amountPaid)}</span>
-        </div>
-        <div className="flex justify-between">
-          <span>Change</span>
-          <span>{num(s.changeGiven)}</span>
-        </div>
+        {/* "Payment by" — see the A5 sheet note above. */}
+        {s.amountPaid > 0 ? (
+          <>
+            <div className="flex justify-between">
+              <span>Payment by: {paymentLabel(s.paymentMethod)}</span>
+              <span>{num(s.amountPaid)}</span>
+            </div>
+            {s.changeGiven > 0 && (
+              <div className="flex justify-between">
+                <span>Change</span>
+                <span>{num(s.changeGiven)}</span>
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="flex justify-between">
+            <span>Payment by</span>
+            <span className="font-semibold">
+              {paymentLabel(s.paymentMethod)}
+              {s.dueAmount > 0 ? " · Due" : ""}
+            </span>
+          </div>
+        )}
         {s.dueAmount > 0 && (
           <div className="flex justify-between font-extrabold">
             <span>Due (ကျန်ငွေ)</span>

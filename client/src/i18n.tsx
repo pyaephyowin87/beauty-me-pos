@@ -133,8 +133,21 @@ const STRINGS: Record<string, Entry> = {
   // ----- Sales list -----
   "sales.title": { my: "အရောင်းစာရင်း", en: "Sales" },
   "sales.searchPlaceholder": {
-    my: "Invoice No / Customer / ACN / ဖုန်း / Sell note / Staff note ရှာပါ…",
-    en: "Search invoice no / customer / ACN / phone / notes…",
+    my: "Invoice No / Customer (Walk-In) / ACN / ဖုန်း / Sell note / Staff note ရှာပါ…",
+    en: "Search invoice no / customer (Walk-In) / ACN / phone / notes…",
+  },
+  // Filter-following summary under the list (Pyae, 2026-12-12): the
+  // daily shop-close walk-in cash handover count.
+  "sales.summary": { my: "စုစုပေါင်း (filter အတိုင်း)", en: "Summary (filtered)" },
+  "sales.summaryVouchers": { my: "ဘောင်ချာ", en: "Vouchers" },
+  "sales.summaryAmount": { my: "ကျသင့်ငွေ စုစုပေါင်း", en: "Total amount" },
+  "sales.summaryVoided": {
+    my: "Voided မပါဝင်ပါ",
+    en: "Voided not included",
+  },
+  "sales.summaryCapped": {
+    my: "စာရင်းက နောက်ဆုံး 500 စောင်ပဲ ပြထားတာမို့ အဲ့ထက် အဟောင်းတွေ summary မှာ မပါပါ — ရက်စွဲ ကျဉ်းပြီး စစ်ပါ",
+    en: "Only the latest 500 vouchers are loaded, so older ones are not in this summary — narrow the date range",
   },
   "sales.paymentAll": { my: "အားလုံး", en: "All" },
   "sales.shippingAll": { my: "Shipping အားလုံး", en: "All shipping" },

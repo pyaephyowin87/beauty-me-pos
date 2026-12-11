@@ -5291,7 +5291,7 @@ export const Actions = {
 
   rejectTransfer: defineAction({
     description:
-      "Rejects a Pending stock transfer (owner-approval gate, Pyae, 2026-12-09): the transfer STAYS Pending — no stock moves — so staff can edit it and resubmit, or delete it. The login in viewerAuth must hold the Admin role (managers do not count, no Roles toggle, no phone+PIN re-entry — the logged-in Admin account is the identity check, re-verified server-side). Stamps rejected_by / rejected_at / reject_reason on the header (an optional reason staff can read) and writes the decision to the approval log, where it remains even after the transfer is edited and resubmitted. Applies to all transfers, MLM included.",
+      "Rejects a Pending stock transfer (owner-approval gate, Pyae, 2026-12-09): the transfer STAYS Pending — no stock moves — so staff can edit it and resubmit (deleting it is Admin-only). The login in viewerAuth must hold the Admin role (managers do not count, no Roles toggle, no phone+PIN re-entry — the logged-in Admin account is the identity check, re-verified server-side). Stamps rejected_by / rejected_at / reject_reason on the header (an optional reason staff can read) and writes the decision to the approval log, where it remains even after the transfer is edited and resubmitted. Applies to all transfers, MLM included.",
     request: z.object({
       transferId: z.number().int().positive(),
       reason: z.string().trim().max(500).default(""),
@@ -5659,7 +5659,7 @@ export const Actions = {
 
   updateTransfer: defineAction({
     description:
-      "Edits a stock transfer from its edit form. While the transfer is Pending, its lines (products + picked batches, each optionally carrying a weightKg that saves back to the product), from/to locations, shipping, the picked mover (moverUserId, re-validated against source staff) and note can be edited freely — the creator stamp never changes (a NORMAL transfer's edited shipping re-syncs its auto Delivery expense row) — but the save may NOT move it forward: Pending → In Transit happens only through approveTransfer (owner-approval gate, 2026-12-09), and editing a rejected transfer clears its rejection stamp (resubmitted; the decision stays in the approval log). While In Transit / Completed the document is locked — only the note and a status change are accepted; staff move it back to Pending first to edit the lines again. In Transit → Completed is refused here: receipt is confirmed via receiveTransfer. Moving OUT of Completed (to Pending or In Transit) is Admin-only: the request must carry adminApproval (phone + PIN of a staff user holding the Admin role), verified server-side — that approval is the authorization for that move. Every other edit is permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does).",
+      "Edits a stock transfer from its edit form. While the transfer is Pending, its lines (products + picked batches, each optionally carrying a weightKg that saves back to the product), from/to locations, shipping, the picked mover (moverUserId, re-validated against source staff) and note can be edited freely — the creator stamp never changes (a NORMAL transfer's edited shipping re-syncs its auto Delivery expense row) — but the save may NOT move it forward: Pending → In Transit happens only through approveTransfer (owner-approval gate, 2026-12-09), Pending → Completed is likewise refused, and editing a rejected transfer clears its rejection stamp (resubmitted; the decision stays in the approval log). Edit rule (Pyae, 2026-12-11): a non-Admin login may edit ONLY while the transfer is Pending — once an Admin has approved the send (In Transit / Completed) every edit from a non-Admin login is refused here server-side (the client hides the Edit option entirely instead of opening a locked form); an Admin login keeps editing at every status, where the document stays locked to note + status change (move it back to Pending to edit the lines again). In Transit → Completed is refused here: receipt is confirmed only via receiveTransfer (checker pick + sheet/goods photos), never by changing Status in this form. Moving OUT of Completed (to Pending or In Transit) is Admin-only: the request must carry adminApproval (phone + PIN of a staff user holding the Admin role), verified server-side — that approval is the authorization for that move, so it also passes the non-Admin edit refusal above. Every other edit is permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does).",
     privileged: [websiteSyncContracts.pushWebsiteSync],
     request: z.object({
       transferId: z.number().int().positive(),
@@ -5721,6 +5721,25 @@ export const Actions = {
       if (t.status === "pending" && targetStatus !== "pending")
         throw new Error(
           "ဒီ transfer က Admin ခွင့်ပြုချက် စောင့်နေပါတယ် — Admin account နဲ့ login ဝင်ပြီး «ခွင့်ပြုမယ်» နှိပ်မှ In Transit ဖြစ်ပါမယ် (ဒီမှာ Status ပြောင်းပြီး သိမ်းလို့ မရပါ)",
+        );
+      // Edit rule (Pyae, 2026-12-11): a non-Admin may edit only while
+      // Pending — once approved (In Transit / Completed) the edit is
+      // Admin-only, refused here even if a client still shows the
+      // form. The one exception is the existing Admin-approved move
+      // OUT of Completed (adminApproval phone+PIN, verified below):
+      // that approval is its own authorization. Setup mode counts as
+      // Admin (viewerIsAdmin), like every other gate.
+      if (
+        t.status !== "pending" &&
+        !(await viewerIsAdmin(ctx, args.viewerAuth)) &&
+        !(
+          t.status === "completed" &&
+          targetStatus !== "completed" &&
+          args.adminApproval !== undefined
+        )
+      )
+        throw new Error(
+          "Admin ခွင့်ပြုပြီးသား transfer ကို ပြင်လို့ မရပါ — Pending (ခွင့်ပြုစောင့်) အချိန်မှာပဲ ပြင်လို့ ရပါတယ်၊ ခွင့်ပြုပြီးရင် Admin ပဲ ပြင်လို့ ရပါတယ်",
         );
       // Permission gate: every edit except the Admin-approved move OUT
       // of Completed needs the caller's own stock.transfer permission
@@ -5990,11 +6009,14 @@ export const Actions = {
 
   deleteTransfer: defineAction({
     description:
-      "Deletes a stock transfer — ONLY while it is Pending (no stock has moved yet, so nothing needs restoring). In Transit / Completed transfers are refused: to undo a completed transfer, create a reverse transfer instead. The transfer's auto Delivery expense row (a normal transfer's company-paid shipping record; legacy rows included) is removed with it. Permission-gated: the login in viewerAuth must hold the stock.transfer permission (the Admin role always does).",
+      "Deletes a stock transfer — Admin-only (Pyae, 2026-12-11): the login in viewerAuth must hold the Admin role (managers do not count, no Roles toggle — the stock.transfer permission alone no longer deletes), re-verified server-side, so the creator cannot delete their own transfer even while it is Pending; the client likewise shows Delete only to Admin logins. Mechanically still ONLY while it is Pending (no stock has moved yet, so nothing needs restoring): In Transit / Completed transfers are refused — an Admin moves the status back to Pending first (or creates a reverse transfer to undo a completed one). The transfer's auto Delivery expense row (a normal transfer's company-paid shipping record; legacy rows included) is removed with it.",
     request: z.object({ transferId: z.number().int().positive(), viewerAuth }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
-      await requirePermission(ctx, args.viewerAuth, "stock.transfer", "Stock Transfer ဖျက်ခွင့်");
+      // Delete rule (Pyae, 2026-12-11): Admin login only — enforced
+      // here, not just by hiding the button. Setup mode stays open
+      // (requireAdminLogin), like approve/reject.
+      await requireAdminLogin(ctx, args.viewerAuth, "Transfer ဖျက်တာ");
       const db = ctx.db<typeof schema>();
       const [t] = await db
         .select()

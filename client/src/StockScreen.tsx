@@ -869,11 +869,20 @@ export function StockScreen({
   const yangonCodes = stockLocCodes.filter((c) => c !== mlmCode);
   const { session, viewerAuth, isAdmin, can } = useAuth();
   // Transfer writes follow the Roles toggles (Pyae's standing rule,
-  // 2026-12-04): creating / editing / deleting / status-moving a
-  // transfer needs stock.transfer, and confirming receipt needs
+  // 2026-12-04): creating / editing / status-moving a transfer needs
+  // stock.transfer, and confirming receipt needs
   // stock.transfer_receive — the buttons hide without them and the
   // server enforces the same gates. (Moving a Received transfer back
   // stays on the Admin-approval dialog, which is its own gate.)
+  // Edit/Delete rules (Pyae, 2026-12-11): a non-Admin may Edit only
+  // while the transfer is Pending (before the Admin approves the
+  // send) — once approved the Edit option disappears entirely
+  // instead of opening a locked form that only explains itself;
+  // Admin keeps Edit at every status. Delete is Admin-only at every
+  // status (the creator cannot delete even a Pending transfer) and
+  // stays Pending-only mechanically, so an Admin reverts a sent /
+  // received transfer to Pending first. The server enforces both
+  // rules in updateTransfer / deleteTransfer regardless.
   const canTransfer = can("stock.transfer");
   const canReceiveTransfer = can("stock.transfer_receive");
   // The logged-in account is the actor for every stamp (creator,
@@ -1472,7 +1481,8 @@ export function StockScreen({
   }
 
   // Approve sends the transfer (Pending → In Transit, stock leaves);
-  // Reject leaves it Pending for staff to edit / delete. Both ride the
+  // Reject leaves it Pending for staff to edit (delete is Admin-only).
+  // Both ride the
   // logged-in Admin account — the server verifies the Admin role from
   // viewerAuth, so a staff login cannot approve from here.
   const approvalMut = useMutation({
@@ -1496,7 +1506,7 @@ export function StockScreen({
       setTNotice(
         gate?.kind === "approve"
           ? `✓ Transfer ${res.referenceNo} ခွင့်ပြုပြီးပြီ — In Transit ဖြစ်ပြီး stock ထွက်သွားပါပြီ`
-          : `Transfer ${res.referenceNo} ကို Reject လုပ်ပြီးပြီ — Pending မှာပဲ ရှိနေပြီး ပြင်/ဖျက် လို့ ရပါတယ်`,
+          : `Transfer ${res.referenceNo} ကို Reject လုပ်ပြီးပြီ — Pending မှာပဲ ရှိနေပြီး ပြင်လို့ ရပါတယ် (ဖျက်တာက Admin ပဲ လုပ်လို့ ရပါတယ်)`,
       );
       queryClient.invalidateQueries();
     },
@@ -2273,7 +2283,7 @@ export function StockScreen({
                   {pendingApprovalTransfers.length === 0
                     ? "ခွင့်ပြုစောင့်နေတာ မရှိပါ — အကုန် ခွင့်ပြုပြီးပါပြီ"
                     : isAdmin
-                      ? `Admin ခွင့်ပြုချက် စောင့်နေတာ ${num(pendingApprovalTransfers.length)} ခု — «ခွင့်ပြုမယ်» နှိပ်မှ In Transit ဖြစ်ပြီး stock ထွက်ပါမယ်။ မပို့ချင်ရင် Reject လုပ်ပါ (Pending မှာပဲ ကျန်ပြီး ပြင်/ဖျက် လို့ ရပါတယ်)။`
+                      ? `Admin ခွင့်ပြုချက် စောင့်နေတာ ${num(pendingApprovalTransfers.length)} ခု — «ခွင့်ပြုမယ်» နှိပ်မှ In Transit ဖြစ်ပြီး stock ထွက်ပါမယ်။ မပို့ချင်ရင် Reject လုပ်ပါ (Pending မှာပဲ ကျန်ပြီး ဝန်ထမ်းက ပြင်လို့ ရပါတယ်၊ ဖျက်တာက Admin ပဲ လုပ်လို့ ရပါတယ်)။`
                       : `Admin ခွင့်ပြုချက် စောင့်နေတာ ${num(pendingApprovalTransfers.length)} ခု — Admin account နဲ့ login ဝင်ပြီး ခွင့်ပြုမှ ပို့လို့ ရပါမယ်။`}
                 </p>
               )}
@@ -2513,12 +2523,16 @@ export function StockScreen({
                                         ariaLabel: `${t.referenceNo} Print ထုတ်မယ်`,
                                         onClick: () => setViewTransfer(t),
                                       },
-                                      canTransfer && {
-                                        label: "Edit",
-                                        ariaLabel: `${t.referenceNo} ပြင်မယ်`,
-                                        onClick: () => startEdit(t),
-                                      },
+                                      // Edit: non-Admin only while Pending
+                                      // (before approval); Admin always.
+                                      // Delete: Admin only, Pending only.
                                       canTransfer &&
+                                        (t.status === "pending" || isAdmin) && {
+                                          label: "Edit",
+                                          ariaLabel: `${t.referenceNo} ပြင်မယ်`,
+                                          onClick: () => startEdit(t),
+                                        },
+                                      isAdmin &&
                                         t.status === "pending" && {
                                           label: "Delete",
                                           ariaLabel: `${t.referenceNo} ဖျက်မယ်`,
@@ -2905,8 +2919,8 @@ export function StockScreen({
                     {t.status !== "pending" && (
                       <p className="mt-1.5 text-[13px] text-[var(--dim)]">
                         {t.status === "completed"
-                          ? "ဖျက်ချင်ရင် Admin က Status ကို Pending ပြန်ပြောင်းပေးရပါမယ် (Received ကနေ ပြန်ပြောင်းတာကို Admin role ရှိတဲ့ user ပဲ လုပ်လို့ ရပါတယ် — လက်ခံထားတဲ့ အရေအတွက်ပဲ ပြန်ထွက်ပါမယ်) — Pending ဖြစ်မှ ပြင်/ဖျက် လို့ ရပါတယ်"
-                          : "ဖျက်ချင်ရင် အရင် Status ကို Pending ပြန်ပြောင်းပါ — Pending ဖြစ်မှ ပြင်/ဖျက် လို့ ရပါတယ်"}
+                          ? "ဖျက်ချင်ရင် Admin က Status ကို Pending ပြန်ပြောင်းပေးရပါမယ် (Received ကနေ ပြန်ပြောင်းတာကို Admin role ရှိတဲ့ user ပဲ လုပ်လို့ ရပါတယ် — လက်ခံထားတဲ့ အရေအတွက်ပဲ ပြန်ထွက်ပါမယ်) — ဖျက်တာကို Admin ပဲ လုပ်လို့ ရပါတယ်"
+                          : "ဖျက်ချင်ရင် Admin က အရင် Status ကို Pending ပြန်ပြောင်းပြီး ဖျက်ပေးရပါမယ် — ဖျက်တာကို Admin ပဲ လုပ်လို့ ရပါတယ်"}
                       </p>
                     )}
                                   </div>

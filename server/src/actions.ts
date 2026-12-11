@@ -245,18 +245,74 @@ function isLowAt(
   return stock <= threshold && (stock > 0 || presence.has(`${optionId}:${location}`));
 }
 
-/** Voucher No: BM-YYYYMMDD-<seq>, per-day sequential (Pyae, 2026-12-01).
- * The seq is the count of ALL sales created that day + 1 (voided
- * vouchers included — their rows stay, so a number is never reused
- * within the day). padStart(3) is a MINIMUM width, not a fixed width:
- * seq 5 → "005", seq 999 → "999", seq 1000 → "1000", seq 1001 →
- * "1001" — past 999 the suffix simply grows a digit, never truncated,
- * never restarted. */
+/** Voucher No: BM{year}-<seq> (Pyae, 2026-12-11 — the OLD POS format,
+ * sample BM2026-46373). The seq starts at 50000 and climbs
+ * CONTINUOUSLY forever: at the year turn only the year prefix changes
+ * (BM2027-51234 → BM2028-51235), it never resets, and a number is
+ * never reused — voiding or deleting a voucher just skips its number.
+ * The year is the voucher date's year in Yangon time. Retail,
+ * Wholesale and website-order confirms all draw from the one counter.
+ * Vouchers issued before this change keep their BM-YYYYMMDD-NNN
+ * numbers untouched. Transfer (ST-), Stock Adjustment (SA-) and
+ * Purchase (PO) numbers are unchanged. */
+const VOUCHER_SEQ_START = 50000;
+/** app_settings key holding the NEXT voucher seq to issue. Seeded to
+ * 50000 by migration 0038, so a fresh database (the January reset)
+ * issues BM2027-50000 first; nextVoucherNo also self-heals if the
+ * row is ever missing. */
+const VOUCHER_COUNTER_KEY = "voucher_counter_next";
+
+function yangonYear(date: Date): number {
+  try {
+    return Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "Asia/Yangon",
+        year: "numeric",
+      }).format(date),
+    );
+  } catch {
+    return date.getFullYear();
+  }
+}
+
 function voucherNoFor(date: Date, seq: number): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `BM-${y}${m}${d}-${String(seq).padStart(3, "0")}`;
+  return `BM${yangonYear(date)}-${seq}`;
+}
+
+/** Claims the next voucher number atomically. The counter row is
+ * incremented in ONE upsert (returning the stored next value), so two
+ * sales completing at the same moment can never draw the same number,
+ * and the claim happens before the sale row is written — if the sale
+ * then fails, that number is simply skipped, never reused. The floor
+ * also looks past every new-format voucher already issued, so even a
+ * lost/reset counter row can never reissue a number that exists. */
+async function nextVoucherNo(ctx: Ctx, now: Date): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const existing = await db
+    .select({ voucherNo: schema.sales.voucherNo })
+    .from(schema.sales)
+    .where(sql`${schema.sales.voucherNo} like 'BM____-%'`);
+  let floor = VOUCHER_SEQ_START;
+  for (const r of existing) {
+    const m = /^BM\d{4}-(\d+)$/.exec(r.voucherNo);
+    if (m) floor = Math.max(floor, Number(m[1]) + 1);
+  }
+  const claimed = await db
+    .insert(schema.appSettings)
+    .values({ key: VOUCHER_COUNTER_KEY, value: String(floor + 1) })
+    .onConflictDoUpdate({
+      target: schema.appSettings.key,
+      set: {
+        value: sql`cast(case when cast(${schema.appSettings.value} as integer) < ${floor} then ${floor} else cast(${schema.appSettings.value} as integer) end + 1 as text)`,
+      },
+    })
+    .returning({ value: schema.appSettings.value });
+  const nextStored = Number(claimed[0]?.value);
+  const seq =
+    Number.isFinite(nextStored) && nextStored > floor
+      ? nextStored - 1
+      : floor;
+  return voucherNoFor(now, seq);
 }
 
 /** Stock transfer Reference No, auto-generated: ST-YYYYMMDD-NNNN. */
@@ -4279,12 +4335,7 @@ async function confirmWebsiteOrderCore(
   const total = order.total;
   const profit = total - totalCogs;
   const now = new Date();
-  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const todayCount = await db
-    .select({ c: sql<number>`count(*)` })
-    .from(schema.sales)
-    .where(gte(schema.sales.createdAt, dayStart));
-  const voucherNo = voucherNoFor(now, (todayCount[0]?.c ?? 0) + 1);
+  const voucherNo = await nextVoucherNo(ctx, now);
   const discMeta = normalizeDiscountMeta(
     voucherDiscount > 0 ? "fixed" : "",
     voucherDiscount,
@@ -9189,12 +9240,7 @@ export const Actions = {
       }
 
       const now = new Date();
-      const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-      const todayCount = await db
-        .select({ c: sql<number>`count(*)` })
-        .from(schema.sales)
-        .where(gte(schema.sales.createdAt, dayStart));
-      const voucherNo = voucherNoFor(now, (todayCount[0]?.c ?? 0) + 1);
+      const voucherNo = await nextVoucherNo(ctx, now);
 
       const saleIns = await db
         .insert(schema.sales)
@@ -11397,7 +11443,7 @@ export const Actions = {
         retailRemark:
           map.get("retail_remark") ?? settingValue(map, "receipt_footer"),
         receiptPaper: settingValue(map, "receipt_paper"),
-        voucherFormat: "BM-YYYYMMDD-NNN",
+        voucherFormat: "BM2027-50000",
         shippingMethods: shippingMethodsFrom(map),
         messengerPages: messengerPagesFrom(map),
         paymentMethods: paymentMethodsFrom(map),

@@ -422,8 +422,8 @@ const STRINGS: Record<string, Entry> = {
   },
   "set.voucherFormat": { my: "Voucher နံပါတ် ပုံစံ", en: "Voucher number format" },
   "set.voucherFormatNote": {
-    my: "တစ်နေ့ချင်း အစဉ်လိုက် နံပါတ် — တစ်နေ့ ပြည့်ရင် နောက်နေ့ အသစ် ပြန်စပါတယ်။ နံပါတ် ထပ်မသုံးပါ။",
-    en: "Per-day sequence — restarts each day and a number is never reused within the day.",
+    my: "50000 က စပြီး ဆက်တိုက် တက်သွားပါတယ် — နှစ်ကူးရင် နှစ်ပဲ ပြောင်းပြီး နံပါတ် ဆက်တက်ပါတယ်၊ ပြန်မစပါ။ Void/delete လုပ်လည်း နံပါတ် ထပ်မသုံးပါ။",
+    en: "Starts at 50000 and climbs continuously — at the year turn only the year changes, the number keeps climbing and never resets. A voided or deleted voucher's number is never reused.",
   },
   "set.printers": { my: "Receipt Printers — Printer", en: "Receipt Printers" },
   "set.paper": { my: "Retail thermal စက္ကူ အရွယ် (Paper size) — Wholesale က A5 အလိုအလျောက်", en: "Retail thermal paper size — Wholesale prints A5 automatically" },

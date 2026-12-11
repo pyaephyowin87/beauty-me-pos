@@ -2063,8 +2063,8 @@ export function StockScreen({
                               onClick: () => toggleStockExpand(r.optionId, "batches"),
                             },
                             // Edit jumps to the Products tab — only
-                            // offered when that tab is visible to
-                            // this login (products.view).
+                            // offered with products.edit (a photo-only
+                            // login sees the list read-only, no form).
                             onEditProduct && {
                               label: "Edit",
                               ariaLabel: `${r.productName} ပြင်မယ်`,

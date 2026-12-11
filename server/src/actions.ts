@@ -662,6 +662,21 @@ const PERMISSION_SECTIONS: {
       { key: "products.edit", label: "ပစ္စည်း ပြင်ရန်" },
       { key: "products.delete", label: "ပစ္စည်း ဖျက်ရန်" },
       { key: "products.view_cost", label: "ဝယ်ဈေး ကြည့်ရန်" },
+      // Product photo only (Pyae, 2026-12-11): staff who create
+      // products sometimes skip the photo and add it later, but
+      // product edit must stay closed to them (they might change
+      // selling prices — price changes are Excel-update only). This
+      // toggle alone opens the Products list read-only plus a 📷
+      // button per product; the photo action accepts the image and
+      // nothing else. Default off for every non-Admin role (Admin
+      // always holds every key).
+      { key: "products.photo", label: "Product ပုံ ထည့်ခွင့်" },
+      // Excel price update (Pyae, 2026-12-11): selling-price changes
+      // are allowed ONLY through the export → edit → re-import sheet,
+      // never the product edit form — so the price sheet gets its own
+      // toggle instead of riding on products.edit. Default off for
+      // every non-Admin role.
+      { key: "products.price_update", label: "ဈေး Excel Update ခွင့်" },
     ],
   },
   {
@@ -5187,7 +5202,7 @@ export const Actions = {
 
   saveProduct: defineAction({
     description:
-      "Creates a product (with its options/variations) or updates an existing one, including the website description, the website paused flag (paused — pushed to the website by the Phase 2 sync when the master switch is ON), and each option's SKU, barcode, retail price, wholesale price and unit weight in kg (weightKg — used to allocate transfer shipping into item cost by weight; 0 = not entered yet). The product photo is set separately via setProductImage so the quick-add form stays one simple save. When the website master switch is ON, every save also queues a product auto-create payload (name / brand / category / description / options with retail price — never wholesale price, never qty) so a new POS item appears on the website by itself; while OFF nothing is queued or sent.",
+      "Creates a product (with its options/variations) or updates an existing one, including the website description, the website paused flag (paused — pushed to the website by the Phase 2 sync when the master switch is ON), and each option's SKU, barcode, retail price, wholesale price and unit weight in kg (weightKg — used to allocate transfer shipping into item cost by weight; 0 = not entered yet). The product photo is set separately via setProductImage so the quick-add form stays one simple save. Permission-gated (Pyae, 2026-12-11): creating needs products.add, updating an existing product needs products.edit — a products.photo-only login can do neither (photo-only staff must never reach prices); the Admin role always holds both. When the website master switch is ON, every save also queues a product auto-create payload (name / brand / category / description / options with retail price — never wholesale price, never qty) so a new POS item appears on the website by itself; while OFF nothing is queued or sent.",
     privileged: [
       websiteSyncContracts.pushWebsiteSync,
       websiteSyncContracts.pushWebsiteSyncProductCreate,
@@ -5215,9 +5230,18 @@ export const Actions = {
         )
         .min(1)
         .max(60),
+      viewerAuth,
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
+      // Photo-only staff (products.photo) must never reach this:
+      // create = products.add, edit = products.edit (prices live here).
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        args.id ? "products.edit" : "products.add",
+        args.id ? "ပစ္စည်း ပြင်ခွင့်" : "ပစ္စည်း ထည့်ခွင့်",
+      );
       const db = ctx.db<typeof schema>();
       let productId = args.id;
       if (productId) {
@@ -5316,19 +5340,24 @@ export const Actions = {
 
   setProductImage: defineAction({
     description:
-      "Sets or clears a product's photo (the image the website will show). The client sends the picked photo as base64 (JPEG/PNG only); the bytes are stored as an owned blob and only its key is kept on the product row. Passing no image clears the photo. When the website master switch is ON, the photo change also queues the product auto-create payload with this photo as photo_base64 (null when cleared — the website only fills empty fields, so clearing here never wipes the website's photo); while OFF nothing is queued or sent.",
+      "Sets or clears a product's photo (the image the website will show) — the photo-only action (Pyae, 2026-12-11): the request is strict, so any extra field (price, name, SKU, description…) is rejected outright and nothing but the image can ever change here. Permission-gated: the login in viewerAuth must hold products.photo (the Admin role always does); products.edit / products.add alone do not open it. The client sends the picked photo as base64 (JPEG/PNG only); the bytes are stored as an owned blob and only its key is kept on the product row. Passing no image clears the photo. When the website master switch is ON, the photo change also queues the product auto-create payload with this photo as photo_base64 (null when cleared — the website only fills empty fields, so clearing here never wipes the website's photo); while OFF nothing is queued or sent.",
     privileged: [
       websiteSyncContracts.pushWebsiteSync,
       websiteSyncContracts.pushWebsiteSyncProductCreate,
     ],
-    request: z.object({
-      productId: z.number().int().positive(),
-      image: z
-        .object({ dataBase64: z.string().min(1).max(14000000), mimeType: z.string() })
-        .optional(),
-    }),
+    request: z
+      .object({
+        productId: z.number().int().positive(),
+        image: z
+          .object({ dataBase64: z.string().min(1).max(14000000), mimeType: z.string() })
+          .strict()
+          .optional(),
+        viewerAuth,
+      })
+      .strict(),
     response: z.object({ imageUrl: z.string().nullable() }),
     async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "products.photo", "Product ပုံ ထည့်ခွင့်");
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -5375,7 +5404,7 @@ export const Actions = {
 
   importProducts: defineAction({
     description:
-      "Bulk-imports NEW products from spreadsheet rows (Excel/CSV import): rows are grouped by product name (case-insensitive) into one product with its options, appended to an existing product of the same name when there is one. ALL-OR-NOTHING (Pyae's rule): if ANY row's SKU duplicates another row in the same file or already exists in the catalog, the whole file is refused — nothing is imported — and the error lists every duplicate SKU with its reason. Existing products are never updated by an import. Stock quantities are never imported; stock enters only via purchases. Returns how many products/options were created.",
+      "Bulk-imports NEW products from spreadsheet rows (Excel/CSV import): rows are grouped by product name (case-insensitive) into one product with its options, appended to an existing product of the same name when there is one. ALL-OR-NOTHING (Pyae's rule): if ANY row's SKU duplicates another row in the same file or already exists in the catalog, the whole file is refused — nothing is imported — and the error lists every duplicate SKU with its reason. Existing products are never updated by an import. Stock quantities are never imported; stock enters only via purchases. Permission-gated (Pyae, 2026-12-11): products.add, like creating a product by hand — a products.photo-only login is refused. Returns how many products/options were created.",
     privileged: [
       websiteSyncContracts.pushWebsiteSync,
       websiteSyncContracts.pushWebsiteSyncProductCreate,
@@ -5397,12 +5426,14 @@ export const Actions = {
         )
         .min(1)
         .max(2000),
+      viewerAuth,
     }),
     response: z.object({
       importedProducts: z.number(),
       importedOptions: z.number(),
     }),
     async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "products.add", "ပစ္စည်း ထည့်ခွင့်");
       const db = ctx.db<typeof schema>();
       const prods = await db.select().from(schema.products);
       const opts = await db.select().from(schema.productOptions);
@@ -5531,7 +5562,7 @@ export const Actions = {
 
   updatePrices: defineAction({
     description:
-      "Bulk price update from a re-imported price sheet (the export → edit prices in Excel → re-import flow). SKU is the key: each row is matched to an existing option by SKU (or by option id for options without a SKU) and ONLY its retail price and wholesale price are updated — no products or options are created, and nothing else about the product changes. ALL-OR-NOTHING, no skipping (Pyae's final rule, same as importProducts): if ANY row's SKU is unknown (not in the catalog) or duplicated in the file, the whole file is refused — no price changes at all — and the error lists every problem SKU. Only SKUs present in the list get their price changed; rows whose prices equal the current prices are counted as unchanged.",
+      "Bulk price update from a re-imported price sheet (the export → edit prices in Excel → re-import flow). SKU is the key: each row is matched to an existing option by SKU (or by option id for options without a SKU) and ONLY its retail price and wholesale price are updated — no products or options are created, and nothing else about the product changes. ALL-OR-NOTHING, no skipping (Pyae's final rule, same as importProducts): if ANY row's SKU is unknown (not in the catalog) or duplicated in the file, the whole file is refused — no price changes at all — and the error lists every problem SKU. Only SKUs present in the list get their price changed; rows whose prices equal the current prices are counted as unchanged. Permission-gated (Pyae, 2026-12-11): its own products.price_update toggle — price changes are Excel-only, so this never rides on products.edit, and a products.photo-only login is refused.",
     privileged: [
       websiteSyncContracts.pushWebsiteSync,
       websiteSyncContracts.pushWebsiteSyncProductCreate,
@@ -5548,6 +5579,7 @@ export const Actions = {
         )
         .min(1)
         .max(2000),
+      viewerAuth,
     }),
     response: z.object({
       updated: z.number(),
@@ -5564,6 +5596,7 @@ export const Actions = {
       ),
     }),
     async handler(ctx, args) {
+      await requirePermission(ctx, args.viewerAuth, "products.price_update", "ဈေး Excel Update ခွင့်");
       const db = ctx.db<typeof schema>();
       const prods = await db.select().from(schema.products);
       const opts = await db.select().from(schema.productOptions);

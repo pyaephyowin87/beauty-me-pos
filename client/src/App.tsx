@@ -175,7 +175,10 @@ const TAB_ACCESS: Record<Tab, string[] | null> = {
   // The Website Orders queue lives in the Sales tab (Phase 3), so
   // its toggle alone also opens the tab — straight onto the queue.
   sales: ["sell.view", "sell.website_orders"],
-  products: ["products.view"],
+  // products.photo alone also opens the tab (Pyae, 2026-12-11):
+  // read-only list + 📷 per product, no edit/create/delete — the
+  // screen hides those controls and the server refuses them.
+  products: ["products.view", "products.photo"],
   stock: ["stock.view"],
   adjustment: ["stock.adjustment"],
   purchase: ["purchase.view"],
@@ -494,9 +497,10 @@ function Shell({
             approvalQueueRequest={approvalQueueRequest}
             onApprovalQueueHandled={() => setApprovalQueueRequest(0)}
             onEditProduct={
-              // No Products tab without products.view — the stock
-              // row's Edit action disappears with it.
-              tabVisible("products")
+              // The stock row's Edit action needs products.edit —
+              // a photo-only login (products.photo opens the Products
+              // tab read-only) must not land in the edit form.
+              can("products.edit")
                 ? (productId) => {
                     setEditProductRequest({ productId, nonce: Date.now() });
                     setTab("products");

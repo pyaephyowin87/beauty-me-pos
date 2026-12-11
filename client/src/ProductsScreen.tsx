@@ -4,6 +4,7 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import type { Actions } from "../../server/src/actions";
 import { api } from "./api";
+import { useAuth } from "./auth";
 import { fmtDate, ks, num, type EditProductRequest, type Product } from "./lib";
 import {
 ActionsMenu,
@@ -457,14 +458,35 @@ export function ProductsScreen({
   onEditProductHandled?: () => void;
 }) {
   const queryClient = useQueryClient();
+  const { can, viewerAuth } = useAuth();
+  // Permission split (Pyae, 2026-12-11): photo-only staff
+  // (products.photo) get this list read-only + a 📷 button per
+  // product — no edit form, no create, no Excel import, no price
+  // update. Each control below shows only with its own toggle; the
+  // server refuses the same actions without it.
+  const canView = can("products.view");
+  const canAdd = can("products.add");
+  const canEdit = can("products.edit");
+  const canPhoto = can("products.photo");
+  const canPriceUpdate = can("products.price_update");
   const catalog = useQuery({ queryKey: ["catalog"], queryFn: () => api.getCatalog({}) });
   const [search, setSearch] = useState("");
   // List filters (Pyae, 2026-12-10): Brand + Category + Stock
   // ရှိတယ်/ကုန်ပြီ dropdowns above the table, combined with search.
-  // "" = all brands / all categories.
+  // "" = all brands / all categories. ပုံမရှိ (2026-12-11) joins them
+  // so photo-less products can be worked through in one pass.
   const [brandFilter, setBrandFilter] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
   const [stockFilter, setStockFilter] = useState<"all" | "in" | "out">("all");
+  const [photoFilter, setPhotoFilter] = useState<"all" | "none">("all");
+  // 📷 photo-only sheet: which product, the picked photo, its error,
+  // and a one-line confirmation after a save.
+  const [photoTarget, setPhotoTarget] = useState<Product | null>(null);
+  const [photoPicked, setPhotoPicked] = useState<PickedImage | null>(null);
+  const [photoError, setPhotoError] = useState("");
+  const [photoNotice, setPhotoNotice] = useState("");
+  const photoCameraRef = useRef<HTMLInputElement>(null);
+  const photoGalleryRef = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [showOptions, setShowOptions] = useState(false);
   const [picked, setPicked] = useState<PickedImage | null>(null);
@@ -507,8 +529,12 @@ export function ProductsScreen({
   // catalog has loaded, then consume the one-shot request.
   useEffect(() => {
     if (!editProductRequest || !catalog.data) return;
-    const p = catalog.data.products.find((x) => x.id === editProductRequest.productId);
-    if (p) openEdit(p);
+    // Photo-only logins never land in the edit form (server refuses
+    // the save too) — consume the request and stay on the list.
+    if (canEdit) {
+      const p = catalog.data.products.find((x) => x.id === editProductRequest.productId);
+      if (p) openEdit(p);
+    }
     onEditProductHandled?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editProductRequest, catalog.data]);
@@ -564,6 +590,65 @@ export function ProductsScreen({
     setImageCleared(true);
   }
 
+  // ---------- 📷 photo-only sheet (products.photo) ----------
+  //
+  // The whole flow is: tap 📷 on a row → camera or gallery → preview
+  // → save. No edit form opens and no price/name/SKU field exists
+  // here; setProductImage accepts the image and nothing else.
+
+  function openPhotoSheet(p: Product) {
+    setPhotoTarget(p);
+    setPhotoPicked(null);
+    setPhotoError("");
+    setPhotoNotice("");
+  }
+
+  function closePhotoSheet() {
+    if (photoPicked) URL.revokeObjectURL(photoPicked.previewUrl);
+    setPhotoPicked(null);
+    setPhotoTarget(null);
+    setPhotoError("");
+  }
+
+  async function onPickPhotoFile(file: File | undefined) {
+    if (!file) return;
+    if (file.type !== "image/jpeg" && file.type !== "image/png") {
+      setPhotoError("ပုံက JPG သို့မဟုတ် PNG ပဲ ရပါတယ်");
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setPhotoError("ပုံက 5MB ထက် ကြီးနေပါတယ် — ပိုသေးတဲ့ ပုံ ရွေးပေးပါ");
+      return;
+    }
+    try {
+      const { dataBase64, mimeType } = await fileToBase64(file);
+      if (photoPicked) URL.revokeObjectURL(photoPicked.previewUrl);
+      setPhotoPicked({ dataBase64, mimeType, previewUrl: URL.createObjectURL(file) });
+      setPhotoError("");
+    } catch {
+      setPhotoError("ပုံ ဖတ်လို့ မရပါ — နောက်တစ်ပုံ စမ်းကြည့်ပါ");
+    }
+  }
+
+  const savePhoto = useMutation({
+    mutationFn: async () => {
+      if (!photoTarget || !photoPicked) throw new Error("ပုံ အရင် ရွေးပါ");
+      return await api.setProductImage({
+        productId: photoTarget.id,
+        image: { dataBase64: photoPicked.dataBase64, mimeType: photoPicked.mimeType },
+        viewerAuth,
+      });
+    },
+    onSuccess: () => {
+      const name = photoTarget?.name ?? "";
+      closePhotoSheet();
+      setPhotoNotice(`«${name}» ပုံ သိမ်းပြီးပြီ ✅`);
+      queryClient.invalidateQueries({ queryKey: ["catalog"] });
+    },
+    onError: (e) =>
+      setPhotoError(e instanceof Error ? e.message : "ပုံ သိမ်းလို့ မရပါ — ပြန်စမ်းပေးပါ"),
+  });
+
   const save = useMutation({
     mutationFn: async (d: Draft) => {
       const saved = await api.saveProduct({
@@ -584,16 +669,20 @@ export function ProductsScreen({
           wholesalePrice: Number(o.wholesalePrice) || 0,
           weightKg: Number(o.weightKg) || 0,
         })),
+        viewerAuth,
       });
       // Photo goes up right after the product exists (new products need
       // their id first). A cleared photo on an existing product is removed.
+      // The picker only shows with products.photo, so this never fires
+      // for a login the server would refuse.
       if (picked) {
         await api.setProductImage({
           productId: saved.id,
           image: { dataBase64: picked.dataBase64, mimeType: picked.mimeType },
+          viewerAuth,
         });
       } else if (imageCleared && d.id) {
-        await api.setProductImage({ productId: saved.id });
+        await api.setProductImage({ productId: saved.id, viewerAuth });
       }
       return saved;
     },
@@ -707,6 +796,7 @@ export function ProductsScreen({
           wholesalePrice: r.wholesalePrice,
           description: r.description,
         })),
+        viewerAuth,
       }),
     onSuccess: (res) => {
       setImportResult({
@@ -824,6 +914,7 @@ export function ProductsScreen({
           price: r.newPrice ?? 0,
           wholesalePrice: r.newWholesalePrice ?? 0,
         })),
+        viewerAuth,
       }),
     onSuccess: (res) => {
       setPriceResult({
@@ -879,9 +970,13 @@ export function ProductsScreen({
     });
   }
 
+  const noPhotoCount = (catalog.data?.products ?? []).filter((p) => !p.imageUrl).length;
   const products = (catalog.data?.products ?? []).filter((p) => {
     if (brandFilter && p.brand !== brandFilter) return false;
     if (categoryFilter && p.category !== categoryFilter) return false;
+    // ပုံမရှိ: only products with no photo yet — combines with the
+    // search / brand / category / stock filters like the rest.
+    if (photoFilter === "none" && p.imageUrl) return false;
     // Stock ရှိတယ် = any option still has stock; ကုန်ပြီ = none does.
     if (stockFilter === "in" && !p.options.some((o) => o.stock > 0)) return false;
     if (stockFilter === "out" && p.options.some((o) => o.stock > 0)) return false;
@@ -900,7 +995,11 @@ export function ProductsScreen({
     );
   });
   const productFiltering =
-    search.trim() !== "" || brandFilter !== "" || categoryFilter !== "" || stockFilter !== "all";
+    search.trim() !== "" ||
+    brandFilter !== "" ||
+    categoryFilter !== "" ||
+    stockFilter !== "all" ||
+    photoFilter !== "all";
 
   const shownImageUrl = picked ? picked.previewUrl : imageCleared ? null : draft?.imageUrl;
 
@@ -918,27 +1017,33 @@ export function ProductsScreen({
           aria-label="ပစ္စည်းရှာရန်"
           className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)] outline-none focus:border-[var(--accent)] lg:w-auto lg:flex-1"
         />
-        <button
-          type="button"
-          onClick={openImport}
-          className="shrink-0 rounded-lg bg-[var(--surface-alt)] px-3.5 py-2 text-sm font-bold text-[var(--text)]"
-        >
-          Excel တင်မယ်
-        </button>
-        <button
-          type="button"
-          onClick={openPrice}
-          className="shrink-0 rounded-lg bg-[var(--surface-alt)] px-3.5 py-2 text-sm font-bold text-[var(--text)]"
-        >
-          ဈေး Update
-        </button>
-        <button
-          type="button"
-          onClick={openNew}
-          className="shrink-0 rounded-lg bg-[var(--accent)] px-3.5 py-2 text-sm font-bold text-[var(--accent-ink)]"
-        >
-          + ပစ္စည်းအသစ်
-        </button>
+        {canAdd && (
+          <button
+            type="button"
+            onClick={openImport}
+            className="shrink-0 rounded-lg bg-[var(--surface-alt)] px-3.5 py-2 text-sm font-bold text-[var(--text)]"
+          >
+            Excel တင်မယ်
+          </button>
+        )}
+        {canPriceUpdate && (
+          <button
+            type="button"
+            onClick={openPrice}
+            className="shrink-0 rounded-lg bg-[var(--surface-alt)] px-3.5 py-2 text-sm font-bold text-[var(--text)]"
+          >
+            ဈေး Update
+          </button>
+        )}
+        {canAdd && (
+          <button
+            type="button"
+            onClick={openNew}
+            className="shrink-0 rounded-lg bg-[var(--accent)] px-3.5 py-2 text-sm font-bold text-[var(--accent-ink)]"
+          >
+            + ပစ္စည်းအသစ်
+          </button>
+        )}
       </div>
 
       {/* Brand / Category / Stock filters — plain dropdowns above the
@@ -980,7 +1085,25 @@ export function ProductsScreen({
           <option value="in">Stock ရှိတယ်</option>
           <option value="out">Stock ကုန်ပြီ</option>
         </select>
+        <select
+          value={photoFilter}
+          onChange={(e) => setPhotoFilter(e.target.value as "all" | "none")}
+          aria-label="Photo filter"
+          className="min-w-[104px] flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
+        >
+          <option value="all">ပုံ အားလုံး</option>
+          <option value="none">ပုံမရှိ ({num(noPhotoCount)})</option>
+        </select>
       </div>
+
+      {photoNotice && (
+        <p
+          role="status"
+          className="mt-2 rounded-lg bg-[var(--ok-bg)] px-3 py-2 text-sm font-semibold text-[var(--ok)]"
+        >
+          {photoNotice}
+        </p>
+      )}
 
       {/* Products list — table like Stock (Pyae, 2026-12-09): ONE row
           per product option — Action (Edit), photo thumb + name,
@@ -997,11 +1120,14 @@ export function ProductsScreen({
             ? `«${search.trim()}» နဲ့ ကိုက်တဲ့ ပစ္စည်း မတွေ့ပါ`
             : productFiltering
               ? "ဒီ filter နဲ့ ကိုက်တဲ့ ပစ္စည်း မတွေ့ပါ"
-              : "ပစ္စည်း မရှိသေးပါ — «+ ပစ္စည်းအသစ်» နှိပ်ပြီး စထည့်ပါ"}
+              : canAdd
+                ? "ပစ္စည်း မရှိသေးပါ — «+ ပစ္စည်းအသစ်» နှိပ်ပြီး စထည့်ပါ"
+                : "ပစ္စည်း မရှိသေးပါ"}
         </p>
       )}
       {products.length > 0 && (
         <>
+          {canView && (
           <ExportButtons
             data={{
               label: "Products",
@@ -1036,6 +1162,7 @@ export function ProductsScreen({
               ),
             }}
           />
+          )}
           <DataTable ariaLabel="Products" minWidth={1100}>
             <thead>
               <tr>
@@ -1055,16 +1182,29 @@ export function ProductsScreen({
                 p.options.map((o) => (
                   <tr key={o.id} className={p.active ? "" : "opacity-55"}>
                     <Td>
-                      <ActionsMenu
-                        ariaLabel={`${p.name} Actions`}
-                        items={[
-                          {
-                            label: "Edit",
-                            ariaLabel: `${p.name} ပြင်မယ်`,
-                            onClick: () => openEdit(p),
-                          },
-                        ]}
-                      />
+                      <span className="flex items-center gap-1.5">
+                        <ActionsMenu
+                          ariaLabel={`${p.name} Actions`}
+                          items={[
+                            canEdit && {
+                              label: "Edit",
+                              ariaLabel: `${p.name} ပြင်မယ်`,
+                              onClick: () => openEdit(p),
+                            },
+                          ]}
+                        />
+                        {canPhoto && (
+                          <button
+                            type="button"
+                            onClick={() => openPhotoSheet(p)}
+                            aria-label={`${p.name} ပုံ ထည့်မယ်`}
+                            title="ပုံ ထည့်မယ်"
+                            className="shrink-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[15px] leading-tight"
+                          >
+                            📷
+                          </button>
+                        )}
+                      </span>
                     </Td>
                     <Td className="min-w-56">
                       <span className="flex items-center gap-2.5">
@@ -1151,7 +1291,19 @@ export function ProductsScreen({
                     e.target.value = "";
                   }}
                 />
-                {shownImageUrl ? (
+                {!canPhoto ? (
+                  shownImageUrl ? (
+                    <img
+                      src={shownImageUrl}
+                      alt="ပစ္စည်းပုံ preview"
+                      className="mt-1.5 h-44 w-full rounded-xl border border-[var(--border)] object-cover"
+                    />
+                  ) : (
+                    <p className="mt-1.5 text-[13px] text-[var(--dim)]">
+                      ပုံ ထည့်ခွင့် မရှိပါ — «Product ပုံ ထည့်ခွင့်» toggle ရှိတဲ့သူက စာရင်းထဲက 📷 နဲ့ ထည့်ပေးပါလိမ့်မယ်
+                    </p>
+                  )
+                ) : shownImageUrl ? (
                   <div className="mt-1.5">
                     <img
                       src={shownImageUrl}
@@ -1432,6 +1584,110 @@ export function ProductsScreen({
                   className="flex-1 rounded-lg bg-[var(--accent)] py-3 font-extrabold text-[var(--accent-ink)] disabled:opacity-50"
                 >
                   {save.isPending ? "သိမ်းနေပါတယ်…" : "သိမ်းမယ်"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 📷 photo-only sheet — camera/gallery → preview → save.
+          No other field exists here (products.photo, 2026-12-11). */}
+      {photoTarget && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 px-3 pb-20 sm:items-center sm:p-4">
+          <div className="flex max-h-[calc(100dvh_-_7rem)] w-full max-w-lg flex-col overflow-hidden rounded-2xl bg-[var(--bg)] sm:max-h-[92vh]">
+            <div className="min-h-0 flex-1 overflow-y-auto p-4">
+              <h2 className="text-lg font-extrabold text-[var(--text)]">📷 ပုံ ထည့်မယ်</h2>
+              <p className="mt-0.5 text-sm font-semibold text-[var(--text)]">
+                {photoTarget.name}
+                {photoTarget.brand && (
+                  <span className="font-normal text-[var(--dim)]"> · {photoTarget.brand}</span>
+                )}
+              </p>
+              <input
+                ref={photoCameraRef}
+                type="file"
+                accept="image/jpeg,image/png"
+                capture="environment"
+                className="hidden"
+                aria-label={`Camera နဲ့ ${photoTarget.name} ပုံ ရိုက်မယ်`}
+                onChange={(e) => {
+                  void onPickPhotoFile(e.target.files?.[0]);
+                  e.target.value = "";
+                }}
+              />
+              <input
+                ref={photoGalleryRef}
+                type="file"
+                accept="image/jpeg,image/png"
+                className="hidden"
+                aria-label={`Gallery က ${photoTarget.name} ပုံ ရွေးမယ်`}
+                onChange={(e) => {
+                  void onPickPhotoFile(e.target.files?.[0]);
+                  e.target.value = "";
+                }}
+              />
+              {(photoPicked || photoTarget.imageUrl) && (
+                <img
+                  src={photoPicked ? photoPicked.previewUrl : (photoTarget.imageUrl ?? "")}
+                  alt={`${photoTarget.name} ပုံ preview`}
+                  className="mt-3 h-56 w-full rounded-xl border border-[var(--border)] object-cover"
+                />
+              )}
+              {!photoPicked && photoTarget.imageUrl && (
+                <p className="mt-1.5 text-[13px] text-[var(--dim)]">
+                  အခု ရှိတဲ့ ပုံပါ — အသစ် ရွေးရင် အစားထိုးသွားမယ်
+                </p>
+              )}
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => photoCameraRef.current?.click()}
+                  className="flex flex-col items-center gap-1 rounded-xl border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-5 text-[var(--dim)]"
+                >
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+                    <circle cx="12" cy="13" r="3" />
+                  </svg>
+                  <span className="text-sm font-semibold">Camera နဲ့ ရိုက်မယ်</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => photoGalleryRef.current?.click()}
+                  className="flex flex-col items-center gap-1 rounded-xl border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-5 text-[var(--dim)]"
+                >
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="3" y="3" width="18" height="18" rx="2" />
+                    <circle cx="9" cy="9" r="2" />
+                    <path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" />
+                  </svg>
+                  <span className="text-sm font-semibold">Gallery က ရွေးမယ်</span>
+                </button>
+              </div>
+              <p className="mt-1.5 text-xs text-[var(--dim)]">JPG / PNG · 5MB အောက်</p>
+              {photoError && (
+                <p
+                  role="alert"
+                  className="mt-3 rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-semibold text-[var(--danger)]"
+                >
+                  {photoError}
+                </p>
+              )}
+              <div className="mt-4 flex gap-2">
+                <button
+                  type="button"
+                  onClick={closePhotoSheet}
+                  className="flex-1 rounded-xl bg-[var(--surface-alt)] py-3 text-base font-bold text-[var(--text)]"
+                >
+                  မလုပ်တော့ပါ
+                </button>
+                <button
+                  type="button"
+                  disabled={!photoPicked || savePhoto.isPending}
+                  onClick={() => savePhoto.mutate()}
+                  className="flex-1 rounded-xl bg-[var(--accent)] py-3 text-base font-bold text-[var(--accent-ink)] disabled:opacity-50"
+                >
+                  {savePhoto.isPending ? "သိမ်းနေပါတယ်…" : "ပုံ သိမ်းမယ်"}
                 </button>
               </div>
             </div>

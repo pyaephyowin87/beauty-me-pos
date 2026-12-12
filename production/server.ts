@@ -2,6 +2,9 @@
 //
 // One Bun process serves everything:
 //   POST /actions   the same action RPC the demo artifact uses
+//   GET  /api/muse/*  Muse read-only report API (Bearer token, switch
+//                   in Settings → Muse Connection; GET only — every
+//                   other method is refused 405 in museApi.ts)
 //   GET  /blobs/*   uploaded photos (stored in Postgres, see __pos_blobs)
 //   GET  /events    SSE refresh signal for other counters
 //   GET  /healthz   Render health check
@@ -22,6 +25,7 @@ import {
   type PrivilegedContract,
 } from "@hatch/space-sdk";
 import { Actions, pollWebsiteOrdersSystem } from "../server/src/actions";
+import { handleMuseApiRequest } from "../server/src/museApi";
 import {
   websiteSyncContracts,
   websiteSyncHandlers,
@@ -314,6 +318,22 @@ const server = Bun.serve({
 
     if (pathname === "/healthz") return Response.json({ ok: true });
     if (pathname === "/actions" && request.method === "POST") return handleAction(request);
+
+    // Muse read-only connection (Pyae, 2026-12-12): every method
+    // routes to the handler, which itself refuses non-GET with 405 —
+    // no write route exists under /api/muse. Auth (switch + Bearer
+    // token hash), rate limit and the call log all live in museApi.ts.
+    if (pathname === "/api/muse" || pathname.startsWith("/api/muse/")) {
+      const client = await pool.connect();
+      try {
+        return await handleMuseApiRequest(
+          makeCtx(client, undefined) as never,
+          request,
+        );
+      } finally {
+        client.release();
+      }
+    }
 
     if (pathname.startsWith("/blobs/") && request.method === "GET") {
       const key = pathname

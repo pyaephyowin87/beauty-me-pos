@@ -521,6 +521,47 @@ const STRINGS: Record<string, Entry> = {
   "set.websiteSyncInStock": { my: "Retail stock ရှိ", en: "In stock (Retail)" },
   "set.websiteSyncOutStock": { my: "Retail stock မရှိ", en: "Out of stock (Retail)" },
   "set.websiteSyncPaused": { my: "Paused", en: "Paused" },
+  "set.muse": { my: "Muse Connection", en: "Muse Connection" },
+  "set.museNote": {
+    my: "Muse ကို POS report ဖတ်ခွင့်ပေးတာ (read-only — ကြည့်ရုံပဲ၊ ဘာမှ ပြင်/ဖျက် မရပါ)။ Pyae က chat မှာ report တောင်းမှ Muse က လာဖတ်မယ် — အလိုအလျောက် ဘာမှ မပို့ပါ။ ပိတ်ထားရင် token မှန်နေလည်း ဘာမှ ဖတ်မရပါ။",
+    en: "Lets Muse read POS reports (read-only — it can look, never change or delete anything). Muse reads only when you ask for a report in chat — nothing is sent automatically. While OFF, nothing can be read even with the right token.",
+  },
+  "set.museOn": { my: "ဖွင့်ထားတယ်", en: "On" },
+  "set.museOff": { my: "ပိတ်ထားတယ်", en: "Off" },
+  "set.museTokenNone": {
+    my: "Token မရှိသေးပါ — Generate နှိပ်ပြီး Muse ကို ပေးပါ။",
+    en: "No token yet — tap Generate and give it to Muse.",
+  },
+  "set.museTokenExists": {
+    my: "Token ရှိပြီးသား (လုံခြုံရေးအတွက် ပြန်မပြပါ)",
+    en: "A token exists (never shown again, for safety)",
+  },
+  "set.museTokenCreated": { my: "ထုတ်ထားတာ", en: "Generated" },
+  "set.museGenerate": { my: "Token ထုတ်မယ်", en: "Generate token" },
+  "set.museRegenerate": { my: "Token အသစ် လဲမယ်", en: "Regenerate token" },
+  "set.museRegenerateConfirm": {
+    my: "Token အဟောင်း ချက်ချင်း သုံးမရတော့ပါ — Muse ကို အသစ် ပြန်ပေးရမယ်။ သေချာလား?",
+    en: "The old token stops working immediately — Muse will need the new one. Sure?",
+  },
+  "set.museRevoke": { my: "Token ဖျက်မယ် (Revoke)", en: "Revoke token" },
+  "set.museRevokeConfirm": {
+    my: "Muse report ဖတ်လို့ မရတော့ပါ။ သေချာလား?",
+    en: "Muse will no longer be able to read reports. Sure?",
+  },
+  "set.museTokenOnce": {
+    my: "ဒီ token ကို အခု Copy ယူထားပါ — ဒီတစ်ခါပဲ ပြတာပါ၊ နောက်ပြန်ကြည့်လို့ မရပါ။ Muse ကို chat မှာ ပေးလိုက်ပါ။",
+    en: "Copy this token now — it is shown only this once and can never be viewed again. Give it to Muse in chat.",
+  },
+  "set.museCopy": { my: "Copy ယူမယ်", en: "Copy" },
+  "set.museCopied": { my: "Copy ယူပြီး ✓", en: "Copied ✓" },
+  "set.museCopyFail": {
+    my: "Copy မရပါ — token ကို နှိပ်ပြီး ကိုယ်တိုင် ရွေးယူပါ။",
+    en: "Copy failed — tap the token and select it manually.",
+  },
+  "set.museTokenDone": { my: "ယူပြီးပြီ၊ ဖျောက်မယ်", en: "Done, hide it" },
+  "set.museLastUsed": { my: "နောက်ဆုံး ဖတ်သွားတာ", en: "Last read by Muse" },
+  "set.museNeverUsed": { my: "မဖတ်ရသေးပါ", en: "Never read yet" },
+  "set.museRecent": { my: "နောက်ဆုံး ဖတ်မှတ်တမ်း", en: "Recent reads" },
 };
 
 type LangCtx = {

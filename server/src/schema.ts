@@ -1432,3 +1432,27 @@ export const payslips = pgTable("payslips", {
     .notNull()
     .$defaultFn(() => new Date()),
 });
+
+// Muse read-only connection (Pyae, 2026-12-12 — "pos ကို muse နဲ့
+// ချိတ်တာ ဆောက်ပေး တခုခု report လာတင်ပီဆို ငါလုပ်ခိုင်းမှ
+// လုပ်တာမျိုးလုပ်ပေးနော်"): Pyae asks Muse in chat for a report and
+// Muse reads it from the production POS over GET /api/muse/* with a
+// Bearer token — read-only, no write endpoints, nothing scheduled or
+// proactive on the POS side. The on/off switch (default OFF), the
+// token's SHA-256 hash (never the token itself), who/when generated
+// it, and the last-used stamp live in app_settings
+// (muse_connection_enabled / muse_token_hash /
+// muse_token_created_at / muse_token_created_by /
+// muse_last_used_at / muse_last_endpoint — see server/src/museApi.ts).
+// This table is the per-call log behind Settings → Muse Connection's
+// last-used / recent-calls display: endpoint + HTTP status + time
+// only, NEVER the token or the query string. Rows older than 90 days
+// are pruned on write.
+export const museApiCalls = pgTable("muse_api_calls", {
+  id: integer("id").primaryKey().generatedByDefaultAsIdentity(),
+  endpoint: text("endpoint").notNull().default(""), // e.g. /api/muse/summary
+  status: integer("status").notNull().default(0), // HTTP status returned
+  createdAt: timestampMs("created_at")
+    .notNull()
+    .$defaultFn(() => new Date()),
+});

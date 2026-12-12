@@ -33,7 +33,12 @@ const saveBtnCls =
  * from this screen. */
 export function SettingsScreen() {
   const { settings } = useLocations();
+  const { can } = useAuth();
   const { t } = useLang();
+  // Muse Connection has its own Roles toggle (settings.muse_connection,
+  // Admin default): holding it alone opens this tab onto that section
+  // only — the rest of Settings stays behind settings.access.
+  const canMuse = can("settings.muse_connection");
 
   if (!settings)
     return (
@@ -42,12 +47,20 @@ export function SettingsScreen() {
       </div>
     );
 
-  if (!settings.canEdit)
+  if (!settings.canEdit && !canMuse)
     return (
       <div className="mx-auto max-w-3xl px-3 py-6 sm:px-4">
         <p className="rounded-xl bg-[var(--warn-bg)] px-4 py-3 text-sm font-semibold text-[var(--warn)]">
           {t("set.locked")}
         </p>
+      </div>
+    );
+
+  if (!settings.canEdit)
+    return (
+      <div className="mx-auto max-w-3xl space-y-4 px-3 py-4 pb-28 sm:px-4">
+        <h1 className="text-xl font-extrabold text-[var(--text)]">{t("set.title")}</h1>
+        <MuseConnectionSection />
       </div>
     );
 
@@ -65,6 +78,7 @@ export function SettingsScreen() {
       <InvoiceSection />
       <PrintersSection />
       <WebsiteSyncSection />
+      {canMuse && <MuseConnectionSection />}
     </div>
   );
 }
@@ -1290,6 +1304,306 @@ function WebsiteSyncSection() {
       <SectionError error={error} />
       <div className="mt-3">
         <SavedTick show={saved && !save.isPending && !saveUrl.isPending} />
+      </div>
+    </section>
+  );
+}
+
+// ---------------- Muse Connection ----------------
+
+/** Muse read-only connection (Pyae, 2026-12-12 — "pos ကို muse နဲ့
+ * ချိတ်တာ ဆောက်ပေး တခုခု report လာတင်ပီဆို ငါလုပ်ခိုင်းမှ
+ * လုပ်တာမျိုးလုပ်ပေးနော်"): ONE on/off switch (OFF by default) +
+ * a Bearer token Muse presents when Pyae asks it in chat for a
+ * report (GET /api/muse/* on the production POS — read-only, no
+ * write endpoints, nothing scheduled/proactive). The token is shown
+ * ONCE at generate time with a Copy button; the server stores only
+ * its hash, so it can never be displayed again — Regenerate kills
+ * the old token immediately, Revoke clears it. Last-used time +
+ * endpoint and the recent-calls log show when Muse last read.
+ * Permission-gated: settings.muse_connection (Admin default). */
+function MuseConnectionSection() {
+  const { viewerAuth } = useAuth();
+  const { t } = useLang();
+  const qc = useQueryClient();
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+  const [shownToken, setShownToken] = useState("");
+  const [copyState, setCopyState] = useState<"" | "copied" | "failed">("");
+  const [confirming, setConfirming] = useState<"" | "regenerate" | "revoke">("");
+  const tokenRef = useRef<HTMLInputElement>(null);
+
+  const state = useQuery({
+    queryKey: ["museConnection"],
+    queryFn: () => api.getMuseConnection({ viewerAuth }),
+  });
+
+  const invalidate = () =>
+    qc.invalidateQueries({ queryKey: ["museConnection"] });
+
+  const toggle = useMutation({
+    mutationFn: async (enabled: boolean) =>
+      await api.updateMuseConnection({ enabled, viewerAuth }),
+    onSuccess: () => {
+      setError("");
+      setSaved(true);
+      invalidate();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  const generate = useMutation({
+    mutationFn: async () => await api.generateMuseToken({ viewerAuth }),
+    onSuccess: (r) => {
+      setError("");
+      setConfirming("");
+      setCopyState("");
+      setShownToken(r.token);
+      invalidate();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  const revoke = useMutation({
+    mutationFn: async () => await api.revokeMuseToken({ viewerAuth }),
+    onSuccess: () => {
+      setError("");
+      setConfirming("");
+      setShownToken("");
+      invalidate();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  async function copyToken() {
+    try {
+      await navigator.clipboard.writeText(shownToken);
+      setCopyState("copied");
+    } catch {
+      // Clipboard can be unavailable inside the app webview — select
+      // the text so it can be copied by hand.
+      tokenRef.current?.focus();
+      tokenRef.current?.select();
+      setCopyState("failed");
+    }
+  }
+
+  const data = state.data;
+  const busy = toggle.isPending || generate.isPending || revoke.isPending;
+
+  return (
+    <section className={cardCls} aria-label={t("set.muse")}>
+      <h2 className="text-base font-extrabold text-[var(--text)]">{t("set.muse")}</h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">{t("set.museNote")}</p>
+
+      {state.isPending && (
+        <p className="mt-3 text-sm text-[var(--dim)]">{t("common.loading")}</p>
+      )}
+      {state.isError && (
+        <SectionError
+          error={
+            state.error instanceof Error ? state.error.message : "Error"
+          }
+        />
+      )}
+
+      {data && (
+        <>
+          <div className="mt-3 flex items-center justify-between gap-3">
+            <span className="text-sm font-semibold text-[var(--text)]">
+              {t("set.muse")}
+              <span className="ml-2 text-[13px] font-bold text-[var(--dim)]">
+                {data.enabled ? t("set.museOn") : t("set.museOff")}
+              </span>
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={data.enabled}
+              aria-label={t("set.muse")}
+              disabled={busy}
+              onClick={() => {
+                setSaved(false);
+                toggle.mutate(!data.enabled);
+              }}
+              className={`relative h-8 w-14 shrink-0 rounded-full transition-colors disabled:opacity-50 ${
+                data.enabled ? "bg-[var(--accent)]" : "bg-[var(--surface-alt)]"
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`absolute top-1 h-6 w-6 rounded-full bg-white shadow transition-all ${
+                  data.enabled ? "left-7" : "left-1"
+                }`}
+              />
+            </button>
+          </div>
+
+          <p className="mt-3 text-sm text-[var(--text)]">
+            {data.hasToken ? t("set.museTokenExists") : t("set.museTokenNone")}
+            {data.hasToken && data.tokenCreatedAt && (
+              <span className="block text-[13px] tabular-nums text-[var(--dim)]">
+                {t("set.museTokenCreated")}: {fmtDateTime(data.tokenCreatedAt)}
+                {data.tokenCreatedBy ? ` · ${data.tokenCreatedBy}` : ""}
+              </span>
+            )}
+          </p>
+
+          {shownToken && (
+            <div className="mt-3 rounded-xl bg-[var(--warn-bg)] px-3 py-3">
+              <p className="text-sm font-semibold text-[var(--warn)]">
+                {t("set.museTokenOnce")}
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <input
+                  ref={tokenRef}
+                  readOnly
+                  value={shownToken}
+                  aria-label="Muse token"
+                  onFocus={(e) => e.target.select()}
+                  className={`${inputCls} min-w-0 flex-1 font-mono text-[13px]`}
+                />
+                <button
+                  type="button"
+                  onClick={() => void copyToken()}
+                  className={saveBtnCls}
+                >
+                  {t("set.museCopy")}
+                </button>
+              </div>
+              {copyState === "copied" && (
+                <p className="mt-1 text-sm font-bold text-[var(--ok)]">
+                  {t("set.museCopied")}
+                </p>
+              )}
+              {copyState === "failed" && (
+                <p className="mt-1 text-sm font-semibold text-[var(--danger)]">
+                  {t("set.museCopyFail")}
+                </p>
+              )}
+              <button
+                type="button"
+                onClick={() => setShownToken("")}
+                className="mt-2 text-sm font-semibold text-[var(--accent)] underline underline-offset-2"
+              >
+                {t("set.museTokenDone")}
+              </button>
+            </div>
+          )}
+
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            {!data.hasToken && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => generate.mutate()}
+                className={saveBtnCls}
+              >
+                {t("set.museGenerate")}
+              </button>
+            )}
+            {data.hasToken && confirming === "" && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setConfirming("regenerate")}
+                  className="rounded-lg bg-[var(--surface-alt)] px-4 py-2.5 text-sm font-bold text-[var(--text)] disabled:opacity-50"
+                >
+                  {t("set.museRegenerate")}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setConfirming("revoke")}
+                  className="rounded-lg bg-[var(--danger-bg)] px-4 py-2.5 text-sm font-bold text-[var(--danger)] disabled:opacity-50"
+                >
+                  {t("set.museRevoke")}
+                </button>
+              </>
+            )}
+            {confirming !== "" && (
+              <>
+                <span className="w-full text-sm font-semibold text-[var(--danger)]">
+                  {confirming === "regenerate"
+                    ? t("set.museRegenerateConfirm")
+                    : t("set.museRevokeConfirm")}
+                </span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    confirming === "regenerate"
+                      ? generate.mutate()
+                      : revoke.mutate()
+                  }
+                  className="rounded-lg bg-[var(--danger)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50"
+                >
+                  {confirming === "regenerate"
+                    ? t("set.museRegenerate")
+                    : t("set.museRevoke")}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setConfirming("")}
+                  className="rounded-lg bg-[var(--surface-alt)] px-4 py-2.5 text-sm font-semibold text-[var(--text)] disabled:opacity-50"
+                >
+                  {t("common.cancel")}
+                </button>
+              </>
+            )}
+          </div>
+
+          <p className="mt-4 text-sm text-[var(--text)]">
+            <span className="font-semibold">{t("set.museLastUsed")}:</span>{" "}
+            {data.lastUsedAt ? (
+              <span className="tabular-nums">
+                {fmtDateTime(data.lastUsedAt)}
+                {data.lastEndpoint ? ` · ${data.lastEndpoint}` : ""}
+              </span>
+            ) : (
+              <span className="text-[var(--dim)]">{t("set.museNeverUsed")}</span>
+            )}
+          </p>
+
+          {data.recentCalls.length > 0 && (
+            <>
+              <h3 className="mt-4 text-sm font-extrabold text-[var(--text)]">
+                {t("set.museRecent")}
+              </h3>
+              <ul className="mt-1 divide-y divide-[var(--border)]">
+                {data.recentCalls.map((call, i) => (
+                  <li
+                    key={`${call.at}-${i}`}
+                    className="flex flex-wrap items-baseline gap-x-2 py-1.5 text-[13px]"
+                  >
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-xs font-bold tabular-nums ${
+                        call.status >= 200 && call.status < 300
+                          ? "bg-[var(--ok-bg)] text-[var(--ok)]"
+                          : "bg-[var(--danger-bg)] text-[var(--danger)]"
+                      }`}
+                    >
+                      {num(call.status)}
+                    </span>
+                    <span className="font-mono text-[var(--text)]">
+                      {call.endpoint}
+                    </span>
+                    <span className="ml-auto tabular-nums text-[var(--dim)]">
+                      {fmtDateTime(call.at)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </>
+      )}
+
+      <SectionError error={error} />
+      <div className="mt-3">
+        <SavedTick show={saved && !toggle.isPending} />
       </div>
     </section>
   );

@@ -40,6 +40,13 @@ import {
   prepareAiImage,
   type AiAttendanceResult,
 } from "./aiAttendance";
+import {
+  MUSE_PERMISSION_KEY,
+  generateAndStoreMuseToken,
+  loadMuseConnectionState,
+  revokeMuseToken,
+  setMuseConnectionEnabled,
+} from "./museApi";
 
 const voidResponse = z.object({ ok: z.literal(true) });
 
@@ -1169,7 +1176,19 @@ const PERMISSION_SECTIONS: {
   {
     section: "settings",
     label: "Settings",
-    keys: [{ key: "settings.access", label: "Settings ဝင်ရန်" }],
+    keys: [
+      { key: "settings.access", label: "Settings ဝင်ရန်" },
+      // Muse read-only connection (Pyae, 2026-12-12): managing the
+      // on/off switch + Bearer token Muse reads reports with. Its
+      // OWN toggle per the standing rule — default off for every
+      // non-Admin role (Admin always holds every key). The toggle
+      // alone also opens the Settings tab, onto the Muse Connection
+      // section only (the rest of Settings stays settings.access).
+      {
+        key: "settings.muse_connection",
+        label: "Muse Connection စီမံရန် (report read-only token)",
+      },
+    ],
   },
 ];
 
@@ -13012,6 +13031,94 @@ export const Actions = {
           };
         }),
       };
+    },
+  }),
+
+  getMuseConnection: defineAction({
+    description:
+      "Muse read-only connection state (Settings → Muse Connection — Pyae, 2026-12-12): the on/off switch (default OFF), whether a Bearer token exists and who/when generated it, the last time Muse read a report (time + endpoint), and the latest 10 API calls (endpoint + HTTP status + time). The token itself and its hash are NEVER returned — the token is shown once at generate time only. Permission-gated: settings.muse_connection (Admin always).",
+    request: z.object({ viewerAuth }),
+    response: z.object({
+      enabled: z.boolean(),
+      hasToken: z.boolean(),
+      tokenCreatedAt: z.string().nullable(),
+      tokenCreatedBy: z.string(),
+      lastUsedAt: z.string().nullable(),
+      lastEndpoint: z.string(),
+      recentCalls: z.array(
+        z.object({
+          endpoint: z.string(),
+          status: z.number(),
+          at: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        MUSE_PERMISSION_KEY,
+        "Muse Connection စီမံခွင့်",
+      );
+      return loadMuseConnectionState(ctx);
+    },
+  }),
+
+  updateMuseConnection: defineAction({
+    description:
+      "Flips the Muse read-only connection master switch (Settings → Muse Connection — Pyae, 2026-12-12). Stored in app_settings as muse_connection_enabled, OFF by default. OFF = the production POS refuses every GET /api/muse/* call with 403, token or not; ON = Muse may read reports with the Bearer token, only when Pyae asks it in chat (nothing scheduled or proactive, no write endpoints exist). Permission-gated: settings.muse_connection (Admin always).",
+    request: z.object({
+      enabled: z.boolean(),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), enabled: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; enabled: boolean }> {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        MUSE_PERMISSION_KEY,
+        "Muse Connection စီမံခွင့်",
+      );
+      await setMuseConnectionEnabled(ctx, args.enabled);
+      ctx.invalidateQueries();
+      return { ok: true as const, enabled: args.enabled };
+    },
+  }),
+
+  generateMuseToken: defineAction({
+    description:
+      "Generates a NEW Muse read-only Bearer token (Settings → Muse Connection — Pyae, 2026-12-12) and returns it ONCE for the Admin to copy into Muse; only its SHA-256 hash is stored server-side, so it can never be shown again. Regenerating kills the previous token immediately. Permission-gated: settings.muse_connection (Admin always).",
+    request: z.object({ viewerAuth }),
+    response: z.object({ ok: z.literal(true), token: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; token: string }> {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        MUSE_PERMISSION_KEY,
+        "Muse Connection စီမံခွင့်",
+      );
+      const createdBy = await verifiedLoginName(ctx, args.viewerAuth);
+      const token = await generateAndStoreMuseToken(ctx, createdBy);
+      ctx.invalidateQueries();
+      return { ok: true as const, token };
+    },
+  }),
+
+  revokeMuseToken: defineAction({
+    description:
+      "Revokes the Muse read-only Bearer token (Settings → Muse Connection — Pyae, 2026-12-12): the stored hash is cleared, so every presented token is refused from the next call. The on/off switch is left as it is; generate a new token to reconnect Muse. Permission-gated: settings.muse_connection (Admin always).",
+    request: z.object({ viewerAuth }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        MUSE_PERMISSION_KEY,
+        "Muse Connection စီမံခွင့်",
+      );
+      await revokeMuseToken(ctx);
+      ctx.invalidateQueries();
+      return { ok: true as const };
     },
   }),
 

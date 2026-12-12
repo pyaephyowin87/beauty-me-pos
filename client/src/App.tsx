@@ -213,7 +213,9 @@ const TAB_ACCESS: Record<Tab, string[] | null> = {
   // payslips; view_all/manage/fine widen it. Entering always re-asks
   // the account's own password (HrmScreen gate).
   hrm: ["hrm.my_salary", "hrm.view_all", "hrm.manage", "hrm.fine"],
-  settings: ["settings.access"],
+  // settings.muse_connection alone also opens the tab — onto the
+  // Muse Connection section only (SettingsScreen hides the rest).
+  settings: ["settings.access", "settings.muse_connection"],
 };
 
 const TABS: { id: Tab; labelKey: string }[] = [
@@ -267,7 +269,8 @@ function Shell({
   // the login has no view/working permission for does not exist for
   // that login at all — no Purchase tab without purchase.view, no
   // Settings/Users without their keys (Admin-only by default).
-  const canSettings = can("settings.access");
+  const canSettings =
+    can("settings.access") || can("settings.muse_connection");
   const canUsers = can("users.view") || can("roles.view");
   const visibleTabs = TABS.filter((tb) => {
     const keys = TAB_ACCESS[tb.id];

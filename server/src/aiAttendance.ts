@@ -21,6 +21,11 @@
 //    − 9h, 30-minute blocks).
 //  - Day OT comes from handwritten OT marks / summary, never POW
 //    alone.
+//  - Staff write the Time out deduction as "Time off" too, often
+//    with a Burmese duration ("Time off - နာရီဝက်" = 30 min) —
+//    that handwritten figure wins over the printed EarlHrs total
+//    (live test 2026-12-12: handwritten 30 vs printed 22; the AI
+//    left Time out 0 calling the Burmese unreadable).
 //  - Uncertain figures come back confidence "low" so the preview
 //    highlights them for the Admin to check against the photo.
 
@@ -60,11 +65,12 @@ export function buildAttendanceAiPrompt(args: {
   period: string;
 }): string {
   return [
-    "You are reading ONE employee's monthly fingerprint attendance sheet photo for a Myanmar shop's payroll. The sheet is an 'Employees DateWise Performance Report': header with Empcode / CardNo / Name and a report date range, one printed row per day (Date, Shift 001/OFF, ArrTim, LateHrs, DepTim, EarlHrs, WrkHrs, OvTim, Present, Absent, Paid_Lv, UnPaidLv, PrsAbs P/A/POW/MIS, Remarks), handwritten marks on some rows (e.g. OT, off), and a handwritten summary below the table written by the staff member after re-checking (Day OT days, Time OT hours, Late, Unpaid Leave days, Time out hours).",
+    "You are reading ONE employee's monthly fingerprint attendance sheet photo for a Myanmar shop's payroll. The sheet is an 'Employees DateWise Performance Report': header with Empcode / CardNo / Name and a report date range, one printed row per day (Date, Shift 001/OFF, ArrTim, LateHrs, DepTim, EarlHrs, WrkHrs, OvTim, Present, Absent, Paid_Lv, UnPaidLv, PrsAbs P/A/POW/MIS, Remarks), handwritten marks on some rows (e.g. OT, off), and a handwritten summary below the table written by the staff member after re-checking (Day OT days, Time OT hours, Late, Unpaid Leave days, Time out hours — staff often label Time out as 'Time off' and write its amount in Burmese).",
     `This sheet should belong to employee "${args.employeeName}" for salary month ${args.period}. If the printed name or report month clearly differs, add a warning (in Burmese) saying so.`,
     "",
     "Fill record_attendance_summary with these rules, in priority order:",
     "1. HANDWRITTEN SUMMARY WINS. The handwritten summary at the bottom is the staff-checked, approved figures — when it states a figure (Day OT days, Time OT, Late, Unpaid Leave days, Time out), use exactly that value with source 'handwritten'. Convert Time OT / Time out hours to minutes (e.g. 2 hrs = 120, 1.5 hrs = 90). Transcribe all handwriting below the table into handwrittenText exactly as written.",
+    "1b. 'TIME OFF' MEANS TIME OUT. In the handwritten summary, 'Time off', 'Time out' and 'အစောပြန်' (leaving early) all mean the same thing: the Time out deduction, recorded in timeOutMinutes. A summary line like 'Time off - နာရီဝက်' is Time out = 30 minutes — it is NOT a day off and NOT paid/unpaid leave (an 'off' mark on a daily row is a different thing). Burmese duration words in any handwritten figure: နာရီဝက် = half an hour = 30 minutes; တစ်နာရီ or ၁ နာရီ = 1 hour = 60 minutes; တစ်နာရီခွဲ = 1.5 hours = 90 minutes; နာရီ = hour(s), မိနစ် = minute(s) (e.g. ၄၅ မိနစ် = 45 minutes); Burmese numerals ၀၁၂၃၄၅၆၇၈၉ are 0123456789. When the handwritten Time off / Time out value differs from the printed EarlHrs total, the handwritten value WINS (source 'handwritten' — it is the staff-checked figure; e.g. handwritten နာရီဝက် = 30 beats a printed EarlHrs total of 22), and add a Burmese warning naming both numbers. If you can read the Burmese duration, record it with confidence 'high' — do not leave Time out 0 or call Burmese handwriting unreadable when it matches the words above.",
     "2. When the handwritten summary does not state a figure, compute it from the printed rows (source 'computed'): presentDays = rows with PrsAbs P or POW (POW = present on weekly off, counts as present); paidLeaveDays = sum of Paid_Lv; unpaidLeaveDays = sum of UnPaidLv, or absent days (PrsAbs A) minus paid leave when UnPaidLv is blank; lateMinutes = sum of LateHrs; timeOutMinutes = sum of EarlHrs.",
     "3. MIS TRAP: rows with PrsAbs MIS or Remarks MIS are missing-punch days — their LateHrs (about 08:01) and EarlHrs must NEVER be counted as late / time out. Exclude them from lateMinutes and timeOutMinutes, list their dates in misDays, and add a Burmese warning that MIS days were excluded and the Admin should check those days were really worked.",
     "4. OvTim TRAP: the device OvTim does NOT deduct the 1-hour lunch, so NEVER use OvTim as Time OT. If Time OT must be computed, per worked day (not MIS, not absent, not a Day OT day) take DepTim − ArrTim − 9 hours (8 work + 1 lunch), ignore negative results, round each day to 30-minute blocks (under 30 min = 0, 30–50 min = 30, over 50 min = 60, per hour remainder), then sum.",

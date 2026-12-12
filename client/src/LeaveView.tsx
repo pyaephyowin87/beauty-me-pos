@@ -28,7 +28,7 @@ type Balance = LeaveHome["annual"];
 type OnBehalfStaff = LeaveHome["onBehalfStaff"][number];
 
 const inputCls =
-  "w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-[var(--text)]";
+  "w-full min-w-0 max-w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-[var(--text)]";
 const labelCls = "text-xs font-semibold text-[var(--dim)]";
 const cardCls =
   "rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[0_1px_3px_rgba(0,0,0,0.05)]";
@@ -338,6 +338,11 @@ function LeaveRequestForm({
   const { viewerAuth } = useAuth();
   const [staffId, setStaffId] = useState<number | null>(null);
   const selectedStaff = staffOptions?.find((s) => s.userId === staffId);
+  // On-behalf form (Pyae, 2026-12-12): until a staff member is
+  // picked — including when no permanent staff exist yet — the rest
+  // of the form is dimmed + disabled so it clearly cannot be used.
+  // The own-request form (no staffOptions) is never locked.
+  const locked = staffOptions !== undefined && !selectedStaff;
   const [type, setType] = useState<"annual" | "medical">("annual");
   const [half, setHalf] = useState<"full" | "half">("full");
   const [startDate, setStartDate] = useState(todayStr());
@@ -469,6 +474,23 @@ function LeaveRequestForm({
               )}
             </>
           ))}
+        {locked && staffOptions && staffOptions.length > 0 && (
+          <p className="text-xs font-semibold text-[var(--warn)]">
+            {L(
+              "ဝန်ထမ်း အရင်ရွေးပြီးမှ အောက်က form ကို ဖြည့်နိုင်ပါမယ်။",
+              "Choose a staff member first — then the form below unlocks.",
+            )}
+          </p>
+        )}
+        {/* Dimmed + disabled until a staff member is selected
+            (on-behalf form only; fieldset disabled covers the
+            segmented buttons, inputs and submit in one go). */}
+        <fieldset
+          disabled={locked}
+          className={`m-0 min-w-0 space-y-3 border-0 p-0 ${
+            locked ? "pointer-events-none opacity-50" : ""
+          }`}
+        >
         <Segmented
           ariaLabel={L("Leave အမျိုးအစား", "Leave type")}
           value={type}
@@ -487,8 +509,17 @@ function LeaveRequestForm({
             { value: "half", label: L("နေ့ဝက် 0.5", "Half day 0.5") },
           ]}
         />
-        <div className={`grid gap-2.5 ${half === "full" ? "grid-cols-2" : "grid-cols-1"}`}>
-          <div>
+        {/* minmax(0,1fr) + min-w-0: iOS date inputs have a wide
+            intrinsic width — without this the To field overflows
+            the card's right edge on phone (Pyae's screenshot). */}
+        <div
+          className={`grid gap-2.5 ${
+            half === "full"
+              ? "grid-cols-[minmax(0,1fr)_minmax(0,1fr)]"
+              : "grid-cols-[minmax(0,1fr)]"
+          }`}
+        >
+          <div className="min-w-0">
             <label className={labelCls} htmlFor={`${idPrefix}-start`}>
               {half === "half" ? L("ရက်စွဲ", "Date") : L("စရက်", "From")}
             </label>
@@ -505,7 +536,7 @@ function LeaveRequestForm({
             />
           </div>
           {half === "full" && (
-            <div>
+            <div className="min-w-0">
               <label className={labelCls} htmlFor={`${idPrefix}-end`}>
                 {L("ပြီးဆုံးရက်", "To")}
               </label>
@@ -546,8 +577,8 @@ function LeaveRequestForm({
                 "Clinic fee reimbursed up to 10,000 Ks — once per month.",
               )}
             </p>
-            <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
-              <div>
+            <div className="mt-2.5 grid grid-cols-[minmax(0,1fr)] gap-2.5 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+              <div className="min-w-0">
                 <label className={labelCls} htmlFor={`${idPrefix}-clinic-fee`}>
                   {L("ဆေးခန်းဖိုး (Ks)", "Clinic fee (Ks)")}
                 </label>
@@ -562,7 +593,7 @@ function LeaveRequestForm({
                   className={`${inputCls} mt-1 tabular-nums`}
                 />
               </div>
-              <div>
+              <div className="min-w-0">
                 <span className={labelCls}>{L("ဆေးခန်းစာရွက် ပုံ", "Clinic paper photo")}</span>
                 <input
                   ref={fileRef}
@@ -644,6 +675,7 @@ function LeaveRequestForm({
             "Days beyond your accrued balance become Unpaid Leave (deducted from salary). Attendance allowance is lost in a leave month.",
           )}
         </p>
+        </fieldset>
       </div>
     </section>
   );

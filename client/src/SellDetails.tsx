@@ -122,6 +122,8 @@ export function SellDetailsModal({
         note: v.note,
         paidAt: v.paidAt || undefined,
         image: v.image,
+        statementImage: v.statementImage,
+        aiCheck: v.aiCheck,
         // Split transfer: every entered line in one save (server
         // checks the lines' total against the remaining due).
         lines: v.lines?.map((l) => ({
@@ -130,6 +132,8 @@ export function SellDetailsModal({
           note: l.note,
           paidAt: l.paidAt || undefined,
           image: l.image,
+          statementImage: l.statementImage,
+          aiCheck: l.aiCheck,
         })),
         viewerAuth,
       });
@@ -147,6 +151,9 @@ export function SellDetailsModal({
         paidAt: v.paidAt || undefined,
         image: v.image,
         removeImage: v.removeImage,
+        statementImage: v.statementImage,
+        removeStatementImage: v.removeStatementImage,
+        aiCheck: v.aiCheck,
         viewerAuth,
       });
     },
@@ -735,12 +742,14 @@ export function SellDetailsModal({
                     note: form.payment.note,
                     paidAt: form.payment.paidAt.slice(0, 10),
                     imageUrl: form.payment.imageUrl,
+                    statementImageUrl: form.payment.statementImageUrl,
                   }
             }
             maxAmount={
               form.mode === "add" ? s.dueAmount : s.dueAmount + form.payment.amount
             }
             allowMultiple={form.mode === "add"}
+            saleAiCheck={{ saleId }}
             error={formError}
             pending={addMut.isPending || editMut.isPending}
             onSubmit={(v) =>

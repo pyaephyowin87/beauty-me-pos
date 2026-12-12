@@ -74,6 +74,7 @@ export function SettingsScreen() {
       <LocationsSection />
       <ShippingSection />
       <PaymentMethodsSection />
+      <AiPaymentSection />
       <MessengerPagesSection />
       <InvoiceSection />
       <PrintersSection />
@@ -737,6 +738,156 @@ function PaymentMethodsSection() {
               return setError(t("set.paymentMethodErrVisible"));
             setError("");
             save.mutate(list);
+          }}
+          disabled={save.isPending}
+          className={saveBtnCls}
+        >
+          {save.isPending ? t("common.saving") : t("common.save")}
+        </button>
+        <SavedTick show={saved && !save.isPending} />
+      </div>
+    </section>
+  );
+}
+
+// ---------------- AI Payment Check ----------------
+
+/** Banking AI payment verification settings (Pyae, 2026-12-12):
+ * on/off toggle + shop receiver-name list. The toggle saves
+ * immediately (like the HRM AI switch); names save with the Save
+ * button. OFF = no Anthropic call ever, manual checking only. */
+function AiPaymentSection() {
+  const { settings } = useLocations();
+  const { viewerAuth } = useAuth();
+  const { t } = useLang();
+  const qc = useQueryClient();
+  const ai = settings?.aiPaymentCheck;
+  const [names, setNames] = useState<string[] | null>(null);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    if (names === null && ai) setNames([...ai.receiverNames]);
+  }, [ai, names]);
+
+  const save = useMutation({
+    mutationFn: async (args: { enabled: boolean; receiverNames: string[] }) =>
+      await api.updateAiPaymentSettings({ ...args, viewerAuth }),
+    onSuccess: () => {
+      setError("");
+      setSaved(true);
+      qc.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  if (!ai || names === null) return null;
+
+  const patch = (i: number, value: string) => {
+    setNames(names.map((m, j) => (j === i ? value : m)));
+    setSaved(false);
+  };
+  const cleanNames = () => names.map((m) => m.trim()).filter(Boolean);
+
+  return (
+    <section className={cardCls} aria-label={t("set.aiPayment")}>
+      <h2 className="text-base font-extrabold text-[var(--text)]">
+        {t("set.aiPayment")}
+      </h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">{t("set.aiPaymentNote")}</p>
+      <div className="mt-3 flex flex-wrap items-center gap-3">
+        <span
+          className={`rounded px-2 py-0.5 text-[11px] font-bold ${
+            ai.enabled
+              ? "bg-[var(--ok-bg)] text-[var(--ok)]"
+              : "bg-[var(--surface-alt)] text-[var(--dim)]"
+          }`}
+        >
+          {ai.enabled ? t("set.aiPaymentOn") : t("set.aiPaymentOff")}
+          {ai.model ? ` · ${ai.model}` : ""}
+        </span>
+        <button
+          type="button"
+          aria-pressed={ai.enabled}
+          aria-label={t("set.aiPayment")}
+          disabled={save.isPending}
+          onClick={() => {
+            const list = cleanNames();
+            if (list.length === 0) return setError(t("set.aiPaymentErrEmpty"));
+            setError("");
+            save.mutate({ enabled: !ai.enabled, receiverNames: list });
+          }}
+          className="rounded-lg bg-[var(--surface-alt)] px-4 py-2.5 text-sm font-bold text-[var(--text)] disabled:opacity-50"
+        >
+          {ai.enabled ? t("set.aiPaymentTurnOff") : t("set.aiPaymentTurnOn")}
+        </button>
+      </div>
+      <p
+        className={`mt-2 text-[13px] font-semibold ${
+          ai.keyConfigured ? "text-[var(--ok)]" : "text-[var(--warn)]"
+        }`}
+      >
+        {ai.keyConfigured ? t("set.aiPaymentKeyOn") : t("set.aiPaymentKeyOff")}
+      </p>
+      <p className="mt-4 text-sm font-bold text-[var(--text)]">
+        {t("set.aiPaymentReceivers")}
+      </p>
+      <DataTable ariaLabel={t("set.aiPaymentReceivers")} minWidth={520}>
+        <thead>
+          <tr>
+            <Th>{t("set.aiPaymentReceivers")}</Th>
+            <Th>Action</Th>
+          </tr>
+        </thead>
+        <tbody>
+          {names.map((m, i) => (
+            <tr key={i}>
+              <Td>
+                <input
+                  {...FIELDS.updateAiPaymentSettings.receiverNames}
+                  value={m}
+                  onChange={(e) => patch(i, e.target.value)}
+                  aria-label={`${t("set.aiPaymentReceivers")} ${i + 1}`}
+                  className={inputCls}
+                />
+              </Td>
+              <Td>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNames(names.filter((_, j) => j !== i));
+                    setSaved(false);
+                  }}
+                  aria-label={`${t("set.aiPaymentReceiverRemove")} — ${m || i + 1}`}
+                  className="shrink-0 whitespace-nowrap rounded-lg bg-[var(--danger-bg)] px-3 py-2.5 text-sm font-bold text-[var(--danger)]"
+                >
+                  {t("set.aiPaymentReceiverRemove")}
+                </button>
+              </Td>
+            </tr>
+          ))}
+        </tbody>
+      </DataTable>
+      <button
+        type="button"
+        onClick={() => {
+          setNames([...names, ""]);
+          setSaved(false);
+        }}
+        className="mt-3 rounded-lg bg-[var(--surface-alt)] px-4 py-2.5 text-sm font-bold text-[var(--text)]"
+      >
+        {t("set.aiPaymentReceiverAdd")}
+      </button>
+      <SectionError error={error} />
+      <div className="mt-4 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            const list = cleanNames();
+            if (list.length === 0 || list.length !== names.length)
+              return setError(t("set.aiPaymentErrEmpty"));
+            setError("");
+            save.mutate({ enabled: ai.enabled, receiverNames: list });
           }}
           disabled={save.isPending}
           className={saveBtnCls}

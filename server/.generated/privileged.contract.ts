@@ -139,6 +139,42 @@ export const websiteSyncContracts = definePrivilegedContracts({
     // Vision read of a dense sheet can take 10–30s+.
     timeoutMs: 120000,
   },
+  readPaymentImagesAi: {
+    request: z.object({
+      // Two evidence photos (customer transfer screenshot + bank
+      // statement line), base64, media types sniffed in action
+      // code. The extraction prompt is built in action code; the
+      // key never leaves here. Same env/model as the attendance
+      // read (ANTHROPIC_API_KEY / ANTHROPIC_MODEL, default
+      // claude-sonnet-5-5).
+      screenshot: z.object({
+        dataBase64: z.string().min(1).max(14000000),
+        mimeType: z.enum([
+          "image/jpeg",
+          "image/png",
+          "image/webp",
+          "image/gif",
+        ]),
+      }),
+      statement: z.object({
+        dataBase64: z.string().min(1).max(14000000),
+        mimeType: z.enum([
+          "image/jpeg",
+          "image/png",
+          "image/webp",
+          "image/gif",
+        ]),
+      }),
+      prompt: z.string().min(1).max(8000),
+    }),
+    response: z.object({
+      configured: z.boolean(),
+      status: z.number(),
+      body: z.string().max(200000),
+      model: z.string(),
+    }),
+    timeoutMs: 120000,
+  },
   fetchWebsiteOrderScreenshot: {
     request: z.object({
       settingsUrl: z.string().max(500),

@@ -466,6 +466,36 @@ const STRINGS: Record<string, Entry> = {
     my: "Payment method အနည်းဆုံး ၁ ခု ပြထားရပါမယ် — အကုန် ဖျောက်လို့ မရပါ",
     en: "At least one payment method must stay visible",
   },
+  "set.aiPayment": {
+    my: "AI Payment Check — Banking ငွေဝင် AI တိုက်စစ်မှု",
+    en: "AI Payment Check",
+  },
+  "set.aiPaymentNote": {
+    my: "Due ဘောင်ချာကို Banking (KBZPay / CB Pay / AYA Pay / Bank Transfer) နဲ့ Paid လုပ်တဲ့အခါ customer screenshot + bank statement ပုံ ၂ ပုံ attach လိုက်ရင် AI က ပမာဏ၊ လက်ခံသူနာမည်၊ statement စာကြောင်းနဲ့ သုံးပြီးသားပုံ ဟုတ်/မဟုတ် တိုက်စစ်ပေးမယ်။ အစိမ်းဆို ကိုက်တယ်၊ အနီဆို မကိုက်/သုံးပြီးသား — ဒါပေမယ့် Paid လုပ်လို့တော့ ရတယ်၊ သတိပေးချက်နဲ့ လုပ်တဲ့သူ မှတ်တမ်းထဲ ကျန်မယ်။ AI က Paid အလိုအလျောက် မလုပ်ပါ — Account ကပဲ နှိပ်ရမယ်။ Cash က မစစ်ပါ။ ပိတ်ထားရင် AI လုံးဝ မခေါ်ပါ၊ credit မကုန်ပါ။",
+    en: "When a Due voucher is paid by Banking (KBZPay / CB Pay / AYA Pay / Bank Transfer), attaching the customer screenshot + bank statement photo lets AI cross-check amount, receiver name, the statement line, and reused evidence. Green = match, red = mismatch/duplicate — saving past red is allowed and the warning + who proceeded stay on record. AI never marks Paid by itself. Cash is not checked. OFF = no AI call, no credit.",
+  },
+  "set.aiPaymentOn": { my: "ဖွင့်ထားတယ် (ON)", en: "On" },
+  "set.aiPaymentOff": { my: "ပိတ်ထားတယ် (OFF)", en: "Off" },
+  "set.aiPaymentTurnOn": { my: "ဖွင့်မယ်", en: "Turn on" },
+  "set.aiPaymentTurnOff": { my: "ပိတ်မယ်", en: "Turn off" },
+  "set.aiPaymentKeyOn": {
+    my: "API key ထည့်ထားပြီး — AI စစ်လို့ ရပါပြီ။ ပုံ ၂ ပုံက Anthropic (Claude) ဆီ ပို့ရတာမို့ customer နာမည်/ပမာဏ ပါသွားမယ်။",
+    en: "API key is set — AI checks can run. The two photos go to Anthropic (Claude), so customer name/amount leave the server.",
+  },
+  "set.aiPaymentKeyOff": {
+    my: "API key မထည့်ရသေးဘူး — server (Render) မှာ ANTHROPIC_API_KEY ထည့်ပြီးမှ AI စစ်လို့ ရပါမယ်။ အခုတော့ ကိုယ်တိုင် တိုက်စစ်တဲ့ ပုံစံပဲ အလုပ်လုပ်မယ်။",
+    en: "No API key yet — set ANTHROPIC_API_KEY on the server (Render) to enable AI checks. Until then, manual checking only.",
+  },
+  "set.aiPaymentReceivers": {
+    my: "ဆိုင်ရဲ့ လက်ခံသူနာမည်များ (screenshot ထဲက လက်ခံသူ ဒီစာရင်းနဲ့ ကိုက်ရမယ်)",
+    en: "Shop receiver names (the screenshot receiver must match one)",
+  },
+  "set.aiPaymentReceiverAdd": { my: "+ နာမည် ထပ်ထည့်မယ်", en: "+ Add name" },
+  "set.aiPaymentReceiverRemove": { my: "ဖယ်မယ်", en: "Remove" },
+  "set.aiPaymentErrEmpty": {
+    my: "လက်ခံသူ နာမည် အနည်းဆုံး တစ်ခု ပါရပါမယ် — အလွတ်တွေ ဖြည့်ပါ / ဖယ်ပါ",
+    en: "At least one receiver name is required — fill in or remove blank rows",
+  },
   "set.pages": { my: "Messenger Pages — Page စာရင်း", en: "Messenger Pages" },
   "set.pagesNote": {
     my: "Sell screen မှာ Source ကို Messenger ရွေးရင် ပြမယ့် Page list ပါ။ နာမည်ပြောင်း/ဖျက်လိုက်လည်း ဘောင်ချာအဟောင်းတွေမှာ မူရင်းအတိုင်း ကျန်ပါမယ်။",

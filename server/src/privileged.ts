@@ -210,6 +210,42 @@ export const websiteSyncContracts = definePrivilegedContracts({
     // Vision read of a dense sheet can take 10–30s+.
     timeoutMs: 120000,
   },
+  readPaymentImagesAi: {
+    request: z.object({
+      // Two evidence photos (customer transfer screenshot + bank
+      // statement line), base64, media types sniffed in action
+      // code. The extraction prompt is built in action code; the
+      // key never leaves here. Same env/model as the attendance
+      // read (ANTHROPIC_API_KEY / ANTHROPIC_MODEL, default
+      // claude-sonnet-5-5).
+      screenshot: z.object({
+        dataBase64: z.string().min(1).max(14000000),
+        mimeType: z.enum([
+          "image/jpeg",
+          "image/png",
+          "image/webp",
+          "image/gif",
+        ]),
+      }),
+      statement: z.object({
+        dataBase64: z.string().min(1).max(14000000),
+        mimeType: z.enum([
+          "image/jpeg",
+          "image/png",
+          "image/webp",
+          "image/gif",
+        ]),
+      }),
+      prompt: z.string().min(1).max(8000),
+    }),
+    response: z.object({
+      configured: z.boolean(),
+      status: z.number(),
+      body: z.string().max(200000),
+      model: z.string(),
+    }),
+    timeoutMs: 120000,
+  },
   fetchWebsiteOrderScreenshot: {
     request: z.object({
       settingsUrl: z.string().max(500),
@@ -390,6 +426,119 @@ const ATTENDANCE_AI_TOOL = {
   },
 } as const;
 
+/** Structured-output tool for the Banking payment check (Pyae,
+ * 2026-12-12): extraction only — screenshot fields + statement
+ * line fields + Burmese warnings. The verdict (amount / receiver /
+ * statement / duplicate) is deterministic action code
+ * (server/src/aiPayment.ts), never the model's judgement. Same
+ * inlined plain-keyword schema style as the attendance tool. */
+const PAYMENT_AI_TOOL = {
+  name: "record_payment_check",
+  description:
+    "Record the payment details extracted from the customer transfer screenshot (image 1) and the bank statement credit line (image 2), with Burmese warnings for anything unreadable.",
+  input_schema: {
+    type: "object",
+    properties: {
+      screenshot: {
+        type: "object",
+        properties: {
+          amount: { type: ["number", "null"] },
+          dateTime: { type: "string" },
+          receiverName: { type: "string" },
+          receiverAccount: { type: "string" },
+          senderName: { type: "string" },
+          txnRef: { type: "string" },
+        },
+        required: [
+          "amount",
+          "dateTime",
+          "receiverName",
+          "receiverAccount",
+          "senderName",
+          "txnRef",
+        ],
+      },
+      statement: {
+        type: "object",
+        properties: {
+          amount: { type: ["number", "null"] },
+          date: { type: "string" },
+          reference: { type: "string" },
+          description: { type: "string" },
+        },
+        required: ["amount", "date", "reference", "description"],
+      },
+      warnings: { type: "array", items: { type: "string" } },
+    },
+    required: ["screenshot", "statement", "warnings"],
+  },
+} as const;
+
+type AnthropicVisionResult = {
+  configured: boolean;
+  status: number;
+  body: string;
+  model: string;
+};
+
+/** One Anthropic Messages vision call shared by the attendance
+ * read and the payment check. No key → configured:false and NO
+ * network call. Round-2 400 lessons (2026-12-12, claude-sonnet-5-5)
+ * apply to both: NO temperature (newest models reject sampling
+ * params), NO forced tool_choice (conflicts with thinking, on by
+ * default — auto choice + the prompt's "answer only through the
+ * tool" + the parsers' text-JSON fallback cover both shapes),
+ * max_tokens 8192 (thinking tokens count against it). */
+async function anthropicVisionCall(args: {
+  tool: typeof ATTENDANCE_AI_TOOL | typeof PAYMENT_AI_TOOL;
+  images: { dataBase64: string; mimeType: string }[];
+  prompt: string;
+}): Promise<AnthropicVisionResult> {
+  const { apiKey, model } = anthropicConfig();
+  if (!apiKey) return { configured: false, status: 0, body: "", model };
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 8192,
+        tools: [args.tool],
+        messages: [
+          {
+            role: "user",
+            content: [
+              ...args.images.map((img) => ({
+                type: "image",
+                source: {
+                  type: "base64",
+                  media_type: img.mimeType,
+                  data: img.dataBase64,
+                },
+              })),
+              { type: "text", text: args.prompt },
+            ],
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(110000),
+    });
+    const body = (await res.text()).slice(0, 200000);
+    return { configured: true, status: res.status, body, model };
+  } catch (e) {
+    return {
+      configured: true,
+      status: 0,
+      body: e instanceof Error ? e.message : "AI ကို ဆက်သွယ်လို့ မရပါ",
+      model,
+    };
+  }
+}
+
 export const websiteSyncHandlers = definePrivilegedHandlers(
   websiteSyncContracts,
   {
@@ -569,65 +718,20 @@ export const websiteSyncHandlers = definePrivilegedHandlers(
       return { keyConfigured: apiKey !== "", model };
     },
     async readAttendanceSheetAi(args) {
-      const { apiKey, model } = anthropicConfig();
-      // No key → refuse with configured:false, NO network call.
-      if (!apiKey)
-        return { configured: false, status: 0, body: "", model };
-      try {
-        const res = await fetch("https://api.anthropic.com/v1/messages", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-api-key": apiKey,
-            "anthropic-version": "2023-06-01",
-          },
-          // Round-2 400 hunt (2026-12-12, claude-sonnet-5-5):
-          //  - NO temperature: newest models reject sampling
-          //    params outright ("`temperature` is deprecated for
-          //    this model" → 400).
-          //  - NO forced tool_choice: forced tool use conflicts
-          //    with thinking ("Thinking may not be enabled when
-          //    tool_choice forces tool use" → 400) and thinking is
-          //    on by default on this model. Default (auto) choice
-          //    + the prompt's "answer only through the tool" +
-          //    the parser's text-JSON fallback cover both shapes;
-          //    no thinking param is sent either, so nothing here
-          //    depends on one model's thinking defaults.
-          //  - max_tokens 8192: thinking tokens count against it;
-          //    2000 could truncate the tool input mid-object.
-          body: JSON.stringify({
-            model,
-            max_tokens: 8192,
-            tools: [ATTENDANCE_AI_TOOL],
-            messages: [
-              {
-                role: "user",
-                content: [
-                  {
-                    type: "image",
-                    source: {
-                      type: "base64",
-                      media_type: args.mimeType,
-                      data: args.dataBase64,
-                    },
-                  },
-                  { type: "text", text: args.prompt },
-                ],
-              },
-            ],
-          }),
-          signal: AbortSignal.timeout(110000),
-        });
-        const body = (await res.text()).slice(0, 200000);
-        return { configured: true, status: res.status, body, model };
-      } catch (e) {
-        return {
-          configured: true,
-          status: 0,
-          body: e instanceof Error ? e.message : "AI ကို ဆက်သွယ်လို့ မရပါ",
-          model,
-        };
-      }
+      return anthropicVisionCall({
+        tool: ATTENDANCE_AI_TOOL,
+        images: [{ dataBase64: args.dataBase64, mimeType: args.mimeType }],
+        prompt: args.prompt,
+      });
+    },
+    async readPaymentImagesAi(args) {
+      // Image order matters: the prompt calls image 1 the customer
+      // screenshot and image 2 the statement line.
+      return anthropicVisionCall({
+        tool: PAYMENT_AI_TOOL,
+        images: [args.screenshot, args.statement],
+        prompt: args.prompt,
+      });
     },
     async sendTelegramMessage(args) {
       const token = (process.env.TELEGRAM_BOT_TOKEN ?? "").trim();

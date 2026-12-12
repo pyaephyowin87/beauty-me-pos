@@ -951,6 +951,27 @@ export const salePayments = pgTable("sale_payments", {
   // Payment screenshot / receipt photo (Pyae, 2026-12-10): owned blob
   // via ctx.blobs, only the key stored here.
   imageBlobKey: text("image_blob_key"),
+  // Banking AI payment verification (Pyae, 2026-12-12): the bank
+  // statement line photo (second evidence slot, owned blob), the AI
+  // check verdict ("" = not checked / cash, else match / mismatch /
+  // duplicate), the full check record as JSON (extracted screenshot +
+  // statement fields, problems, warnings, model, checked-by/at), who
+  // proceeded past a red result (ai_override_by — "" on a green or
+  // unchecked save), and the duplicate-detection keys: SHA-256 of
+  // each evidence image's bytes plus the extracted fingerprints
+  // (amount+date+sender/txn, amount+date+reference — see
+  // server/src/aiPayment.ts). A later payment reusing the same
+  // screenshot or statement line is flagged red naming this voucher.
+  statementImageBlobKey: text("statement_image_blob_key"),
+  aiCheckStatus: text("ai_check_status").notNull().default(""),
+  aiCheckResult: text("ai_check_result").notNull().default(""),
+  aiOverrideBy: text("ai_override_by").notNull().default(""),
+  aiScreenshotHash: text("ai_screenshot_hash").notNull().default(""),
+  aiStatementHash: text("ai_statement_hash").notNull().default(""),
+  aiFingerprint: text("ai_fingerprint").notNull().default(""),
+  aiStatementFingerprint: text("ai_statement_fingerprint")
+    .notNull()
+    .default(""),
   referenceNo: text("reference_no").notNull().default(""),
   paidAt: timestampMs("paid_at")
     .notNull()

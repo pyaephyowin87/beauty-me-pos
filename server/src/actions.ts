@@ -41,6 +41,15 @@ import {
   type AiAttendanceResult,
 } from "./aiAttendance";
 import {
+  aiPaymentExtracted,
+  buildPaymentAiPrompt,
+  comparePaymentCheck,
+  parseAnthropicPaymentBody,
+  screenshotFingerprint,
+  statementFingerprint,
+  type AiPaymentExtracted,
+} from "./aiPayment";
+import {
   accruedForYear,
   accruedThroughMonth,
   annualLeavePayout,
@@ -672,6 +681,31 @@ const receivePhoto = z.object({
  * record with its own reference no; the lines' TOTAL may not exceed
  * the remaining due (checked in the add handlers). Field limits match
  * the single-payment fields exactly. */
+/** AI payment-check record sent back with an Add / Edit sale
+ * payment save (Pyae, 2026-12-12): what checkSalePaymentAi
+ * extracted + the verdict Account saw. The server RECOMPUTES the
+ * verdict/problems from the extracted fields at save time (amount,
+ * receiver list, duplicate lookup) — the client's verdict is never
+ * trusted for the stored record; `override` only records that
+ * Account pressed the greyed "ဒါပေမယ့် Paid လုပ်မယ်" button. */
+const aiPaymentCheckPayload = z
+  .object({
+    extracted: aiPaymentExtracted,
+    verdict: z.enum(["match", "mismatch", "duplicate"]),
+    problems: z
+      .array(
+        z.object({
+          code: z.string().max(60),
+          message: z.string().max(500),
+        }),
+      )
+      .max(20)
+      .default([]),
+    model: z.string().max(100).default(""),
+    override: z.boolean().default(false),
+  })
+  .optional();
+
 const paymentLine = z.object({
   amount: z.number().int().positive().max(1000000000),
   method: paymentMethod.default("cash"),
@@ -681,6 +715,10 @@ const paymentLine = z.object({
     .regex(/^\d{4}-\d{2}-\d{2}$/)
     .optional(),
   image: paymentImage,
+  // Banking evidence slot 2 + its AI check (sale payments only;
+  // purchase lines simply never send them).
+  statementImage: paymentImage,
+  aiCheck: aiPaymentCheckPayload,
 });
 const paymentLines = z.array(paymentLine).min(1).max(10).optional();
 
@@ -693,6 +731,25 @@ const paymentOut = z.object({
   paidAt: z.string(),
   // Attached payment screenshot / receipt photo URL, null when none.
   imageUrl: z.string().nullable(),
+  // Banking AI check (sale payments, 2026-12-12): statement line
+  // photo URL, verdict ("" = not checked), the stored check record
+  // (extracted fields + problems + who/when, parsed JSON or null),
+  // and who proceeded past a red result. Purchase payments return
+  // the empty defaults.
+  statementImageUrl: z.string().nullable(),
+  aiCheckStatus: z.string(),
+  aiCheck: z
+    .object({
+      extracted: aiPaymentExtracted,
+      problems: z.array(
+        z.object({ code: z.string(), message: z.string() }),
+      ),
+      model: z.string(),
+      checkedBy: z.string(),
+      checkedAt: z.string(),
+    })
+    .nullable(),
+  aiOverrideBy: z.string(),
 });
 
 /** Total paid toward each purchase from its linked purchase_payments. */
@@ -1205,6 +1262,23 @@ const PERMISSION_SECTIONS: {
     ],
   },
   {
+    section: "payments",
+    label: "Payment စစ်ဆေးမှု (Payments)",
+    keys: [
+      // Banking AI payment verification (Pyae, 2026-12-12):
+      // triggering an AI check spends Anthropic credit and sends
+      // the customer screenshot + statement photo to Anthropic, so
+      // it carries its OWN toggle — sell.payment alone does NOT
+      // open it. Seeded to Account (the role that records sale
+      // payments); Admin always holds every key. The Settings
+      // on/off toggle + ANTHROPIC_API_KEY env gate it further.
+      {
+        key: "payments.ai_check",
+        label: "Banking payment AI နဲ့ တိုက်စစ်ရန် (screenshot + statement)",
+      },
+    ],
+  },
+  {
     section: "settings",
     label: "Settings",
     keys: [
@@ -1314,6 +1388,10 @@ const ACCOUNT_PERMISSIONS = [
   "hrm.leave_request",
   "sell.view",
   "sell.payment",
+  // Banking AI payment check (2026-12-12): Account is who records
+  // Due → Paid, so the check seeds to Account (one-time grant for
+  // stored roles in ensureSeedRoles; afterwards Roles editor).
+  "payments.ai_check",
   "stationery.issue",
   "stationery.purchase",
   "stationery.adjust",
@@ -1324,7 +1402,7 @@ const ACCOUNT_PERMISSIONS = [
   "customers.view",
 ];
 const ACCOUNT_DESCRIPTION =
-  "စာရင်းကိုင် — အရောင်း Payment၊ Stationery (ထုတ်/ဝယ်/ရေတွက်/ပစ္စည်း စီမံ)၊ Expense နဲ့ Sell Payment / Expense Report ပဲ ရတယ် (ခွင့်ပြုချက် ၁၃ ခု) — အဝယ် Payment က Admin ပဲ၊ Purchase ကြည့်မရ၊ ရောင်းမရ၊ ဘောင်ချာ ပြင်/ပယ်ဖျက်မရ၊ အရင်းဈေး·အမြတ် မမြင်ရ၊ Transfer လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ";
+  "စာရင်းကိုင် — အရောင်း Payment၊ Stationery (ထုတ်/ဝယ်/ရေတွက်/ပစ္စည်း စီမံ)၊ Expense နဲ့ Sell Payment / Expense Report ပဲ ရတယ် (ခွင့်ပြုချက် ၁၄ ခု) — အဝယ် Payment က Admin ပဲ၊ Purchase ကြည့်မရ၊ ရောင်းမရ၊ ဘောင်ချာ ပြင်/ပယ်ဖျက်မရ၊ အရင်းဈေး·အမြတ် မမြင်ရ၊ Transfer လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ";
 
 /** Starter roles, seeded once when the roles table is empty. Admin-only
  * rule (Pyae, 2026-12-09): except for Admin, nobody sees cost prices /
@@ -1452,6 +1530,13 @@ const HRM_LEAVE_PERMISSIONS_FLAG = "roles_hrm_leave_permissions_2026_12_12";
  * afterwards the Roles editor decides. */
 const HRM_LEAVE_ON_BEHALF_FLAG = "roles_hrm_leave_on_behalf_2026_12_12";
 
+/** One-time flag for the Banking AI payment-check permission
+ * (Pyae, 2026-12-12): stored roles predate payments.ai_check, so
+ * the stored Account role gains it ONCE (Account records Due →
+ * Paid; Admin always holds every key); afterwards the Roles
+ * editor decides. */
+const PAYMENTS_AI_CHECK_FLAG = "roles_payments_ai_check_2026_12_12";
+
 async function setRoleFlag(ctx: Ctx, key: string): Promise<void> {
   const db = ctx.db<typeof schema>();
   await db
@@ -1487,6 +1572,7 @@ async function ensureSeedRoles(ctx: Ctx): Promise<void> {
     await setRoleFlag(ctx, HRM_PERMISSIONS_FLAG);
     await setRoleFlag(ctx, HRM_LEAVE_PERMISSIONS_FLAG);
     await setRoleFlag(ctx, HRM_LEAVE_ON_BEHALF_FLAG);
+    await setRoleFlag(ctx, PAYMENTS_AI_CHECK_FLAG);
     return;
   }
   // No expense.manage backfill for the stored Manager role: the
@@ -1693,6 +1779,30 @@ async function ensureSeedRoles(ctx: Ctx): Promise<void> {
         .where(eq(schema.roles.id, r.id));
     }
     await setRoleFlag(ctx, HRM_LEAVE_ON_BEHALF_FLAG);
+  }
+  // One-time Banking AI payment-check grant (Pyae, 2026-12-12):
+  // see PAYMENTS_AI_CHECK_FLAG above.
+  const [payAiFlag] = await db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, PAYMENTS_AI_CHECK_FLAG))
+    .limit(1);
+  if (!payAiFlag) {
+    const rows = await db.select().from(schema.roles);
+    for (const r of rows) {
+      if (r.name !== "Account") continue;
+      const perms = parsePermissions(r.permissions);
+      if (!perms.includes("payments.ai_check"))
+        perms.push("payments.ai_check");
+      await db
+        .update(schema.roles)
+        .set({
+          permissions: JSON.stringify([...new Set(perms)]),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.roles.id, r.id));
+    }
+    await setRoleFlag(ctx, PAYMENTS_AI_CHECK_FLAG);
   }
 }
 
@@ -4922,6 +5032,285 @@ async function paymentImageUrl(
     return await ctx.blobs.getUrl(key);
   } catch {
     return null;
+  }
+}
+
+// ---------- Banking AI payment verification (Pyae, 2026-12-12) ----------
+//
+// Account records a Due voucher's Banking payment with two evidence
+// photos — customer transfer screenshot + bank statement line — and
+// AI cross-checks them (preview: green match / red mismatch / red
+// duplicate). Extraction is Claude vision (privileged handler, same
+// ANTHROPIC_API_KEY / model fallback as the HRM attendance read);
+// the verdict is deterministic (aiPayment.ts). AI NEVER marks Paid:
+// Account presses save, may proceed past red, and that override is
+// stamped on the payment. Cash payments are untouched (cash-book
+// check comes later). Gates before any API call: verified login +
+// sell.payment + payments.ai_check + Settings on/off toggle + key.
+
+const AI_PAYMENT_ENABLED_KEY = "ai_payment_check_enabled";
+const AI_PAYMENT_RECEIVERS_KEY = "ai_payment_receiver_names";
+const AI_PAYMENT_LOG_KEY = "ai_payment_check_log";
+/** Shop receiver names the screenshot's receiver must match —
+ * Settings-editable list, no account numbers anywhere. */
+const DEFAULT_RECEIVER_NAMES = ["Htet Htet Aung", "Pyae Phyo Win"];
+
+/** Settings state: toggle absent = ON (inert without the API key,
+ * like the HRM AI read); receiver list absent/corrupt = defaults. */
+async function loadAiPaymentSettings(
+  ctx: Ctx,
+): Promise<{ enabled: boolean; receiverNames: string[] }> {
+  const enabled =
+    (await loadAppSetting(ctx, AI_PAYMENT_ENABLED_KEY)) !== "off";
+  let receiverNames = [...DEFAULT_RECEIVER_NAMES];
+  const raw = await loadAppSetting(ctx, AI_PAYMENT_RECEIVERS_KEY);
+  if (raw) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const list = parsed
+          .filter((x): x is string => typeof x === "string")
+          .map((x) => x.trim())
+          .filter(Boolean);
+        if (list.length > 0) receiverNames = list;
+      }
+    } catch {
+      // Corrupt value — defaults stand.
+    }
+  }
+  return { enabled, receiverNames };
+}
+
+/** SHA-256 hex of an image's actual bytes (duplicate detection:
+ * the same screenshot file reused on another voucher). The client
+ * sends the same hash of the original file with the check request
+ * so the check-time lookup matches what saves stored. */
+async function imageBytesHash(image: {
+  dataBase64: string;
+  mimeType: string;
+}): Promise<string> {
+  const clean = image.dataBase64.replace(/^data:[^;,]*;base64,/i, "");
+  const binary = atob(clean);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/** Duplicate-evidence lookup: any OTHER sale payment already
+ * carrying this screenshot hash / statement hash / extracted
+ * fingerprint. Returns Burmese messages naming the previous
+ * voucher + payment date (the red duplicate state). */
+async function findPaymentDuplicates(
+  ctx: Ctx,
+  args: {
+    screenshotHash: string;
+    statementHash: string;
+    fingerprint: string;
+    statementFingerprint: string;
+    excludePaymentId?: number;
+  },
+): Promise<string[]> {
+  const db = ctx.db<typeof schema>();
+  const sp = schema.salePayments;
+  const conds = [
+    args.screenshotHash
+      ? eq(sp.aiScreenshotHash, args.screenshotHash)
+      : null,
+    args.statementHash ? eq(sp.aiStatementHash, args.statementHash) : null,
+    args.fingerprint ? eq(sp.aiFingerprint, args.fingerprint) : null,
+    args.statementFingerprint
+      ? eq(sp.aiStatementFingerprint, args.statementFingerprint)
+      : null,
+  ].filter((c) => c !== null);
+  if (conds.length === 0) return [];
+  const rows = await db
+    .select({
+      id: sp.id,
+      paidAt: sp.paidAt,
+      aiScreenshotHash: sp.aiScreenshotHash,
+      aiStatementHash: sp.aiStatementHash,
+      aiFingerprint: sp.aiFingerprint,
+      aiStatementFingerprint: sp.aiStatementFingerprint,
+      voucherNo: schema.sales.voucherNo,
+    })
+    .from(sp)
+    .innerJoin(schema.sales, eq(sp.saleId, schema.sales.id))
+    .where(or(...conds))
+    .orderBy(desc(sp.id))
+    .limit(10);
+  const messages: string[] = [];
+  const seen = new Set<string>();
+  for (const r of rows) {
+    if (args.excludePaymentId && r.id === args.excludePaymentId) continue;
+    const date = r.paidAt.toISOString().slice(0, 10);
+    const kinds: [boolean, string][] = [
+      [
+        !!args.screenshotHash && r.aiScreenshotHash === args.screenshotHash,
+        `ဒီ screenshot ပုံကို ${r.voucherNo} ဘောင်ချာမှာ သုံးပြီးသားပါ (${date}) — screenshot အဟောင်း ပြန်သုံးတာ ဖြစ်နိုင်ပါတယ်`,
+      ],
+      [
+        !!args.fingerprint && r.aiFingerprint === args.fingerprint,
+        `ဒီ လွှဲငွေ (ပမာဏ/ရက်စွဲ/လွှဲသူ တူ) က ${r.voucherNo} ဘောင်ချာမှာ မှတ်ပြီးသားပါ (${date})`,
+      ],
+      [
+        !!args.statementHash && r.aiStatementHash === args.statementHash,
+        `ဒီ bank statement ပုံကို ${r.voucherNo} ဘောင်ချာမှာ သုံးပြီးသားပါ (${date})`,
+      ],
+      [
+        !!args.statementFingerprint &&
+          r.aiStatementFingerprint === args.statementFingerprint,
+        `ဒီ bank statement စာကြောင်း (ပမာဏ/ရက်စွဲ/reference တူ) က ${r.voucherNo} ဘောင်ချာမှာ သုံးပြီးသားပါ (${date})`,
+      ],
+    ];
+    for (const [hit, message] of kinds) {
+      if (!hit || seen.has(message)) continue;
+      seen.add(message);
+      messages.push(message);
+    }
+  }
+  return messages;
+}
+
+type AiPaymentSaveRecord = {
+  aiCheckStatus: string;
+  aiCheckResult: string;
+  aiOverrideBy: string;
+  aiScreenshotHash: string;
+  aiStatementHash: string;
+  aiFingerprint: string;
+  aiStatementFingerprint: string;
+};
+
+/** The AI-check columns for one sale payment save. Hashes are
+ * computed here from the actual image bytes (never trusted from
+ * the client); the verdict is recomputed from the extracted
+ * fields + a fresh duplicate lookup, so a stale or forged client
+ * verdict cannot store a green record. Saving past a red verdict
+ * stamps the login as the override, flagged or not. Cash (or no
+ * check sent) stores no verdict — hashes still land so a later
+ * reuse of the same screenshot is caught. */
+async function aiPaymentRecordForSave(
+  ctx: Ctx,
+  args: {
+    amount: number;
+    method: string;
+    image?: { dataBase64: string; mimeType: string };
+    statementImage?: { dataBase64: string; mimeType: string };
+    existingScreenshotHash?: string;
+    existingStatementHash?: string;
+    aiCheck?: z.infer<typeof aiPaymentCheckPayload>;
+    loginName: string;
+    excludePaymentId?: number;
+  },
+): Promise<AiPaymentSaveRecord> {
+  const aiScreenshotHash = args.image
+    ? await imageBytesHash(args.image)
+    : (args.existingScreenshotHash ?? "");
+  const aiStatementHash = args.statementImage
+    ? await imageBytesHash(args.statementImage)
+    : (args.existingStatementHash ?? "");
+  const empty: AiPaymentSaveRecord = {
+    aiCheckStatus: "",
+    aiCheckResult: "",
+    aiOverrideBy: "",
+    aiScreenshotHash,
+    aiStatementHash,
+    aiFingerprint: "",
+    aiStatementFingerprint: "",
+  };
+  if (!args.aiCheck || args.method === "cash") return empty;
+  const extracted = args.aiCheck.extracted;
+  const aiFingerprint = screenshotFingerprint(extracted.screenshot);
+  const aiStatementFingerprint = statementFingerprint(extracted.statement);
+  const duplicates = await findPaymentDuplicates(ctx, {
+    screenshotHash: aiScreenshotHash,
+    statementHash: aiStatementHash,
+    fingerprint: aiFingerprint,
+    statementFingerprint: aiStatementFingerprint,
+    excludePaymentId: args.excludePaymentId,
+  });
+  const { receiverNames } = await loadAiPaymentSettings(ctx);
+  const { verdict, problems } = comparePaymentCheck({
+    extracted,
+    paymentAmount: args.amount,
+    receiverNames,
+    duplicates,
+  });
+  return {
+    aiCheckStatus: verdict,
+    aiCheckResult: JSON.stringify({
+      extracted,
+      problems,
+      model: args.aiCheck.model,
+      checkedBy: args.loginName,
+      checkedAt: new Date().toISOString(),
+    }),
+    aiOverrideBy: verdict !== "match" ? args.loginName : "",
+    aiScreenshotHash,
+    aiStatementHash,
+    aiFingerprint,
+    aiStatementFingerprint,
+  };
+}
+
+/** Parse a stored ai_check_result JSON for paymentOut; null when
+ * absent/corrupt (history then shows the verdict chip only). */
+function parseStoredAiCheck(raw: string): z.infer<
+  typeof paymentOut
+>["aiCheck"] {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Record<string, unknown>;
+    const extracted = aiPaymentExtracted.safeParse(v.extracted);
+    if (!extracted.success) return null;
+    const problems = Array.isArray(v.problems)
+      ? v.problems
+          .filter(
+            (x): x is { code: string; message: string } =>
+              typeof x === "object" &&
+              x !== null &&
+              typeof (x as { code?: unknown }).code === "string" &&
+              typeof (x as { message?: unknown }).message === "string",
+          )
+          .map((x) => ({ code: x.code, message: x.message }))
+      : [];
+    return {
+      extracted: extracted.data,
+      problems,
+      model: typeof v.model === "string" ? v.model : "",
+      checkedBy: typeof v.checkedBy === "string" ? v.checkedBy : "",
+      checkedAt: typeof v.checkedAt === "string" ? v.checkedAt : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Append one AI payment-check attempt to the log (who / when /
+ * voucher / outcome — never the images or key). Best-effort. */
+async function logAiPaymentAttempt(
+  ctx: Ctx,
+  entry: { by: string; saleId: number; outcome: string },
+): Promise<void> {
+  const at = new Date().toISOString();
+  console.log(
+    `[ai-payment] ${at} by=${entry.by} sale=${entry.saleId} outcome=${entry.outcome}`,
+  );
+  try {
+    const raw = await loadAppSetting(ctx, AI_PAYMENT_LOG_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    const list = Array.isArray(parsed) ? parsed : [];
+    list.push({ at, ...entry });
+    await saveAppSetting(
+      ctx,
+      AI_PAYMENT_LOG_KEY,
+      JSON.stringify(list.slice(-100)),
+    );
+  } catch {
+    // Console line above is the fallback record.
   }
 }
 
@@ -8347,6 +8736,11 @@ export const Actions = {
             note: p.note,
             paidAt: p.paidAt.toISOString(),
             imageUrl: await paymentImageUrl(ctx, p.imageBlobKey),
+            // AI payment check is sale-voucher only.
+            statementImageUrl: null,
+            aiCheckStatus: "",
+            aiCheck: null,
+            aiOverrideBy: "",
           })),
         ),
       };
@@ -12104,6 +12498,13 @@ export const Actions = {
             note: p.note,
             paidAt: p.paidAt.toISOString(),
             imageUrl: await paymentImageUrl(ctx, p.imageBlobKey),
+            statementImageUrl: await paymentImageUrl(
+              ctx,
+              p.statementImageBlobKey,
+            ),
+            aiCheckStatus: p.aiCheckStatus,
+            aiCheck: parseStoredAiCheck(p.aiCheckResult),
+            aiOverrideBy: p.aiOverrideBy,
           })),
         ),
         activities,
@@ -12111,9 +12512,197 @@ export const Actions = {
     },
   }),
 
+  checkSalePaymentAi: defineAction({
+    privileged: [websiteSyncContracts.readPaymentImagesAi],
+    description:
+      "AI cross-check for ONE Banking sale payment before it is recorded (Pyae, 2026-12-12 — preview approved): Account attaches the customer transfer screenshot + the bank statement line photo in the Add Payment form and this reads both with Anthropic Claude vision (privileged handler; key from ANTHROPIC_API_KEY env only, model ANTHROPIC_MODEL, default claude-sonnet-5-5), extracts screenshot amount/date-time/receiver name+account/sender/txn and statement credit amount/date/reference, then compares deterministically: screenshot amount vs the payment amount being recorded, receiver name vs the Settings receiver-name list (default Htet Htet Aung / Pyae Phyo Win), statement amount/date vs the screenshot, and duplicate evidence (same image hash or same extracted fingerprint already used on another voucher payment — red, naming the previous voucher + date). Returns verdict match (green) / mismatch (red, every problem listed) / duplicate (red). It NEVER records or marks anything Paid — Account still saves, and may save past red (the override is stamped at save). Cash is refused (cash-book check later). Gates before any API call: verified login + sell.payment (unauthenticated is refused outright), payments.ai_check permission, Settings AI payment check toggle (default ON, inert without the key) and API key presence — toggle OFF / no permission / no key returns that status with a Burmese note, makes NO API call, spends no credit, and manual checking + save work exactly as before. Attempts are logged (who/when/voucher/outcome, never the images or key).",
+    request: z.object({
+      saleId: z.number().int().positive(),
+      amount: z.number().int().positive().max(1000000000),
+      method: paymentMethod.default("cash"),
+      screenshot: z.object({
+        dataBase64: z.string().min(1).max(14000000),
+        mimeType: z.string(),
+      }),
+      statement: z.object({
+        dataBase64: z.string().min(1).max(14000000),
+        mimeType: z.string(),
+      }),
+      // SHA-256 hex of the ORIGINAL evidence files, computed by
+      // the client — the check-time duplicate lookup matches the
+      // hashes saves stored from the actual bytes. Optional: the
+      // extracted fingerprint still catches reuse without them.
+      screenshotHash: z.string().trim().max(64).optional(),
+      statementHash: z.string().trim().max(64).optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      status: z.enum([
+        "ok",
+        "disabled",
+        "no_key",
+        "no_permission",
+        "not_photo",
+        "failed",
+      ]),
+      note: z.string(),
+      result: z
+        .object({
+          extracted: aiPaymentExtracted,
+          verdict: z.enum(["match", "mismatch", "duplicate"]),
+          problems: z.array(
+            z.object({ code: z.string(), message: z.string() }),
+          ),
+          model: z.string(),
+        })
+        .nullable(),
+    }),
+    async handler(ctx, args) {
+      // Unauthenticated is refused outright (no status payload):
+      // this spends credit and sends customer evidence out.
+      const login = await verifiedLoginUser(ctx, args.viewerAuth);
+      if (!login && !(await inSetupMode(ctx)))
+        throw new Error(
+          "AI နဲ့ စစ်ဖို့ Login ဝင်ထားရပါမယ် — Login session ကုန်သွားရင် Logout လုပ်ပြီး ပြန် Login ဝင်ပါ။ ပုံတွေကို ကိုယ်တိုင် စစ်ပြီး Save လုပ်လို့လည်း ရပါတယ်။",
+        );
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "sell.payment",
+        "Payment ထည့်ခွင့်",
+      );
+      if (args.method === "cash")
+        throw new Error(
+          "Cash payment က AI မစစ်ပါ — Banking (KBZPay / CB Pay / AYA Pay / Bank Transfer) ပဲ စစ်ပါတယ်",
+        );
+      await requirePaymentMethod(ctx, args.method);
+      const by = login?.name ?? "";
+      const refuse = async (
+        status:
+          | "disabled"
+          | "no_key"
+          | "no_permission"
+          | "not_photo"
+          | "failed",
+        note: string,
+        logOutcome?: string,
+      ) => {
+        await logAiPaymentAttempt(ctx, {
+          by: by || "(setup)",
+          saleId: args.saleId,
+          outcome: (logOutcome ?? status).slice(0, 400),
+        });
+        return { status, note, result: null };
+      };
+      const perms = await viewerPermissions(ctx, args.viewerAuth);
+      if (!perms.has("payments.ai_check"))
+        return refuse(
+          "no_permission",
+          "AI နဲ့ တိုက်စစ်ခွင့် မရှိပါ — payments.ai_check permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)။ ပုံတွေကို ကိုယ်တိုင် စစ်ပြီး Save လုပ်ပါ။",
+        );
+      const settings = await loadAiPaymentSettings(ctx);
+      if (!settings.enabled)
+        return refuse(
+          "disabled",
+          "AI payment စစ်တာ ပိတ်ထားပါတယ် (Settings → AI Payment Check မှာ ပြန်ဖွင့်လို့ရတယ်) — ပုံတွေကို ကိုယ်တိုင် စစ်ပြီး Save လုပ်ပါ။ Credit လုံးဝ မကုန်ပါ။",
+        );
+      // Media sniff + size guard, same as the attendance read:
+      // the client downscales for AI; this is the backstop, and a
+      // refusal here makes no API call.
+      const scr = prepareAiImage(args.screenshot);
+      const stmt = prepareAiImage(args.statement);
+      for (const [label, prepared] of [
+        ["Customer screenshot", scr],
+        ["Bank statement", stmt],
+      ] as const) {
+        if (!prepared.ok && prepared.reason === "not_image")
+          return refuse(
+            "not_photo",
+            `${label} ပုံက ပုံဖိုင် မဟုတ်လို့ AI မစစ်ပါ — JPG/PNG ပုံ ပြန်ရွေးပါ၊ ဒါမှမဟုတ် ကိုယ်တိုင် စစ်ပြီး Save လုပ်ပါ။`,
+          );
+        if (!prepared.ok)
+          return refuse(
+            "failed",
+            `${label} ပုံက AI စစ်ဖို့ ကြီးလွန်းပါတယ် (${(prepared.bytes / 1048576).toFixed(1)} MB) — ပုံကို ပြန်ရွေးပြီး စမ်းပါ (app က AI အတွက် အလိုအလျောက် ချုံ့ပေးပါတယ်)၊ ဒါမှမဟုတ် ကိုယ်တိုင် စစ်ပြီး Save လုပ်ပါ။`,
+            `failed image_too_large bytes=${prepared.bytes}`,
+          );
+      }
+      if (!scr.ok || !stmt.ok)
+        return refuse("failed", "ပုံ ပြင်လို့ မရပါ — ကိုယ်တိုင် စစ်ပြီး Save လုပ်ပါ။");
+      const res = await ctx.executePrivileged(
+        websiteSyncContracts.readPaymentImagesAi,
+        {
+          screenshot: { dataBase64: scr.dataBase64, mimeType: scr.mimeType },
+          statement: {
+            dataBase64: stmt.dataBase64,
+            mimeType: stmt.mimeType,
+          },
+          prompt: buildPaymentAiPrompt(),
+        },
+      );
+      if (!res.configured)
+        return refuse(
+          "no_key",
+          "API key မထည့်ရသေးဘူး — server (Render) မှာ ANTHROPIC_API_KEY ထည့်ပြီးမှ AI စစ်လို့ ရပါမယ်။ အခုတော့ ပုံတွေကို ကိုယ်တိုင် စစ်ပြီး Save လုပ်ပါ။",
+        );
+      if (res.status < 200 || res.status >= 300) {
+        const detail = parseAnthropicErrorDetail(res.body);
+        const detailText = detail
+          ? `${detail.type ? `${detail.type}: ` : ""}${detail.message}`
+          : res.status === 0 && res.body.trim()
+            ? res.body.trim().slice(0, 300)
+            : "";
+        return refuse(
+          "failed",
+          `AI စစ်တာ မအောင်မြင်ပါ (server အဖြေ ${res.status || "ဆက်သွယ်မရ"})${detailText ? ` — အကြောင်းရင်း: ${detailText}` : ""} — ထပ်စမ်းကြည့်ပါ၊ ဒါမှမဟုတ် ကိုယ်တိုင် စစ်ပြီး Save လုပ်ပါ။`,
+          `failed status=${res.status} model=${res.model}${detailText ? ` ${detailText}` : ""}`,
+        );
+      }
+      const extracted: AiPaymentExtracted | null =
+        parseAnthropicPaymentBody(res.body);
+      if (!extracted) {
+        const stopReason = anthropicStopReason(res.body);
+        return refuse(
+          "failed",
+          `AI အဖြေ ဖတ်လို့ မရပါ${stopReason ? ` (stop_reason: ${stopReason})` : ""} (ပုံ မှုန်နေလား စစ်ပါ) — ထပ်စမ်းကြည့်ပါ၊ ဒါမှမဟုတ် ကိုယ်တိုင် စစ်ပြီး Save လုပ်ပါ။`,
+          `failed unparseable model=${res.model} stop_reason=${stopReason || "-"}`,
+        );
+      }
+      const hex64 = (v: string | undefined) =>
+        v && /^[0-9a-f]{64}$/i.test(v) ? v.toLowerCase() : "";
+      const duplicates = await findPaymentDuplicates(ctx, {
+        screenshotHash: hex64(args.screenshotHash),
+        statementHash: hex64(args.statementHash),
+        fingerprint: screenshotFingerprint(extracted.screenshot),
+        statementFingerprint: statementFingerprint(extracted.statement),
+      });
+      const { verdict, problems } = comparePaymentCheck({
+        extracted,
+        paymentAmount: args.amount,
+        receiverNames: settings.receiverNames,
+        duplicates,
+      });
+      await logAiPaymentAttempt(ctx, {
+        by: by || "(setup)",
+        saleId: args.saleId,
+        outcome: `ok verdict=${verdict}`,
+      });
+      return {
+        status: "ok" as const,
+        note:
+          verdict === "match"
+            ? "✅ ကိုက်တယ် — Paid လုပ်လို့ရပြီ"
+            : verdict === "duplicate"
+              ? "❌ ဒီပုံ / ဒီစာကြောင်း သုံးပြီးသား ဖြစ်နေပါတယ်"
+              : "❌ မကိုက်ပါ — အောက်က အချက်တွေ စစ်ပါ",
+        result: { extracted, verdict, problems, model: res.model },
+      };
+    },
+  }),
+
   addSalePayment: defineAction({
     description:
-      "Records a payment against ONE voucher (the Add payment form in Sell Details / View Payments — how a credit sale's due gets paid down): amount (prefilled client-side with the remaining due), method (a code from the Settings → Payment Methods registry), paid-on date, note, an optional payment screenshot / receipt photo (image, JPEG/PNG — stored as an owned blob). The activity log stamps the verified LOGIN name server-side (Pyae, 2026-12-11) — nobody types who did it. Split transfers (Pyae, 2026-12-10): pass `lines` (2–10 entries, each with its own amount/method/paid-on/note/screenshot) to record several payment lines in ONE save — each line becomes its own payment record with its own reference no, and the lines' total may not exceed the remaining due; without `lines` the single amount/method/note/paidAt/image fields are used. Payments are partial-friendly: any total up to the remaining due is accepted; the save is logged once with its Due → Partial → Paid transition. Each payment gets an auto reference no (SP-YYYYMMDD-NNNN). Permission-gated like voucher Edit: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
+      "Records a payment against ONE voucher (the Add payment form in Sell Details / View Payments — how a credit sale's due gets paid down): amount (prefilled client-side with the remaining due), method (a code from the Settings → Payment Methods registry), paid-on date, note, an optional payment screenshot / receipt photo (image, JPEG/PNG — stored as an owned blob). The activity log stamps the verified LOGIN name server-side (Pyae, 2026-12-11) — nobody types who did it. Split transfers (Pyae, 2026-12-10): pass `lines` (2–10 entries, each with its own amount/method/paid-on/note/screenshot) to record several payment lines in ONE save — each line becomes its own payment record with its own reference no, and the lines' total may not exceed the remaining due; without `lines` the single amount/method/note/paidAt/image fields are used. Payments are partial-friendly: any total up to the remaining due is accepted; the save is logged once with its Due → Partial → Paid transition. Each payment gets an auto reference no (SP-YYYYMMDD-NNNN). Banking lines may also carry statementImage (the bank statement line photo, second evidence slot) and aiCheck (the checkSalePaymentAi record Account saw): the verdict is recomputed server-side at save (amount / receiver list / duplicate lookup), stored on the payment with the extracted fields, and saving past a red verdict stamps the login as aiOverrideBy — visible in payment history. Cash lines store no verdict. Permission-gated like voucher Edit: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
     request: z.object({
       saleId: z.number().int().positive(),
       amount: z.number().int().positive().max(1000000000),
@@ -12124,6 +12713,8 @@ export const Actions = {
         .regex(/^\d{4}-\d{2}-\d{2}$/)
         .optional(),
       image: paymentImage,
+      statementImage: paymentImage,
+      aiCheck: aiPaymentCheckPayload,
       lines: paymentLines,
       viewerAuth,
     }),
@@ -12148,6 +12739,8 @@ export const Actions = {
                 note: args.note,
                 paidAt: args.paidAt,
                 image: args.image,
+                statementImage: args.statementImage,
+                aiCheck: args.aiCheck,
               },
             ];
       for (const line of lines) await requirePaymentMethod(ctx, line.method);
@@ -12171,13 +12764,21 @@ export const Actions = {
             ? `ရငွေ စုစုပေါင်း ${linesTotal.toLocaleString("en-US")} Ks က ကျန်ငွေ ${dueBefore.toLocaleString("en-US")} Ks ထက် များနေပါတယ် — လိုင်းတွေ ပြန်စစ်ပေးပါ`
             : `ရငွေ က ကျန်ငွေ ${dueBefore.toLocaleString("en-US")} Ks ထက် များနေပါတယ် — ကျန်ငွေ အတိအကျ ပဲ ထည့်ပါ`,
         );
-      // Validate + store every line's screenshot BEFORE inserting any
-      // line, so a bad image can't leave a half-entered split behind.
+      // Validate + store every line's evidence photos BEFORE
+      // inserting any line, so a bad image can't leave a
+      // half-entered split behind.
       const imageBlobKeys: (string | null)[] = [];
-      for (const line of lines)
+      const statementBlobKeys: (string | null)[] = [];
+      for (const line of lines) {
         imageBlobKeys.push(await storePaymentImage(ctx, "sale", line.image));
+        statementBlobKeys.push(
+          await storePaymentImage(ctx, "sale", line.statementImage),
+        );
+      }
+      const loginName = await verifiedLoginName(ctx, args.viewerAuth);
       const ids: number[] = [];
       const referenceNos: string[] = [];
+      const aiNotes: string[] = [];
       for (const [i, line] of lines.entries()) {
         // Counted from today's rows, so generating each ref right
         // before its insert keeps the sequence unique across lines.
@@ -12185,6 +12786,23 @@ export const Actions = {
         const paidAt = line.paidAt
           ? new Date(`${line.paidAt}T12:00:00`)
           : new Date();
+        // AI record per line, computed right before its insert so
+        // an earlier line of the same split already counts for
+        // duplicate detection.
+        const aiRecord = await aiPaymentRecordForSave(ctx, {
+          amount: line.amount,
+          method: line.method,
+          image: line.image,
+          statementImage: line.statementImage,
+          aiCheck: line.aiCheck,
+          loginName,
+        });
+        if (aiRecord.aiCheckStatus === "match")
+          aiNotes.push("AI စစ် ✅ ကိုက်တယ်");
+        else if (aiRecord.aiCheckStatus)
+          aiNotes.push(
+            `AI စစ် ❌ ${aiRecord.aiCheckStatus === "duplicate" ? "သုံးပြီးသား" : "မကိုက်"} — ${loginName} က ဒါပေမယ့် Paid လုပ်တယ်`,
+          );
         const ins = await db
           .insert(schema.salePayments)
           .values({
@@ -12193,6 +12811,8 @@ export const Actions = {
             method: line.method,
             note: line.note,
             imageBlobKey: imageBlobKeys[i] ?? null,
+            statementImageBlobKey: statementBlobKeys[i] ?? null,
+            ...aiRecord,
             referenceNo,
             paidAt,
           })
@@ -12208,10 +12828,15 @@ export const Actions = {
         ctx,
         s.id,
         "payment_added",
-        await verifiedLoginName(ctx, args.viewerAuth),
+        loginName,
         salePayStatus(s.total, paidBefore),
         salePayStatus(s.total, paidTotal),
-        lines.length > 1 ? `Payment ${lines.length} ကြောင်း` : "",
+        [
+          lines.length > 1 ? `Payment ${lines.length} ကြောင်း` : "",
+          ...aiNotes,
+        ]
+          .filter(Boolean)
+          .join(" · "),
       );
       ctx.invalidateQueries();
       return {
@@ -12228,7 +12853,7 @@ export const Actions = {
 
   updateSalePayment: defineAction({
     description:
-      "Edits one sale payment (amount, method, paid-on date, note, screenshot photo — a sent image replaces it, removeImage clears it) from Sell Details. The new amount may not push the voucher's total paid above its total payable. The edit is recorded in the activity log with the payment-status transition it caused. Permission-gated: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
+      "Edits one sale payment (amount, method, paid-on date, note, screenshot photo — a sent image replaces it, removeImage clears it; likewise the bank statement line photo via statementImage / removeStatementImage) from Sell Details. A sent aiCheck recomputes + stores the AI verdict like addSalePayment (duplicate lookup excludes this payment itself); replacing/removing evidence without a fresh check clears the stored verdict so history never shows a check for photos that are no longer attached. The new amount may not push the voucher's total paid above its total payable. The edit is recorded in the activity log with the payment-status transition it caused. Permission-gated: the login in viewerAuth must hold the sell.payment permission (the Admin role always does).",
     request: z.object({
       paymentId: z.number().int().positive(),
       amount: z.number().int().positive().max(1000000000),
@@ -12240,6 +12865,9 @@ export const Actions = {
         .optional(),
       image: paymentImage,
       removeImage: z.boolean().default(false),
+      statementImage: paymentImage,
+      removeStatementImage: z.boolean().default(false),
+      aiCheck: aiPaymentCheckPayload,
       viewerAuth,
     }),
     response: z.object({ ok: z.literal(true) }),
@@ -12266,6 +12894,38 @@ export const Actions = {
           `ရငွေ ပြင်လိုက်ရင် စုစုပေါင်း ရပြီးငွေ က ဘောင်ချာ စုစုပေါင်း ${s.total.toLocaleString("en-US")} Ks ထက် ကျော်သွားပါမယ်`,
         );
       const newImageKey = await storePaymentImage(ctx, "sale", args.image);
+      const newStatementKey = await storePaymentImage(
+        ctx,
+        "sale",
+        args.statementImage,
+      );
+      const loginName = await verifiedLoginName(ctx, args.viewerAuth);
+      const evidenceChanged =
+        !!newImageKey ||
+        args.removeImage ||
+        !!newStatementKey ||
+        args.removeStatementImage;
+      // Fresh check → recompute + store. Evidence changed without
+      // one → clear the verdict (hashes follow the new photos).
+      // Neither → the stored AI record stands untouched.
+      const aiFields =
+        args.aiCheck || evidenceChanged
+          ? await aiPaymentRecordForSave(ctx, {
+              amount: args.amount,
+              method: args.method,
+              image: args.image,
+              statementImage: args.statementImage,
+              existingScreenshotHash: args.removeImage
+                ? ""
+                : pay.aiScreenshotHash,
+              existingStatementHash: args.removeStatementImage
+                ? ""
+                : pay.aiStatementHash,
+              aiCheck: args.aiCheck,
+              loginName,
+              excludePaymentId: pay.id,
+            })
+          : {};
       await db
         .update(schema.salePayments)
         .set({
@@ -12277,6 +12937,12 @@ export const Actions = {
             : args.removeImage
               ? { imageBlobKey: null }
               : {}),
+          ...(newStatementKey
+            ? { statementImageBlobKey: newStatementKey }
+            : args.removeStatementImage
+              ? { statementImageBlobKey: null }
+              : {}),
+          ...aiFields,
           ...(args.paidAt ? { paidAt: new Date(`${args.paidAt}T12:00:00`) } : {}),
         })
         .where(eq(schema.salePayments.id, args.paymentId));
@@ -12993,7 +13659,10 @@ export const Actions = {
   getSettings: defineAction({
     description:
       "Everything the Settings tab and the printouts need (Pyae, 2026-12-02): the business profile (name / address / phone / hours / logo URL — defaults are the values the receipt used to hard-code), the per-layout voucher remarks (wholesaleRemark for the A5 voucher — pre-filled with the old wholesale terms; retailRemark for the thermal voucher; receiptFooter is kept as a legacy alias of retailRemark), the receipt paper size, the voucher number format (read-only info), the Shipping Details dropdown list (delivery methods for the Sell screen), the Messenger Page list (voucher Source picker), the Payment Methods registry (code + label + hidden per method — cash / KBZPay / CB Pay / AYA Pay / Bank Transfer built in; every payment picker reads it), the website↔POS master switch state (websiteSyncEnabled, OFF by default), and the Business Locations registry — four seeded locations (retail / wholesale / warehouse / mlm_warehouse; Retail is the Thuwana shop — Tamwe is closed and is not a location; MLM Warehouse is stock-only), plus any Admin added later, each with its kind (sale / stock), its invoice layout, live stock qty and lifetime sale count. canEdit says whether this login may change settings (settings.access permission; Admin always). Open to every login because receipts print the business profile for all staff.",
-    privileged: [websiteSyncContracts.websiteSyncEnvInfo],
+    privileged: [
+      websiteSyncContracts.websiteSyncEnvInfo,
+      websiteSyncContracts.anthropicEnvInfo,
+    ],
     request: z.object({ viewerAuth }),
     response: z.object({
       businessName: z.string(),
@@ -13016,6 +13685,19 @@ export const Actions = {
         }),
       ),
       websiteSyncEnabled: z.boolean(),
+      // Banking AI payment check (2026-12-12): Settings toggle
+      // state, the receiver-name list screenshots must match,
+      // whether ANTHROPIC_API_KEY is set + the model (key itself
+      // never leaves the privileged handler), and whether THIS
+      // login holds payments.ai_check (the Add Payment form shows
+      // the two evidence slots + result panel only then).
+      aiPaymentCheck: z.object({
+        enabled: z.boolean(),
+        receiverNames: z.array(z.string()),
+        keyConfigured: z.boolean(),
+        model: z.string(),
+        canUse: z.boolean(),
+      }),
       // Sync target base URL from Settings ("" = not configured).
       // Only sent to logins that can edit settings; the env override
       // (WEBSITE_SYNC_URL) is reported as a flag, never its value
@@ -13085,6 +13767,32 @@ export const Actions = {
         messengerPages: messengerPagesFrom(map),
         paymentMethods: paymentMethodsFrom(map),
         websiteSyncEnabled: await isWebsiteSyncEnabled(ctx),
+        aiPaymentCheck: await (async () => {
+          const aiSettings = await loadAiPaymentSettings(ctx);
+          let keyConfigured = false;
+          let model = "";
+          try {
+            const info = await ctx.executePrivileged(
+              websiteSyncContracts.anthropicEnvInfo,
+              {},
+            );
+            keyConfigured = info.keyConfigured;
+            model = info.model;
+          } catch {
+            // Env info unavailable — report not configured.
+          }
+          return {
+            enabled: aiSettings.enabled,
+            receiverNames: aiSettings.receiverNames,
+            keyConfigured,
+            model,
+            canUse: await viewerHasPermission(
+              ctx,
+              args.viewerAuth,
+              "payments.ai_check",
+            ),
+          };
+        })(),
         websiteSyncUrl: (await viewerHasPermission(
           ctx,
           args.viewerAuth,
@@ -13360,6 +14068,57 @@ export const Actions = {
       ]);
       ctx.invalidateQueries();
       return { ok: true as const, paymentMethods: list };
+    },
+  }),
+
+  updateAiPaymentSettings: defineAction({
+    description:
+      "Saves the Banking AI payment check settings (Settings → AI Payment Check — Pyae, 2026-12-12): the on/off toggle (default ON but inert until ANTHROPIC_API_KEY is set on the server; OFF = checkSalePaymentAi refuses before any API call, zero credit, manual checking only) and the shop receiver-name list a customer screenshot's receiver must match (default Htet Htet Aung / Pyae Phyo Win — names only, no account numbers stored). At least one receiver name is required. Permission-gated: settings.access.",
+    request: z.object({
+      enabled: z.boolean(),
+      receiverNames: z
+        .array(z.string().trim().min(1).max(100))
+        .min(1)
+        .max(20),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      enabled: z.boolean(),
+      receiverNames: z.array(z.string()),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; enabled: boolean; receiverNames: string[] }> {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "settings.access",
+        "Settings ပြင်ခွင့်",
+      );
+      const seen = new Set<string>();
+      const names: string[] = [];
+      for (const name of args.receiverNames) {
+        const key = name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        names.push(name);
+      }
+      if (names.length === 0)
+        throw new Error("လက်ခံသူ နာမည် အနည်းဆုံး ၁ ခု ထည့်ပါ");
+      await writeSettings(ctx, [
+        {
+          key: AI_PAYMENT_ENABLED_KEY,
+          value: args.enabled ? "on" : "off",
+        },
+        {
+          key: AI_PAYMENT_RECEIVERS_KEY,
+          value: JSON.stringify(names),
+        },
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true as const, enabled: args.enabled, receiverNames: names };
     },
   }),
 

@@ -4,6 +4,8 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { fmtDateIso, ks, todayStr } from "./lib";
 import { useLocations } from "./locations";
+import { api } from "./api";
+import { useAuth } from "./auth";
 import { DataTable, Td, Th } from "./DataTable";
 
 // The purchase-payment and sale-payment actions share identical field
@@ -12,6 +14,42 @@ import { DataTable, Td, Th } from "./DataTable";
 // on both. There is no "By" field: the activity log stamps the
 // logged-in account's name server-side (Pyae, 2026-12-11).
 const FIELDS = actionFields<typeof Actions>();
+
+/** AI payment-check record stored on a sale payment (Banking,
+ * 2026-12-12): what the AI extracted from the screenshot +
+ * statement photos, the problems found, and who/when checked. */
+export type AiCheckRecord = {
+  extracted: {
+    screenshot: {
+      amount: number | null;
+      dateTime: string;
+      receiverName: string;
+      receiverAccount: string;
+      senderName: string;
+      txnRef: string;
+    };
+    statement: {
+      amount: number | null;
+      date: string;
+      reference: string;
+      description: string;
+    };
+    warnings: string[];
+  };
+  problems: { code: string; message: string }[];
+  model: string;
+  checkedBy: string;
+  checkedAt: string;
+};
+
+/** The AI check payload sent back with a sale payment save. */
+export type AiCheckPayload = {
+  extracted: AiCheckRecord["extracted"];
+  verdict: "match" | "mismatch" | "duplicate";
+  problems: { code: string; message: string }[];
+  model: string;
+  override: boolean;
+};
 
 /** One payment record as both View Payments lists render it (purchase
  * payments and sale payments share the shape). */
@@ -24,6 +62,14 @@ export type PaymentRecord = {
   paidAt: string;
   /** Attached payment screenshot / receipt photo URL, null when none. */
   imageUrl: string | null;
+  /** Bank statement line photo URL (sale Banking payments). */
+  statementImageUrl?: string | null;
+  /** AI verdict: "" / undefined = not checked, else match /
+   * mismatch / duplicate. */
+  aiCheckStatus?: string;
+  aiCheck?: AiCheckRecord | null;
+  /** Who saved past a red AI result ("" when none). */
+  aiOverrideBy?: string;
 };
 
 /** A freshly picked payment screenshot, ready to send with the form. */
@@ -31,6 +77,8 @@ export type PickedPaymentImage = {
   dataBase64: string;
   mimeType: string;
   previewUrl: string;
+  /** SHA-256 hex of the original file — duplicate detection. */
+  hash?: string;
 };
 
 /** One line of a multi-line Add payment (split transfer entered in one
@@ -41,6 +89,8 @@ export type PaymentLineValues = {
   note: string;
   paidAt: string;
   image?: { dataBase64: string; mimeType: string };
+  statementImage?: { dataBase64: string; mimeType: string };
+  aiCheck?: AiCheckPayload;
 };
 
 export type PaymentFormValues = {
@@ -52,6 +102,10 @@ export type PaymentFormValues = {
   image?: { dataBase64: string; mimeType: string };
   /** Clear the existing screenshot (edit form only). */
   removeImage: boolean;
+  /** New bank statement photo (sale Banking payments). */
+  statementImage?: { dataBase64: string; mimeType: string };
+  removeStatementImage: boolean;
+  aiCheck?: AiCheckPayload;
   /** All entered lines when the Add form allows multiple (amount above
    * is their total, method/note/paidAt/image mirror the first line).
    * Undefined on the single-line edit form. */
@@ -189,7 +243,10 @@ export function PaymentsList({
 }) {
   const { paymentLabel } = useLocations();
   const [confirmId, setConfirmId] = useState<number | null>(null);
-  const [viewPhoto, setViewPhoto] = useState<string | null>(null);
+  const [viewPhoto, setViewPhoto] = useState<{
+    url: string;
+    title: string;
+  } | null>(null);
   if (payments.length === 0)
     return (
       <p className="py-4 text-center text-sm text-[var(--dim)]">
@@ -198,13 +255,15 @@ export function PaymentsList({
     );
   return (
     <>
-    <DataTable ariaLabel="Payment မှတ်တမ်း" minWidth={720}>
+    <DataTable ariaLabel="Payment မှတ်တမ်း" minWidth={900}>
       <thead>
         <tr>
           <Th>Date</Th>
           <Th>Reference No</Th>
           <Th>Method</Th>
           <Th>Screenshot</Th>
+          <Th>Statement</Th>
+          <Th>AI စစ်ချက်</Th>
           <Th>Note</Th>
           <Th numeric>Amount</Th>
           {canManage && <Th>Action</Th>}
@@ -220,7 +279,12 @@ export function PaymentsList({
             {p.imageUrl ? (
               <button
                 type="button"
-                onClick={() => setViewPhoto(p.imageUrl)}
+                onClick={() =>
+                  setViewPhoto({
+                    url: p.imageUrl as string,
+                    title: "Customer screenshot",
+                  })
+                }
                 aria-label={`${p.referenceNo || "Payment"} screenshot ကြည့်မယ်`}
                 className="block"
               >
@@ -230,6 +294,81 @@ export function PaymentsList({
                   className="h-11 w-11 rounded-md border border-[var(--border)] object-cover"
                 />
               </button>
+            ) : (
+              <span className="text-[var(--dim)]">—</span>
+            )}
+          </Td>
+          <Td>
+            {p.statementImageUrl ? (
+              <button
+                type="button"
+                onClick={() =>
+                  setViewPhoto({
+                    url: p.statementImageUrl as string,
+                    title: "Bank statement",
+                  })
+                }
+                aria-label={`${p.referenceNo || "Payment"} bank statement ကြည့်မယ်`}
+                className="block"
+              >
+                <img
+                  src={p.statementImageUrl}
+                  alt="Bank statement"
+                  className="h-11 w-11 rounded-md border border-[var(--border)] object-cover"
+                />
+              </button>
+            ) : (
+              <span className="text-[var(--dim)]">—</span>
+            )}
+          </Td>
+          <Td className="min-w-44">
+            {p.aiCheckStatus ? (
+              <span className="block">
+                <span
+                  className={`inline-block rounded px-2 py-0.5 text-[11px] font-bold ${
+                    p.aiCheckStatus === "match"
+                      ? "bg-[var(--ok-bg)] text-[var(--ok)]"
+                      : "bg-[var(--danger-bg)] text-[var(--danger)]"
+                  }`}
+                >
+                  {p.aiCheckStatus === "match"
+                    ? "✅ AI ကိုက်တယ်"
+                    : p.aiCheckStatus === "duplicate"
+                      ? "❌ AI သုံးပြီးသား"
+                      : "❌ AI မကိုက်"}
+                </span>
+                {p.aiCheck && (
+                  <span className="mt-1 block text-xs leading-relaxed text-[var(--dim)]">
+                    Screenshot{" "}
+                    {p.aiCheck.extracted.screenshot.amount !== null
+                      ? ks(p.aiCheck.extracted.screenshot.amount)
+                      : "—"}
+                    {p.aiCheck.extracted.screenshot.receiverName
+                      ? ` · ${p.aiCheck.extracted.screenshot.receiverName}`
+                      : ""}
+                    {" · "}Statement{" "}
+                    {p.aiCheck.extracted.statement.amount !== null
+                      ? ks(p.aiCheck.extracted.statement.amount)
+                      : "—"}
+                    {p.aiCheck.checkedBy
+                      ? ` · စစ်သူ ${p.aiCheck.checkedBy}`
+                      : ""}
+                  </span>
+                )}
+                {p.aiCheck?.problems.map((pr, i) => (
+                  <span
+                    key={i}
+                    className="mt-0.5 block text-xs font-semibold leading-relaxed text-[var(--danger)]"
+                  >
+                    {pr.message}
+                  </span>
+                ))}
+                {p.aiOverrideBy && (
+                  <span className="mt-0.5 block text-xs font-bold text-[var(--warn)]">
+                    ဒါပေမယ့် Paid လုပ်သူ: {p.aiOverrideBy}
+                  </span>
+                )}
+              </span>
             ) : (
               <span className="text-[var(--dim)]">—</span>
             )}
@@ -259,7 +398,7 @@ export function PaymentsList({
       <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 px-3 py-6">
         <div className="flex max-h-full w-full max-w-lg flex-col overflow-hidden rounded-2xl bg-[var(--bg)]">
           <div className="flex items-center justify-between p-3">
-            <h3 className="text-base font-bold text-[var(--text)]">Payment screenshot</h3>
+            <h3 className="text-base font-bold text-[var(--text)]">{viewPhoto.title}</h3>
             <button
               type="button"
               onClick={() => setViewPhoto(null)}
@@ -270,8 +409,8 @@ export function PaymentsList({
             </button>
           </div>
           <img
-            src={viewPhoto}
-            alt="Payment screenshot"
+            src={viewPhoto.url}
+            alt={viewPhoto.title}
             className="min-h-0 w-full flex-1 object-contain"
           />
         </div>
@@ -294,6 +433,8 @@ export function PaymentPhotoField({
   onRemove,
   onError,
   ariaSuffix = "",
+  title = "Payment screenshot ပုံ (မထည့်လည်းရ)",
+  kindLabel = "payment screenshot",
 }: {
   existingUrl: string | null;
   picked: PickedPaymentImage | null;
@@ -304,6 +445,10 @@ export function PaymentPhotoField({
   /** Appended to the picker aria-labels when several lines each carry
    * their own screenshot field (e.g. " (လိုင်း 2)"). */
   ariaSuffix?: string;
+  /** Field heading — the statement slot names itself differently. */
+  title?: string;
+  /** Short name used in aria-labels / alt text. */
+  kindLabel?: string;
 }) {
   const cameraRef = useRef<HTMLInputElement>(null);
   const galleryRef = useRef<HTMLInputElement>(null);
@@ -321,7 +466,26 @@ export function PaymentPhotoField({
     }
     try {
       const { dataBase64, mimeType } = await fileToBase64(file);
-      onPick({ dataBase64, mimeType, previewUrl: URL.createObjectURL(file) });
+      // SHA-256 of the original file for duplicate detection (the
+      // server stores the same hash from the saved bytes).
+      let hash: string | undefined;
+      try {
+        const digest = await crypto.subtle.digest(
+          "SHA-256",
+          await file.arrayBuffer(),
+        );
+        hash = [...new Uint8Array(digest)]
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
+      } catch {
+        hash = undefined;
+      }
+      onPick({
+        dataBase64,
+        mimeType,
+        previewUrl: URL.createObjectURL(file),
+        hash,
+      });
       onError("");
     } catch {
       onError("ပုံ ဖတ်လို့ မရပါ — နောက်တစ်ပုံ စမ်းကြည့်ပါ");
@@ -330,14 +494,14 @@ export function PaymentPhotoField({
 
   return (
     <div>
-      <span className={labelCls}>Payment screenshot ပုံ (မထည့်လည်းရ)</span>
+      <span className={labelCls}>{title}</span>
       <input
         ref={cameraRef}
         type="file"
         accept="image/jpeg,image/png"
         capture="environment"
         className="hidden"
-        aria-label={`Camera နဲ့ payment screenshot ရိုက်မယ်${ariaSuffix}`}
+        aria-label={`Camera နဲ့ ${kindLabel} ရိုက်မယ်${ariaSuffix}`}
         onChange={(e) => {
           void pick(e.target.files?.[0]);
           e.target.value = "";
@@ -348,7 +512,7 @@ export function PaymentPhotoField({
         type="file"
         accept="image/jpeg,image/png"
         className="hidden"
-        aria-label={`Gallery က payment screenshot ရွေးမယ်${ariaSuffix}`}
+        aria-label={`Gallery က ${kindLabel} ရွေးမယ်${ariaSuffix}`}
         onChange={(e) => {
           void pick(e.target.files?.[0]);
           e.target.value = "";
@@ -358,7 +522,7 @@ export function PaymentPhotoField({
         <div className="mt-1.5">
           <img
             src={shownUrl}
-            alt="Payment screenshot"
+            alt={kindLabel}
             className="max-h-56 w-full rounded-xl border border-[var(--border)] object-contain"
           />
           <div className="mt-2 flex flex-wrap gap-2">
@@ -418,6 +582,157 @@ export function PaymentPhotoField({
   );
 }
 
+/** Downscale an evidence photo for the AI check only (same recipe
+ * as the HRM attendance read: long edge ≤2400px, JPEG q0.88 — the
+ * attached evidence keeps the original bytes). Failure returns
+ * null and the caller sends the original; the server guard
+ * backstops the Anthropic per-image cap. */
+async function downscaleForAi(
+  img: PickedPaymentImage,
+): Promise<{ dataBase64: string; mimeType: string } | null> {
+  try {
+    const binary = atob(img.dataBase64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const blob = new Blob([bytes], { type: img.mimeType });
+    const bitmap = await createImageBitmap(blob);
+    const scale = Math.min(1, 2400 / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const cx = canvas.getContext("2d");
+    if (!cx) return null;
+    cx.fillStyle = "#ffffff";
+    cx.fillRect(0, 0, w, h);
+    cx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close();
+    const out = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.88),
+    );
+    if (!out) return null;
+    const { dataBase64 } = await fileToBase64(
+      new File([out], "ai-check.jpg", { type: "image/jpeg" }),
+    );
+    return { dataBase64, mimeType: "image/jpeg" };
+  } catch {
+    return null;
+  }
+}
+
+/** One line's AI check state. `key` fingerprints the exact inputs
+ * checked (both image hashes + amount + method) — changing any of
+ * them makes the result stale and re-runs / hides it. */
+type AiLineState = {
+  key: string;
+  status: "checking" | "done" | "failed";
+  note: string;
+  result: {
+    extracted: AiCheckRecord["extracted"];
+    verdict: "match" | "mismatch" | "duplicate";
+    problems: { code: string; message: string }[];
+    model: string;
+  } | null;
+};
+
+function aiKeyFor(line: {
+  amount: number | "";
+  method: string;
+  picked: PickedPaymentImage | null;
+  statementPicked: PickedPaymentImage | null;
+}): string {
+  return [
+    line.picked?.hash ?? line.picked?.previewUrl ?? "",
+    line.statementPicked?.hash ?? line.statementPicked?.previewUrl ?? "",
+    String(Number(line.amount) || 0),
+    line.method,
+  ].join("|");
+}
+
+/** The preview's result panel: green all-match, red mismatch
+ * (every problem listed), red duplicate — plus what the AI read
+ * from both photos so Account can eyeball it. A failed / disabled
+ * check shows the amber manual-proceed note instead. */
+function AiResultPanel({ ai }: { ai: AiLineState }) {
+  if (ai.status === "checking")
+    return (
+      <p className="rounded-xl bg-[var(--surface-alt)] px-3 py-2.5 text-sm font-semibold text-[var(--dim)]">
+        🤖 AI စစ်နေပါတယ်… (screenshot + statement တိုက်စစ်နေတယ်)
+      </p>
+    );
+  if (ai.status === "failed" || !ai.result)
+    return (
+      <p
+        role="alert"
+        className="rounded-xl bg-[var(--warn-bg)] px-3 py-2.5 text-sm font-semibold text-[var(--warn)]"
+      >
+        {ai.note}
+      </p>
+    );
+  const { extracted, verdict, problems } = ai.result;
+  const scr = extracted.screenshot;
+  const stmt = extracted.statement;
+  const green = verdict === "match";
+  return (
+    <div
+      role="alert"
+      className={`rounded-xl border px-3 py-2.5 ${
+        green
+          ? "border-[var(--ok)] bg-[var(--ok-bg)]"
+          : "border-[var(--danger)] bg-[var(--danger-bg)]"
+      }`}
+    >
+      <p
+        className={`text-base font-extrabold ${
+          green ? "text-[var(--ok)]" : "text-[var(--danger)]"
+        }`}
+      >
+        {green
+          ? "✅ ကိုက်တယ် — Paid လုပ်လို့ရပြီ"
+          : verdict === "duplicate"
+            ? "❌ ဒီပုံ / ဒီစာကြောင်း သုံးပြီးသား"
+            : "❌ မကိုက်ပါ"}
+      </p>
+      {problems.length > 0 && (
+        <ul className="mt-1.5 list-disc space-y-0.5 pl-5 text-sm font-semibold text-[var(--danger)]">
+          {problems.map((pr, i) => (
+            <li key={i}>{pr.message}</li>
+          ))}
+        </ul>
+      )}
+      <div className="mt-2 space-y-0.5 text-[13px] leading-relaxed text-[var(--text)]">
+        <p>
+          <span className="font-semibold text-[var(--dim)]">Screenshot:</span>{" "}
+          {scr.amount !== null ? ks(scr.amount) : "ပမာဏ မဖတ်ရ"}
+          {scr.dateTime ? ` · ${scr.dateTime}` : ""}
+          {scr.receiverName ? ` · လက်ခံသူ ${scr.receiverName}` : ""}
+          {scr.senderName ? ` · လွှဲသူ ${scr.senderName}` : ""}
+          {scr.txnRef ? ` · Ref ${scr.txnRef}` : ""}
+        </p>
+        <p>
+          <span className="font-semibold text-[var(--dim)]">Statement:</span>{" "}
+          {stmt.amount !== null ? ks(stmt.amount) : "ပမာဏ မဖတ်ရ"}
+          {stmt.date ? ` · ${stmt.date}` : ""}
+          {stmt.reference ? ` · Ref ${stmt.reference}` : ""}
+          {stmt.description ? ` · ${stmt.description}` : ""}
+        </p>
+        {extracted.warnings.map((w, i) => (
+          <p key={i} className="font-semibold text-[var(--warn)]">
+            ⚠ {w}
+          </p>
+        ))}
+      </div>
+      {!green && (
+        <p className="mt-1.5 text-[13px] font-semibold text-[var(--dim)]">
+          မကိုက်ပေမယ့် Paid လုပ်လို့တော့ ရတယ် — ဒီသတိပေးချက်က
+          မှတ်တမ်းထဲ ကျန်ခဲ့မယ်။
+        </p>
+      )}
+    </div>
+  );
+}
+
 /** One editable payment line inside PaymentFormModal. */
 type PaymentLineState = {
   key: number;
@@ -427,6 +742,9 @@ type PaymentLineState = {
   note: string;
   picked: PickedPaymentImage | null;
   imageRemoved: boolean;
+  statementPicked: PickedPaymentImage | null;
+  statementRemoved: boolean;
+  ai: AiLineState | null;
 };
 
 /** Add / Edit payment form, shown as its own popup over the payments
@@ -444,6 +762,7 @@ export function PaymentFormModal({
   initial,
   maxAmount,
   allowMultiple = false,
+  saleAiCheck,
   error,
   pending,
   onSubmit,
@@ -458,16 +777,27 @@ export function PaymentFormModal({
     paidAt: string;
     /** Saved screenshot on an edit form (null on add / none attached). */
     imageUrl?: string | null;
+    /** Saved bank statement photo on an edit form. */
+    statementImageUrl?: string | null;
   };
   maxAmount: number;
   /** Add mode: allow "+ လိုင်းထပ်ထည့်မယ်" extra payment lines. */
   allowMultiple?: boolean;
+  /** Sale-voucher payments only: non-cash lines get the bank
+   * statement evidence slot + AI cross-check (2026-12-12).
+   * Purchase payments pass nothing and stay exactly as before;
+   * cash lines never show it either. */
+  saleAiCheck?: { saleId: number };
   error: string;
   pending: boolean;
   onSubmit: (v: PaymentFormValues) => void;
   onClose: () => void;
 }) {
-  const { visiblePaymentMethods, paymentLabel } = useLocations();
+  const { visiblePaymentMethods, paymentLabel, settings } = useLocations();
+  const { viewerAuth } = useAuth();
+  const aiSettings = settings?.aiPaymentCheck;
+  const aiUsable =
+    !!saleAiCheck && !!aiSettings?.enabled && !!aiSettings?.canUse;
   const lineKeyRef = useRef(1);
   const [lines, setLines] = useState<PaymentLineState[]>(() => [
     {
@@ -478,6 +808,9 @@ export function PaymentFormModal({
       note: initial.note,
       picked: null,
       imageRemoved: false,
+      statementPicked: null,
+      statementRemoved: false,
+      ai: null,
     },
   ]);
   const [localError, setLocalError] = useState("");
@@ -488,8 +821,11 @@ export function PaymentFormModal({
   linesRef.current = lines;
   useEffect(() => {
     return () => {
-      for (const l of linesRef.current)
+      for (const l of linesRef.current) {
         if (l.picked) URL.revokeObjectURL(l.picked.previewUrl);
+        if (l.statementPicked)
+          URL.revokeObjectURL(l.statementPicked.previewUrl);
+      }
     };
   }, []);
 
@@ -498,6 +834,77 @@ export function PaymentFormModal({
       prev.map((l) => (l.key === key ? { ...l, ...patch } : l)),
     );
   }
+
+  /** Run the AI cross-check for one Banking line (both evidence
+   * photos freshly picked). Failure of any kind lands as the
+   * amber manual-proceed panel — saving is never blocked by AI. */
+  async function checkLine(line: PaymentLineState) {
+    if (!saleAiCheck || !line.picked || !line.statementPicked) return;
+    const key = aiKeyFor(line);
+    const amount = Number(line.amount) || 0;
+    if (amount <= 0) return;
+    updateLine(line.key, {
+      ai: { key, status: "checking", note: "", result: null },
+    });
+    const apply = (ai: AiLineState) =>
+      setLines((prev) =>
+        prev.map((l) =>
+          l.key === line.key && l.ai?.key === key ? { ...l, ai } : l,
+        ),
+      );
+    try {
+      const [scrAi, stmtAi] = await Promise.all([
+        downscaleForAi(line.picked),
+        downscaleForAi(line.statementPicked),
+      ]);
+      const r = await api.checkSalePaymentAi({
+        saleId: saleAiCheck.saleId,
+        amount,
+        method: line.method,
+        screenshot: scrAi ?? {
+          dataBase64: line.picked.dataBase64,
+          mimeType: line.picked.mimeType,
+        },
+        statement: stmtAi ?? {
+          dataBase64: line.statementPicked.dataBase64,
+          mimeType: line.statementPicked.mimeType,
+        },
+        screenshotHash: line.picked.hash,
+        statementHash: line.statementPicked.hash,
+        viewerAuth,
+      });
+      if (r.status === "ok" && r.result)
+        apply({ key, status: "done", note: r.note, result: r.result });
+      else apply({ key, status: "failed", note: r.note, result: null });
+    } catch (e) {
+      apply({
+        key,
+        status: "failed",
+        note: `${e instanceof Error ? e.message : "AI စစ်လို့ မရပါ"} — ပုံတွေကို ကိုယ်တိုင် စစ်ပြီး Save လုပ်ပါ။`,
+        result: null,
+      });
+    }
+  }
+
+  // Auto-check: the moment both evidence photos are attached on a
+  // Banking line (or amount/method changes after a check), AI runs
+  // by itself — the preview flow. The manual button re-runs it.
+  const linesSignature = lines
+    .map((l) => `${l.key}:${aiKeyFor(l)}:${l.ai?.key ?? ""}:${l.ai?.status ?? ""}`)
+    .join(";");
+  useEffect(() => {
+    if (!aiUsable) return;
+    for (const line of linesRef.current) {
+      if (line.method === "cash") continue;
+      if (!line.picked || !line.statementPicked) continue;
+      if ((Number(line.amount) || 0) <= 0) continue;
+      const key = aiKeyFor(line);
+      if (line.ai && line.ai.key === key) continue;
+      void checkLine(line);
+    }
+    // linesSignature captures every input a check depends on.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linesSignature, aiUsable]);
 
   function addLine() {
     const last = lines[lines.length - 1];
@@ -514,6 +921,9 @@ export function PaymentFormModal({
         note: "",
         picked: null,
         imageRemoved: false,
+        statementPicked: null,
+        statementRemoved: false,
+        ai: null,
       },
     ]);
     setLocalError("");
@@ -522,6 +932,8 @@ export function PaymentFormModal({
   function removeLine(key: number) {
     const line = lines.find((l) => l.key === key);
     if (line?.picked) URL.revokeObjectURL(line.picked.previewUrl);
+    if (line?.statementPicked)
+      URL.revokeObjectURL(line.statementPicked.previewUrl);
     setLines((prev) => prev.filter((l) => l.key !== key));
     setLocalError("");
   }
@@ -560,6 +972,18 @@ export function PaymentFormModal({
     const first = lines[0];
     if (!first) return;
     setLocalError("");
+    // The AI record only travels when it still describes the exact
+    // inputs being saved (same photos / amount / method).
+    const aiPayload = (l: PaymentLineState): AiCheckPayload | undefined =>
+      l.ai?.status === "done" && l.ai.result && l.ai.key === aiKeyFor(l)
+        ? {
+            extracted: l.ai.result.extracted,
+            verdict: l.ai.result.verdict,
+            problems: l.ai.result.problems,
+            model: l.ai.result.model,
+            override: l.ai.result.verdict !== "match",
+          }
+        : undefined;
     onSubmit({
       amount: total,
       method: first.method,
@@ -569,6 +993,15 @@ export function PaymentFormModal({
         ? { dataBase64: first.picked.dataBase64, mimeType: first.picked.mimeType }
         : undefined,
       removeImage: first.imageRemoved && !first.picked,
+      statementImage: first.statementPicked
+        ? {
+            dataBase64: first.statementPicked.dataBase64,
+            mimeType: first.statementPicked.mimeType,
+          }
+        : undefined,
+      removeStatementImage:
+        first.statementRemoved && !first.statementPicked,
+      aiCheck: aiPayload(first),
       lines: allowMultiple
         ? lines.map((l) => ({
             amount: Number(l.amount),
@@ -578,10 +1011,29 @@ export function PaymentFormModal({
             image: l.picked
               ? { dataBase64: l.picked.dataBase64, mimeType: l.picked.mimeType }
               : undefined,
+            statementImage: l.statementPicked
+              ? {
+                  dataBase64: l.statementPicked.dataBase64,
+                  mimeType: l.statementPicked.mimeType,
+                }
+              : undefined,
+            aiCheck: aiPayload(l),
           }))
         : undefined,
     });
   }
+
+  // Preview save states: a red AI verdict greys the button into
+  // "ဒါပေမယ့် Paid လုပ်မယ်" (still tappable — Account decides,
+  // the override is recorded); while a check runs, Save waits.
+  const aiChecking = lines.some((l) => l.ai?.status === "checking");
+  const aiRed = lines.some(
+    (l) =>
+      l.ai?.status === "done" &&
+      l.ai.result &&
+      l.ai.result.verdict !== "match" &&
+      l.ai.key === aiKeyFor(l),
+  );
 
   return (
     <div className="fixed inset-0 z-[60] flex items-end justify-center bg-black/50 px-3 pb-20 sm:items-center sm:p-4">
@@ -670,6 +1122,16 @@ export function PaymentFormModal({
                     picked={line.picked}
                     removed={line.imageRemoved}
                     ariaSuffix={suffix}
+                    title={
+                      saleAiCheck && line.method !== "cash"
+                        ? "1) Customer screenshot ပုံ (ငွေလွှဲ screenshot)"
+                        : undefined
+                    }
+                    kindLabel={
+                      saleAiCheck && line.method !== "cash"
+                        ? "customer screenshot"
+                        : undefined
+                    }
                     onPick={(img) => {
                       if (line.picked)
                         URL.revokeObjectURL(line.picked.previewUrl);
@@ -688,6 +1150,83 @@ export function PaymentFormModal({
                     }}
                     onError={setLocalError}
                   />
+                  {saleAiCheck && line.method !== "cash" && (
+                    <>
+                      <PaymentPhotoField
+                        existingUrl={
+                          i === 0 ? (initial.statementImageUrl ?? null) : null
+                        }
+                        picked={line.statementPicked}
+                        removed={line.statementRemoved}
+                        ariaSuffix={suffix}
+                        title="2) Bank statement ပုံ (ငွေဝင်တဲ့ စာကြောင်း)"
+                        kindLabel="bank statement"
+                        onPick={(img) => {
+                          if (line.statementPicked)
+                            URL.revokeObjectURL(
+                              line.statementPicked.previewUrl,
+                            );
+                          updateLine(line.key, {
+                            statementPicked: img,
+                            statementRemoved: false,
+                          });
+                        }}
+                        onRemove={() => {
+                          if (line.statementPicked)
+                            URL.revokeObjectURL(
+                              line.statementPicked.previewUrl,
+                            );
+                          updateLine(line.key, {
+                            statementPicked: null,
+                            statementRemoved: true,
+                          });
+                        }}
+                        onError={setLocalError}
+                      />
+                      {!aiSettings?.enabled ? (
+                        <p className="rounded-xl bg-[var(--surface-alt)] px-3 py-2.5 text-[13px] font-semibold text-[var(--dim)]">
+                          AI payment စစ်တာ ပိတ်ထားပါတယ် (Settings → AI
+                          Payment Check) — ပုံ ၂ ပုံကို ကိုယ်တိုင် တိုက်စစ်ပြီး
+                          Save လုပ်ပါ။
+                        </p>
+                      ) : !aiSettings.canUse ? (
+                        <p className="rounded-xl bg-[var(--surface-alt)] px-3 py-2.5 text-[13px] font-semibold text-[var(--dim)]">
+                          AI နဲ့ တိုက်စစ်ခွင့် မရှိပါ (payments.ai_check
+                          permission လိုပါတယ်) — ပုံ ၂ ပုံကို ကိုယ်တိုင်
+                          တိုက်စစ်ပြီး Save လုပ်ပါ။
+                        </p>
+                      ) : (
+                        <>
+                          {line.picked && line.statementPicked ? (
+                            <button
+                              type="button"
+                              onClick={() => void checkLine(line)}
+                              disabled={line.ai?.status === "checking"}
+                              aria-label={`AI နဲ့ တိုက်စစ်မယ်${suffix}`}
+                              className="w-full rounded-lg border border-[var(--accent)] py-2 font-bold text-[var(--accent)] disabled:opacity-50"
+                            >
+                              {line.ai?.status === "checking"
+                                ? "🤖 AI စစ်နေပါတယ်…"
+                                : line.ai?.status === "done"
+                                  ? "🤖 AI ပြန်စစ်မယ်"
+                                  : "🤖 AI နဲ့ တိုက်စစ်မယ်"}
+                            </button>
+                          ) : (
+                            <p className="text-[13px] font-semibold text-[var(--dim)]">
+                              ပုံ ၂ ပုံလုံး attach လိုက်ရင် AI က
+                              အလိုအလျောက် တိုက်စစ်ပေးမယ် (ပမာဏ ·
+                              လက်ခံသူ · statement · သုံးပြီးသား ဟုတ်/မဟုတ်)။
+                              {!aiSettings.keyConfigured &&
+                                " API key မထည့်ရသေးလို့ အခုတော့ AI မစစ်နိုင်သေးပါ — ကိုယ်တိုင် စစ်ပါ။"}
+                            </p>
+                          )}
+                          {line.ai && line.ai.key === aiKeyFor(line) && (
+                            <AiResultPanel ai={line.ai} />
+                          )}
+                        </>
+                      )}
+                    </>
+                  )}
                 </>
               );
               return lines.length > 1 ? (
@@ -768,10 +1307,20 @@ export function PaymentFormModal({
           <button
             type="button"
             onClick={submit}
-            disabled={pending}
-            className="flex-1 rounded-lg bg-[var(--accent)] py-2.5 font-bold text-[var(--accent-ink)] disabled:opacity-50"
+            disabled={pending || aiChecking}
+            className={`flex-1 rounded-lg py-2.5 font-bold disabled:opacity-50 ${
+              aiRed
+                ? "bg-[var(--surface-alt)] text-[var(--dim)]"
+                : "bg-[var(--accent)] text-[var(--accent-ink)]"
+            }`}
           >
-            {pending ? "သိမ်းနေပါတယ်…" : "Save"}
+            {pending
+              ? "သိမ်းနေပါတယ်…"
+              : aiChecking
+                ? "AI စစ်နေပါတယ်…"
+                : aiRed
+                  ? "ဒါပေမယ့် Paid လုပ်မယ်"
+                  : "Save"}
           </button>
           <button
             type="button"

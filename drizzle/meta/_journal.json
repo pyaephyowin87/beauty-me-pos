@@ -309,6 +309,13 @@
       "when": 1797057826027,
       "tag": "0044_leave_submitted_by_on_behalf",
       "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "6",
+      "when": 1797061432166,
+      "tag": "0045_add_sale_payment_ai_check",
+      "breakpoints": true
     }
   ]
 }

@@ -189,7 +189,14 @@ export const websiteSyncContracts = definePrivilegedContracts({
       // action accepts). The prompt (rules + expected employee /
       // month) is built in action code; the key never leaves here.
       dataBase64: z.string().min(1).max(14000000),
-      mimeType: z.enum(["image/jpeg", "image/png", "image/webp"]),
+      // Sniffed from magic bytes in action code (prepareAiImage) —
+      // the claimed/stored mime is never trusted for the API call.
+      mimeType: z.enum([
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif",
+      ]),
       prompt: z.string().min(1).max(8000),
     }),
     response: z.object({
@@ -319,11 +326,29 @@ function anthropicConfig(): { apiKey: string; model: string } {
   };
 }
 
-/** Structured-output tool the model must answer through: one field
+/** Structured-output tool the model answers through: one field
  * object per summary figure (value + confidence + where it came
  * from) so the preview can highlight uncertain values, plus the
  * warnings list. Action code re-validates every value with zod —
- * this schema only guides the model. */
+ * this schema only guides the model.
+ *
+ * Round-2 400 hunt (2026-12-12): the field schema is INLINED at
+ * every use — no $defs/$ref, which Anthropic's tool input_schema
+ * subset does not reliably accept — and only plain keywords
+ * (type/properties/required/enum/items) are used. */
+const ATTENDANCE_AI_FIELD_SCHEMA = {
+  type: "object",
+  properties: {
+    value: { type: ["number", "null"] },
+    confidence: { type: "string", enum: ["high", "low"] },
+    source: {
+      type: "string",
+      enum: ["handwritten", "printed", "computed", "unknown"],
+    },
+  },
+  required: ["value", "confidence", "source"],
+} as const;
+
 const ATTENDANCE_AI_TOOL = {
   name: "record_attendance_summary",
   description:
@@ -336,13 +361,13 @@ const ATTENDANCE_AI_TOOL = {
       reportFrom: { type: "string" },
       reportTo: { type: "string" },
       handwrittenText: { type: "string" },
-      presentDays: { $ref: "#/$defs/field" },
-      unpaidLeaveDays: { $ref: "#/$defs/field" },
-      paidLeaveDays: { $ref: "#/$defs/field" },
-      lateMinutes: { $ref: "#/$defs/field" },
-      timeOutMinutes: { $ref: "#/$defs/field" },
-      timeOtMinutes: { $ref: "#/$defs/field" },
-      dayOtDays: { $ref: "#/$defs/field" },
+      presentDays: ATTENDANCE_AI_FIELD_SCHEMA,
+      unpaidLeaveDays: ATTENDANCE_AI_FIELD_SCHEMA,
+      paidLeaveDays: ATTENDANCE_AI_FIELD_SCHEMA,
+      lateMinutes: ATTENDANCE_AI_FIELD_SCHEMA,
+      timeOutMinutes: ATTENDANCE_AI_FIELD_SCHEMA,
+      timeOtMinutes: ATTENDANCE_AI_FIELD_SCHEMA,
+      dayOtDays: ATTENDANCE_AI_FIELD_SCHEMA,
       misDays: { type: "array", items: { type: "string" } },
       warnings: { type: "array", items: { type: "string" } },
     },
@@ -362,20 +387,6 @@ const ATTENDANCE_AI_TOOL = {
       "misDays",
       "warnings",
     ],
-    $defs: {
-      field: {
-        type: "object",
-        properties: {
-          value: { type: ["number", "null"] },
-          confidence: { type: "string", enum: ["high", "low"] },
-          source: {
-            type: "string",
-            enum: ["handwritten", "printed", "computed", "unknown"],
-          },
-        },
-        required: ["value", "confidence", "source"],
-      },
-    },
   },
 } as const;
 
@@ -570,15 +581,24 @@ export const websiteSyncHandlers = definePrivilegedHandlers(
             "x-api-key": apiKey,
             "anthropic-version": "2023-06-01",
           },
+          // Round-2 400 hunt (2026-12-12, claude-sonnet-5-5):
+          //  - NO temperature: newest models reject sampling
+          //    params outright ("`temperature` is deprecated for
+          //    this model" → 400).
+          //  - NO forced tool_choice: forced tool use conflicts
+          //    with thinking ("Thinking may not be enabled when
+          //    tool_choice forces tool use" → 400) and thinking is
+          //    on by default on this model. Default (auto) choice
+          //    + the prompt's "answer only through the tool" +
+          //    the parser's text-JSON fallback cover both shapes;
+          //    no thinking param is sent either, so nothing here
+          //    depends on one model's thinking defaults.
+          //  - max_tokens 8192: thinking tokens count against it;
+          //    2000 could truncate the tool input mid-object.
           body: JSON.stringify({
             model,
-            max_tokens: 2000,
-            temperature: 0,
+            max_tokens: 8192,
             tools: [ATTENDANCE_AI_TOOL],
-            tool_choice: {
-              type: "tool",
-              name: "record_attendance_summary",
-            },
             messages: [
               {
                 role: "user",

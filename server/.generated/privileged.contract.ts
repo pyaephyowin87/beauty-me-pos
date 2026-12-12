@@ -118,7 +118,14 @@ export const websiteSyncContracts = definePrivilegedContracts({
       // action accepts). The prompt (rules + expected employee /
       // month) is built in action code; the key never leaves here.
       dataBase64: z.string().min(1).max(14000000),
-      mimeType: z.enum(["image/jpeg", "image/png", "image/webp"]),
+      // Sniffed from magic bytes in action code (prepareAiImage) —
+      // the claimed/stored mime is never trusted for the API call.
+      mimeType: z.enum([
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif",
+      ]),
       prompt: z.string().min(1).max(8000),
     }),
     response: z.object({

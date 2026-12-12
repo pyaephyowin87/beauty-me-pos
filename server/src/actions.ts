@@ -32,9 +32,12 @@ import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import { websiteSyncContracts } from "@space/privileged";
 import {
+  anthropicStopReason,
   attendanceAiMismatchWarnings,
   buildAttendanceAiPrompt,
   parseAnthropicAttendanceBody,
+  parseAnthropicErrorDetail,
+  prepareAiImage,
   type AiAttendanceResult,
 } from "./aiAttendance";
 
@@ -2917,13 +2920,18 @@ async function runAiAttendanceRead(
   const refuse = async (
     status: Exclude<AiReadOutcome["status"], "ok">,
     note: string,
+    // Richer server-log outcome (e.g. the Anthropic error type +
+    // message) — console + app_settings log only, never the key
+    // or image. The banner note carries the same detail so the
+    // owner's screenshot shows the exact cause.
+    logOutcome?: string,
   ): Promise<AiReadOutcome> => {
     await logHrmAiAttempt(ctx, {
       by: by || "(no login)",
       userId: args.userId,
       period: args.period,
       payslipId: args.payslipId,
-      outcome: status,
+      outcome: (logOutcome ?? status).slice(0, 400),
     });
     return { status, ai: null, note };
   };
@@ -2948,11 +2956,22 @@ async function runAiAttendanceRead(
       "disabled",
       "AI auto ဖတ်တာ ပိတ်ထားပါတယ် (HRM Rules မှာ ပြန်ဖွင့်လို့ရတယ်) — summary ကို လက်နဲ့ ဖြည့်ပါ။ Credit လုံးဝ မကုန်ပါ။",
     );
-  const mime = args.file.mimeType;
-  if (mime !== "image/jpeg" && mime !== "image/png" && mime !== "image/webp")
+  // Image guard (round-2 400 hunt): media_type is sniffed from
+  // the magic bytes — a PNG screenshot labelled image/jpeg (or a
+  // wrong stored/blob mime) is an Anthropic 400 — and a payload
+  // over the per-image limit is refused here, before any call.
+  // The client downscales for AI; this is the server backstop.
+  const prepared = prepareAiImage(args.file);
+  if (!prepared.ok && prepared.reason === "not_image")
     return refuse(
       "not_photo",
       "ဖိုင်ကို သက်သေအဖြစ် attach လုပ်ပြီးပါပြီ — ပုံမဟုတ်လို့ AI မဖတ်ပါ၊ summary ကို လက်နဲ့ ဖြည့်ပါ (Excel/CSV ဆို import နဲ့ auto တွက်လို့ရပါတယ်)။",
+    );
+  if (!prepared.ok)
+    return refuse(
+      "failed",
+      `ပုံက AI ဖတ်ဖို့ ကြီးလွန်းပါတယ် (${(prepared.bytes / 1048576).toFixed(1)} MB) — ပုံကို ပြန် attach လုပ်ပြီး စမ်းပါ (app က AI အတွက် အလိုအလျောက် ချုံ့ပေးပါတယ်)၊ ဒါမှမဟုတ် summary ကို လက်နဲ့ ဖြည့်ပါ။`,
+      `failed image_too_large bytes=${prepared.bytes}`,
     );
   const db = ctx.db<typeof schema>();
   const [emp] = await db
@@ -2968,8 +2987,8 @@ async function runAiAttendanceRead(
   const res = await ctx.executePrivileged(
     websiteSyncContracts.readAttendanceSheetAi,
     {
-      dataBase64: args.file.dataBase64,
-      mimeType: mime,
+      dataBase64: prepared.dataBase64,
+      mimeType: prepared.mimeType,
       prompt: buildAttendanceAiPrompt({
         employeeName: emp.name,
         period: args.period,
@@ -2981,19 +3000,35 @@ async function runAiAttendanceRead(
       "no_key",
       "API key မထည့်ရသေးဘူး — server (Render) မှာ ANTHROPIC_API_KEY ထည့်ပြီးမှ AI auto ဖတ်လို့ ရပါမယ်။ အခုတော့ summary ကို လက်နဲ့ ဖြည့်ပါ။",
     );
-  if (res.status < 200 || res.status >= 300)
+  if (res.status < 200 || res.status >= 300) {
+    // Surface Anthropic's own error type/message (sanitized +
+    // truncated in parseAnthropicErrorDetail) in BOTH the banner
+    // note and the server log — round 2's bare "400" hid the
+    // cause. Status 0 = the privileged fetch itself failed; its
+    // body is the network error message.
+    const detail = parseAnthropicErrorDetail(res.body);
+    const detailText = detail
+      ? `${detail.type ? `${detail.type}: ` : ""}${detail.message}`
+      : res.status === 0 && res.body.trim()
+        ? res.body.trim().slice(0, 300)
+        : "";
     return refuse(
       "failed",
-      `AI ဖတ်တာ မအောင်မြင်ပါ (server အဖြေ ${res.status || "ဆက်သွယ်မရ"}) — ထပ်စမ်းကြည့်ပါ၊ ဒါမှမဟုတ် summary ကို လက်နဲ့ ဖြည့်ပါ။`,
+      `AI ဖတ်တာ မအောင်မြင်ပါ (server အဖြေ ${res.status || "ဆက်သွယ်မရ"})${detailText ? ` — အကြောင်းရင်း: ${detailText}` : ""} — ထပ်စမ်းကြည့်ပါ၊ ဒါမှမဟုတ် summary ကို လက်နဲ့ ဖြည့်ပါ။`,
+      `failed status=${res.status} model=${res.model}${detailText ? ` ${detailText}` : ""}`,
     );
+  }
   const parsed: AiAttendanceResult | null = parseAnthropicAttendanceBody(
     res.body,
   );
-  if (!parsed)
+  if (!parsed) {
+    const stopReason = anthropicStopReason(res.body);
     return refuse(
       "failed",
-      "AI အဖြေ ဖတ်လို့ မရပါ (ပုံ မှုန်နေလား စစ်ပါ) — ထပ်စမ်းကြည့်ပါ၊ ဒါမှမဟုတ် summary ကို လက်နဲ့ ဖြည့်ပါ။",
+      `AI အဖြေ ဖတ်လို့ မရပါ${stopReason ? ` (stop_reason: ${stopReason})` : ""} (ပုံ မှုန်နေလား စစ်ပါ) — ထပ်စမ်းကြည့်ပါ၊ ဒါမှမဟုတ် summary ကို လက်နဲ့ ဖြည့်ပါ။`,
+      `failed unparseable model=${res.model} stop_reason=${stopReason || "-"}`,
     );
+  }
   const warnings = [
     ...parsed.warnings,
     ...attendanceAiMismatchWarnings(parsed, {
@@ -18041,6 +18076,16 @@ export const Actions = {
         mimeType: z.string().max(120),
         name: z.string().trim().min(1).max(200),
       }),
+      // Client-downscaled copy for the AI call only (Anthropic
+      // per-image limit); the attached evidence stays the
+      // original file. Absent = AI reads the original.
+      aiFile: z
+        .object({
+          dataBase64: z.string().min(1).max(14000000),
+          mimeType: z.string().max(120),
+          name: z.string().trim().min(1).max(200),
+        })
+        .optional(),
       hrmToken: z.string().max(200).optional(),
       viewerAuth,
     }),
@@ -18071,7 +18116,7 @@ export const Actions = {
         userId: args.userId,
         period: args.period,
         payslipId: row.id,
-        file: args.file,
+        file: args.aiFile ?? args.file,
         hrmToken: args.hrmToken,
         viewerAuth: args.viewerAuth,
       });

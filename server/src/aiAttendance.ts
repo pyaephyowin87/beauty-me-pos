@@ -142,6 +142,152 @@ export function parseAnthropicAttendanceBody(
   return result.success ? result.data : null;
 }
 
+// ---------- Anthropic error detail + image guard (2026-12-12,
+// live-test round 2) ----------
+//
+// Round 1: retired model → 404. Round 2 (claude-sonnet-5-5): the
+// API answered 400 but the UI only showed the status code, hiding
+// the cause. The helpers below surface Anthropic's own error
+// type/message (sanitized, truncated — never the key or image) in
+// the HRM banner + server log, and make the image block honest:
+// media_type is sniffed from the actual magic bytes (a PNG
+// screenshot labelled image/jpeg is a 400 — "media type specified
+// but image appears to be …"), and oversized phone photos are
+// refused before the call (Anthropic caps one image at 5 MB; the
+// client downscales for AI, this is the server backstop).
+
+export type AiImageMediaType =
+  | "image/jpeg"
+  | "image/png"
+  | "image/webp"
+  | "image/gif";
+
+/** Decoded-byte cap for one AI image. Anthropic's per-image limit
+ * is 5 MB; staying under ~3.5 MB decoded keeps the base64 payload
+ * itself under 5 MB too, whichever way the limit is measured. */
+export const AI_IMAGE_MAX_BYTES = 3_500_000;
+
+/** Strip a data-URL prefix if one slipped in; the API wants raw
+ * base64 only. */
+export function stripBase64DataUrl(dataBase64: string): string {
+  const m = /^data:[^;,]*;base64,/i.exec(dataBase64.trim());
+  return m ? dataBase64.trim().slice(m[0].length) : dataBase64.trim();
+}
+
+/** Approximate decoded size of a base64 string (padding-aware). */
+export function base64DecodedBytes(dataBase64: string): number {
+  const clean = stripBase64DataUrl(dataBase64).replace(/\s+/g, "");
+  if (!clean) return 0;
+  const padding = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+}
+
+/** Sniff the real media type from magic bytes — never trust the
+ * claimed/stored mime (iOS screenshots are PNG whatever the file
+ * was named; blob content-types can lie too). Null = not a
+ * JPEG/PNG/WebP/GIF image Anthropic accepts. */
+export function sniffImageMediaType(
+  dataBase64: string,
+): AiImageMediaType | null {
+  const clean = stripBase64DataUrl(dataBase64).replace(/\s+/g, "");
+  // 16 bytes ≈ 24 base64 chars; decode a small head only.
+  let head: string;
+  try {
+    head = atob(clean.slice(0, 32));
+  } catch {
+    return null;
+  }
+  const b = (i: number) => head.charCodeAt(i);
+  if (b(0) === 0xff && b(1) === 0xd8 && b(2) === 0xff) return "image/jpeg";
+  if (
+    b(0) === 0x89 &&
+    b(1) === 0x50 &&
+    b(2) === 0x4e &&
+    b(3) === 0x47 &&
+    b(4) === 0x0d &&
+    b(5) === 0x0a &&
+    b(6) === 0x1a &&
+    b(7) === 0x0a
+  )
+    return "image/png";
+  if (
+    head.slice(0, 4) === "RIFF" &&
+    head.slice(8, 12) === "WEBP"
+  )
+    return "image/webp";
+  if (head.slice(0, 6) === "GIF87a" || head.slice(0, 6) === "GIF89a")
+    return "image/gif";
+  return null;
+}
+
+export type PreparedAiImage =
+  | { ok: true; dataBase64: string; mimeType: AiImageMediaType; bytes: number }
+  | { ok: false; reason: "not_image" | "too_large"; bytes: number };
+
+/** Prepare one photo for the Anthropic image block: sniffed
+ * media_type wins over the claimed mime, data-URL prefix stripped,
+ * oversized payloads refused before any API call (no credit). */
+export function prepareAiImage(file: {
+  dataBase64: string;
+  mimeType: string;
+}): PreparedAiImage {
+  const dataBase64 = stripBase64DataUrl(file.dataBase64).replace(/\s+/g, "");
+  const bytes = base64DecodedBytes(dataBase64);
+  const sniffed = sniffImageMediaType(dataBase64);
+  if (!sniffed) return { ok: false, reason: "not_image", bytes };
+  if (bytes > AI_IMAGE_MAX_BYTES)
+    return { ok: false, reason: "too_large", bytes };
+  return { ok: true, dataBase64, mimeType: sniffed, bytes };
+}
+
+/** Parse Anthropic's error body ({type:"error", error:{type,
+ * message}}) into a safe detail for the banner + server log.
+ * Sanitized: anything key-shaped is redacted, whitespace
+ * collapsed, message truncated — the owner's screenshot then shows
+ * the exact cause (e.g. "`temperature` is deprecated…") without
+ * ever leaking the key or image. Null when the body carries no
+ * Anthropic error object. */
+export function parseAnthropicErrorDetail(
+  body: string,
+): { type: string; message: string } | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const err = (parsed as { error?: unknown }).error;
+  if (typeof err !== "object" || err === null) return null;
+  const rawType = (err as { type?: unknown }).type;
+  const rawMessage = (err as { message?: unknown }).message;
+  if (typeof rawMessage !== "string" || !rawMessage.trim()) return null;
+  const clean = (s: string, max: number) =>
+    s
+      .replace(/sk-ant-[A-Za-z0-9_-]+/g, "sk-ant-…")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, max);
+  return {
+    type: typeof rawType === "string" ? clean(rawType, 80) : "",
+    message: clean(rawMessage, 300),
+  };
+}
+
+/** stop_reason of a 200 body whose content carried no usable
+ * result (e.g. "max_tokens" = truncated tool input) — shown in
+ * the banner/log instead of a bare "could not read". */
+export function anthropicStopReason(body: string): string {
+  try {
+    const parsed = JSON.parse(body) as { stop_reason?: unknown };
+    return typeof parsed.stop_reason === "string"
+      ? parsed.stop_reason.slice(0, 80)
+      : "";
+  } catch {
+    return "";
+  }
+}
+
 /** Server-side cross-checks the model cannot be trusted to catch:
  * sheet name / month vs the payslip being filled. Returns Burmese
  * warnings to append to the model's list. */

@@ -59,6 +59,53 @@ function currentPeriod(): string {
   return todayStr().slice(0, 7);
 }
 
+/** Downscale a sheet photo for the AI read only (2026-12-12,
+ * round-2 400 hunt): Anthropic caps one image at 5 MB and a raw
+ * phone photo / PNG screenshot can exceed it. Long edge ≤2400px,
+ * JPEG q0.88 — dense printed rows stay readable, payload lands
+ * well under the cap. The attached evidence keeps the original
+ * bytes; only the AI copy is shrunk. Any failure returns null
+ * and the caller sends the original (server guard backstops). */
+async function downscalePhotoForAi(
+  blob: Blob,
+  name: string,
+): Promise<{ dataBase64: string; mimeType: string; name: string } | null> {
+  try {
+    const bitmap = await createImageBitmap(blob);
+    const scale = Math.min(1, 2400 / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const cx = canvas.getContext("2d");
+    if (!cx) return null;
+    cx.fillStyle = "#ffffff";
+    cx.fillRect(0, 0, w, h);
+    cx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close();
+    const out = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.88),
+    );
+    if (!out) return null;
+    const { dataBase64 } = await fileToBase64(
+      new File([out], name, { type: "image/jpeg" }),
+    );
+    return { dataBase64, mimeType: "image/jpeg", name };
+  } catch {
+    return null;
+  }
+}
+
+/** base64 → Blob (for re-downscaling the last picked photo on an
+ * AI retry without re-fetching the attached sheet). */
+function base64ToBlob(dataBase64: string, mimeType: string): Blob {
+  const binary = atob(dataBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Blob([bytes], { type: mimeType });
+}
+
 function periodLabel(period: string): string {
   const [y = "", m = ""] = period.split("-");
   return `${m}/${y}`;
@@ -2037,17 +2084,24 @@ function AttendanceSheetPanel({
         setLastPhoto({ dataBase64, mimeType, name: file.name });
         setAiBusy(true);
         try {
+          // Evidence = original file; AI copy downscaled under
+          // Anthropic's per-image limit.
+          const aiFile = await downscalePhotoForAi(file, file.name);
           const r = await api.analyzeAttendanceSheet({
             userId: employee.id,
             period,
             file: { dataBase64, mimeType, name: file.name },
+            ...(aiFile ? { aiFile } : {}),
             hrmToken,
             viewerAuth,
           });
           setSheet({ ...r.sheet, by: "", at: null });
           if (r.ai) showAiSummary(r.ai);
           else manualSummary();
-          setNote(r.note);
+          // A failed AI read (note carries Anthropic's exact
+          // error) shows in the red banner, not the green one.
+          if (r.aiStatus === "failed") setError(r.note);
+          else setNote(r.note);
           onChanged();
         } finally {
           setAiBusy(false);
@@ -2159,16 +2213,24 @@ function AttendanceSheetPanel({
         );
         return;
       }
+      // AI copy downscaled under Anthropic's per-image limit;
+      // the attached evidence is untouched.
+      const aiPhoto =
+        (await downscalePhotoForAi(
+          base64ToBlob(photo.dataBase64, photo.mimeType),
+          photo.name,
+        )) ?? photo;
       const r = await api.readAttendanceSheetAi({
         userId: employee.id,
         period,
-        file: photo,
+        file: aiPhoto,
         hrmToken,
         viewerAuth,
       });
       if (r.ai) showAiSummary(r.ai);
       else if (!draft) manualSummary();
-      setNote(r.note);
+      if (r.aiStatus === "failed") setError(r.note);
+      else setNote(r.note);
     } catch {
       setError(
         L(

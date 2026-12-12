@@ -1394,6 +1394,16 @@ export const payslips = pgTable("payslips", {
   finesJson: text("fines_json").notNull().default("[]"),
   adjustment: integer("adjustment").notNull().default(0), // ±, round to 1,000
   note: text("note").notNull().default(""),
+  // Attendance sheet evidence (Pyae, 2026-12-12): the employee's
+  // monthly fingerprint sheet ("Employees DateWise Performance
+  // Report") attached to this payslip — photo/PDF/Excel/CSV bytes in
+  // ctx.blobs, only the key + display name/mime here. The sheet is
+  // evidence for the entered summary; attaching never changes amounts.
+  attendanceSheetBlobKey: text("attendance_sheet_blob_key"),
+  attendanceSheetName: text("attendance_sheet_name").notNull().default(""),
+  attendanceSheetMime: text("attendance_sheet_mime").notNull().default(""),
+  attendanceSheetBy: text("attendance_sheet_by").notNull().default(""),
+  attendanceSheetAt: timestampMs("attendance_sheet_at"),
   // Server-computed amounts (never client-sent).
   transportationPaid: integer("transportation_paid").notNull().default(0),
   attendancePaid: integer("attendance_paid").notNull().default(0),

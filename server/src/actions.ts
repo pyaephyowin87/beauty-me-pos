@@ -1138,6 +1138,15 @@ const PERMISSION_SECTIONS: {
       { key: "hrm.view_all", label: "ဝန်ထမ်းအားလုံး လစာ ကြည့်ရန်" },
       { key: "hrm.manage", label: "လစာ တွက်/ပြင်/ပေးရန် (Payroll Manage)" },
       { key: "hrm.fine", label: "Fine ထည့်ရန်" },
+      // Attendance sheet + Payroll List (Pyae, 2026-12-12): attaching /
+      // importing an employee's monthly fingerprint sheet (photo/PDF/
+      // Excel/CSV, with the review-before-apply summary) and the
+      // Admin Payroll List with Excel export each carry their own
+      // toggle per the standing rule. Default OFF for every non-Admin
+      // role (Admin always holds every key); hrm.manage also opens
+      // both, so payroll work never needs two ticks for the same job.
+      { key: "hrm.attendance", label: "Attendance စာရွက် attach/import လုပ်ရန်" },
+      { key: "hrm.payroll_list", label: "Payroll List ကြည့်/Excel ထုတ်ရန်" },
     ],
   },
   {
@@ -2433,6 +2442,17 @@ const payslipOut = z.object({
   paidAt: z.string().nullable(),
   paidMethod: z.string(),
   paidBy: z.string(),
+  // Attached attendance-sheet evidence (photo/PDF/Excel/CSV), or null.
+  // Masked logins (Fine-only) never receive it.
+  attendanceSheet: z
+    .object({
+      url: z.string(),
+      name: z.string(),
+      mime: z.string(),
+      by: z.string(),
+      at: z.string().nullable(),
+    })
+    .nullable(),
   createdBy: z.string(),
   updatedBy: z.string(),
   updatedAt: z.string(),
@@ -2440,13 +2460,24 @@ const payslipOut = z.object({
 
 type PayslipOut = z.infer<typeof payslipOut>;
 
-function toPayslipOut(
+async function toPayslipOut(
+  ctx: Ctx,
   row: typeof schema.payslips.$inferSelect,
   userName: string,
   roleName: string,
   maskAmounts: boolean,
-): PayslipOut {
+): Promise<PayslipOut> {
   const m = (n: number) => (maskAmounts ? null : n);
+  const attendanceSheet =
+    !maskAmounts && row.attendanceSheetBlobKey
+      ? {
+          url: await ctx.blobs.getUrl(row.attendanceSheetBlobKey),
+          name: row.attendanceSheetName,
+          mime: row.attendanceSheetMime,
+          by: row.attendanceSheetBy,
+          at: row.attendanceSheetAt ? row.attendanceSheetAt.toISOString() : null,
+        }
+      : null;
   return {
     id: row.id,
     userId: row.userId,
@@ -2494,6 +2525,7 @@ function toPayslipOut(
     paidAt: row.paidAt ? row.paidAt.toISOString() : null,
     paidMethod: row.paidMethod,
     paidBy: row.paidBy,
+    attendanceSheet,
     createdBy: row.createdBy,
     updatedBy: row.updatedBy,
     updatedAt: row.updatedAt.toISOString(),
@@ -2503,6 +2535,186 @@ function toPayslipOut(
 const hrmPeriod = z
   .string()
   .regex(/^\d{4}-(0[1-9]|1[0-2])$/, "လက YYYY-MM ပုံစံ ဖြစ်ရပါမယ်");
+
+// ---------- attendance sheet attach / read (Pyae, 2026-12-12) ----------
+//
+// Month-end flow: staff hand in each employee's printed fingerprint
+// sheet ("Employees DateWise Performance Report" — one employee per
+// sheet per month: Date, Shift 001/OFF, ArrTim, LateHrs, DepTim,
+// EarlHrs, WrkHrs, OvTim, Present, Absent, Paid_Lv, UnPaidLv, PrsAbs
+// P/A/POW/MIS, Remarks, plus handwritten OT/off marks and a handwritten
+// Day OT / Time OT summary at the bottom). The sheet file (photo/PDF/
+// Excel/CSV) attaches to that month's payslip as evidence. A photo is
+// transcribed row-by-row (vision inference where the runtime provides
+// it; the production server has no inference, so there the photo is
+// saved and the summary is entered/confirmed by hand or via Excel/CSV
+// import) and the CLIENT turns rows into the payslip summary with the
+// traps handled deterministically: device OvTim never counts as Time
+// OT (it does not deduct the 1-hour lunch — real Time OT is
+// DepTim−ArrTim−9h per day, 30-minute blocks), MIS (missing punch)
+// rows never deduct their ~8h LateHrs, EarlHrs is the Time out total,
+// Day OT comes from the sheet's OT marking / handwritten summary, not
+// from POW alone. Nothing applies without the Admin reviewing the
+// preview first — salary is never auto-saved from a sheet read.
+
+const attendanceRowOut = z.object({
+  date: z.string(),
+  shift: z.string(),
+  arrTim: z.string(),
+  lateHrs: z.string(),
+  depTim: z.string(),
+  earlHrs: z.string(),
+  wrkHrs: z.string(),
+  ovTim: z.string(),
+  present: z.number(),
+  absent: z.number(),
+  paidLv: z.number(),
+  unpaidLv: z.number(),
+  prsAbs: z.string(),
+  remarks: z.string(),
+  handwritten: z.string(),
+});
+
+const attendanceExtractOut = z.object({
+  employeeName: z.string(),
+  empCode: z.string(),
+  reportFrom: z.string(),
+  reportTo: z.string(),
+  rows: z.array(attendanceRowOut),
+  handwrittenSummary: z.object({
+    dayOtDays: z.number().nullable(),
+    timeOtHours: z.number().nullable(),
+    text: z.string(),
+  }),
+});
+
+/** The payslip row for (user, period), creating the zero-input draft
+ * (setup + rules snapshot, like createPayslipsForMonth) when the month
+ * has none yet — attaching a sheet before payroll creates the month
+ * must not lose the evidence. */
+async function ensurePayslipRow(
+  ctx: Ctx,
+  userId: number,
+  period: string,
+  loginName: string,
+): Promise<typeof schema.payslips.$inferSelect> {
+  const db = ctx.db<typeof schema>();
+  const [existing] = await db
+    .select()
+    .from(schema.payslips)
+    .where(
+      and(eq(schema.payslips.userId, userId), eq(schema.payslips.period, period)),
+    )
+    .limit(1);
+  if (existing) return existing;
+  const [emp] = await db
+    .select()
+    .from(schema.staffUsers)
+    .where(eq(schema.staffUsers.id, userId))
+    .limit(1);
+  if (!emp) throw new Error("ဝန်ထမ်း မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပြီး စမ်းပါ");
+  const rules = await loadHrmRules(ctx);
+  const snap = snapshotFor(emp, rules);
+  const emptyInputs: PayslipInputs = {
+    presentDays: 0,
+    unpaidLeaveDays: 0,
+    paidLeaveDays: 0,
+    lateMinutes: 0,
+    earlyOutMinutes: 0,
+    timeOtMinutes: 0,
+    dayOtMinutes: 0,
+    targetBonus: 0,
+    extraEarnings: [],
+    extraDeductions: [],
+    fines: [],
+    adjustment: 0,
+  };
+  const amounts = computePayslip(snap, emptyInputs);
+  const ins = await db
+    .insert(schema.payslips)
+    .values({
+      userId,
+      period,
+      ...snap,
+      ...amounts,
+      createdBy: loginName,
+      updatedBy: loginName,
+    })
+    .returning();
+  const row = ins[0];
+  if (!row) throw new Error("လစာစာရင်း ဆောက်လို့ မရပါ — ပြန်စမ်းပါ");
+  return row;
+}
+
+const ATTENDANCE_SHEET_MIMES: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "application/pdf": "pdf",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.ms-excel": "xls",
+  "text/csv": "csv",
+};
+
+/** Store (or clear) the attendance-sheet file on a payslip row. Bytes
+ * go to ctx.blobs; only key/name/mime/who/when stay on the row.
+ * Attaching never touches amounts, so a paid payslip may still gain
+ * its evidence sheet. */
+async function storeAttendanceSheet(
+  ctx: Ctx,
+  row: typeof schema.payslips.$inferSelect,
+  file: { dataBase64: string; mimeType: string; name: string } | undefined,
+  loginName: string,
+): Promise<{ url: string; name: string; mime: string } | null> {
+  const db = ctx.db<typeof schema>();
+  if (!file) {
+    await db
+      .update(schema.payslips)
+      .set({
+        attendanceSheetBlobKey: null,
+        attendanceSheetName: "",
+        attendanceSheetMime: "",
+        attendanceSheetBy: "",
+        attendanceSheetAt: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.payslips.id, row.id));
+    return null;
+  }
+  const ext = ATTENDANCE_SHEET_MIMES[file.mimeType];
+  if (!ext)
+    throw new Error(
+      "Attendance စာရွက်က ပုံ (JPG/PNG)၊ PDF သို့မဟုတ် Excel/CSV ဖိုင်ပဲ ရပါတယ်",
+    );
+  const binary = atob(file.dataBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const key = `attendance-sheets/${row.userId}-${row.period}-${Date.now()}.${ext}`;
+  await ctx.blobs.put(key, bytes, { contentType: file.mimeType });
+  await db
+    .update(schema.payslips)
+    .set({
+      attendanceSheetBlobKey: key,
+      attendanceSheetName: file.name.slice(0, 200),
+      attendanceSheetMime: file.mimeType,
+      attendanceSheetBy: loginName,
+      attendanceSheetAt: new Date(),
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.payslips.id, row.id));
+  return { url: await ctx.blobs.getUrl(key), name: file.name, mime: file.mimeType };
+}
+
+async function requireAttendancePermission(
+  ctx: Ctx,
+  auth: ViewerAuth,
+): Promise<void> {
+  const perms = await viewerPermissions(ctx, auth);
+  if (!perms.has("hrm.attendance") && !perms.has("hrm.manage"))
+    throw new Error(
+      "Attendance စာရွက် attach/import လုပ်ခွင့် မရှိပါ — hrm.attendance permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
+    );
+}
 
 
 // ---------- customer phone normalization + import (2026-12-08) ----------
@@ -16904,7 +17116,7 @@ export const Actions = {
 
   getHrmHome: defineAction({
     description:
-      "Everything the HRM section shows after the password re-auth gate (Pyae, 2026-12-12): the current HRM rules (Late/Time out per-minute rates, 26 work days, Transportation 80% rule, Junior/Senior Time OT + Day OT hourly rates, default 30,000 allowances), the employee salary-setup list and the chosen month's payslips when the login may see them, and ALWAYS the login's own payslips (newest month first) when it holds hrm.my_salary — staff only ever receive their own salary rows, enforced here from the verified login, never from a client-sent user id. A Fine-only login (Manager with hrm.fine but no hrm.view_all/hrm.manage) receives employee names + the month's payslips with every salary amount masked null (amountsMasked) so fines can be entered without seeing pay. Flags say what this login may do; every write re-checks its permission server-side.",
+      "Everything the HRM section shows after the password re-auth gate (Pyae, 2026-12-12): the current HRM rules (Late/Time out per-minute rates, 26 work days, Transportation 80% rule, Junior/Senior Time OT + Day OT hourly rates, default 30,000 allowances), the employee salary-setup list and the chosen month's payslips when the login may see them, and ALWAYS the login's own payslips (newest month first) when it holds hrm.my_salary — staff only ever receive their own salary rows, enforced here from the verified login, never from a client-sent user id. A Fine-only login (Manager with hrm.fine but no hrm.view_all/hrm.manage) receives employee names + the month's payslips with every salary amount masked null (amountsMasked) so fines can be entered without seeing pay. Flags say what this login may do (canAttendance = attendance-sheet attach/import, canPayrollList = the Admin Payroll List + Excel export — each its own Roles toggle, hrm.manage opens both, and the list toggle unmasks amounts); every payslip carries its attached attendance-sheet evidence link when one exists (masked logins never receive it; staff receive their own). Every write re-checks its permission server-side.",
     request: z.object({ period: hrmPeriod, viewerAuth }),
     response: z.object({
       period: z.string(),
@@ -16914,6 +17126,8 @@ export const Actions = {
       canViewAll: z.boolean(),
       canManage: z.boolean(),
       canFine: z.boolean(),
+      canAttendance: z.boolean(),
+      canPayrollList: z.boolean(),
       employees: z.array(
         z.object({
           id: z.number(),
@@ -16936,8 +17150,14 @@ export const Actions = {
       const canManage = perms.has("hrm.manage");
       const canViewAll = canManage || perms.has("hrm.view_all");
       const canFine = canManage || perms.has("hrm.fine");
+      // Attendance sheet attach/import + Payroll List (2026-12-12):
+      // own toggles, hrm.manage opens both. The Payroll List shows
+      // amounts, so its toggle also unmasks the month's payslips.
+      const canAttendance = canManage || perms.has("hrm.attendance");
+      const canPayrollList = canManage || perms.has("hrm.payroll_list");
+      const canSeeAmounts = canViewAll || canPayrollList;
       const canMySalary = canManage || canViewAll || perms.has("hrm.my_salary");
-      if (!setup && !canMySalary && !canFine)
+      if (!setup && !canMySalary && !canFine && !canAttendance && !canPayrollList)
         throw new Error(
           "HRM ဝင်ခွင့် မရှိပါ — hrm.my_salary permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
         );
@@ -16951,16 +17171,16 @@ export const Actions = {
       const roleNameOf = (roleId: number | null) =>
         roleRows.find((r) => r.id === roleId)?.name ?? "";
       const userById = new Map(users.map((u) => [u.id, u]));
-      const showEmployees = canViewAll || canFine;
+      const showEmployees = canViewAll || canFine || canAttendance || canPayrollList;
       const employees = showEmployees
         ? users.map((u) => ({
             id: u.id,
             name: u.name,
             roleName: roleNameOf(u.roleId),
             isActive: u.isActive,
-            basic: canViewAll ? u.basicSalary : null,
-            transportationAllowance: canViewAll ? u.transportationAllowance : null,
-            attendanceAllowance: canViewAll ? u.attendanceAllowance : null,
+            basic: canSeeAmounts ? u.basicSalary : null,
+            transportationAllowance: canSeeAmounts ? u.transportationAllowance : null,
+            attendanceAllowance: canSeeAmounts ? u.attendanceAllowance : null,
             otLevel: u.otLevel,
           }))
         : [];
@@ -16970,12 +17190,20 @@ export const Actions = {
           .select()
           .from(schema.payslips)
           .where(eq(schema.payslips.period, args.period));
-        payslips = rows
-          .map((r) => {
-            const u = userById.get(r.userId);
-            return toPayslipOut(r, u?.name ?? `#${r.userId}`, roleNameOf(u?.roleId ?? null), !canViewAll);
-          })
-          .sort((a, b) => a.userName.localeCompare(b.userName));
+        payslips = (
+          await Promise.all(
+            rows.map((r) => {
+              const u = userById.get(r.userId);
+              return toPayslipOut(
+                ctx,
+                r,
+                u?.name ?? `#${r.userId}`,
+                roleNameOf(u?.roleId ?? null),
+                !canSeeAmounts,
+              );
+            }),
+          )
+        ).sort((a, b) => a.userName.localeCompare(b.userName));
       }
       let myPayslips: PayslipOut[] = [];
       if (login && canMySalary) {
@@ -16986,8 +17214,10 @@ export const Actions = {
           .orderBy(desc(schema.payslips.period))
           .limit(36);
         const me = userById.get(login.id);
-        myPayslips = rows.map((r) =>
-          toPayslipOut(r, login.name, roleNameOf(me?.roleId ?? null), false),
+        myPayslips = await Promise.all(
+          rows.map((r) =>
+            toPayslipOut(ctx, r, login.name, roleNameOf(me?.roleId ?? null), false),
+          ),
         );
       }
       return {
@@ -16998,6 +17228,8 @@ export const Actions = {
         canViewAll,
         canManage,
         canFine,
+        canAttendance,
+        canPayrollList,
         employees,
         payslips,
         myPayslips,
@@ -17289,7 +17521,7 @@ export const Actions = {
         ? ((await db.select().from(schema.roles).where(eq(schema.roles.id, user.roleId)).limit(1))[0]?.name ?? "")
         : "";
       ctx.invalidateQueries();
-      return { ok: true as const, payslip: toPayslipOut(saved, user.name, roleName, false) };
+      return { ok: true as const, payslip: await toPayslipOut(ctx, saved, user.name, roleName, false) };
     },
   }),
 
@@ -17414,7 +17646,7 @@ export const Actions = {
       ctx.invalidateQueries();
       return {
         ok: true as const,
-        payslip: toPayslipOut(saved, user?.name ?? `#${row.userId}`, "", mask),
+        payslip: await toPayslipOut(ctx, saved, user?.name ?? `#${row.userId}`, "", mask),
       };
     },
   }),
@@ -17441,6 +17673,152 @@ export const Actions = {
       await db.delete(schema.payslips).where(eq(schema.payslips.id, row.id));
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  setPayslipAttendanceSheet: defineAction({
+    description:
+      "Attaches, replaces or removes the attendance-sheet evidence file on one employee's payslip for a month (Pyae, 2026-12-12 — at month end staff hand in each person's printed fingerprint sheet and it must live with the payslip): photo (JPG/PNG/WebP), PDF or the device Excel/CSV export, stored as an owned blob with only its key/name/mime/who/when on the payslip row. Creates the zero-input draft payslip first when the month has none, so evidence is never lost. Attaching never changes any amount, so even a PAID payslip may gain/replace its sheet; passing no file removes it. Viewable later by Admin/payroll logins and by the staff member on their own payslip; Fine-only masked logins never receive it. Permission-gated: hrm.attendance or hrm.manage (Admin always).",
+    request: z.object({
+      userId: z.number().int().positive(),
+      period: hrmPeriod,
+      file: z
+        .object({
+          dataBase64: z.string().min(1).max(14000000),
+          mimeType: z.string().max(120),
+          name: z.string().trim().min(1).max(200),
+        })
+        .optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      sheet: z
+        .object({ url: z.string(), name: z.string(), mime: z.string() })
+        .nullable(),
+    }),
+    async handler(ctx, args): Promise<{
+      ok: true;
+      sheet: { url: string; name: string; mime: string } | null;
+    }> {
+      await requireAttendancePermission(ctx, args.viewerAuth);
+      const loginName = await verifiedLoginName(ctx, args.viewerAuth);
+      const row = await ensurePayslipRow(ctx, args.userId, args.period, loginName);
+      const sheet = await storeAttendanceSheet(ctx, row, args.file, loginName);
+      ctx.invalidateQueries();
+      return { ok: true, sheet };
+    },
+  }),
+
+  analyzeAttendanceSheet: defineAction({
+    description:
+      "Attaches a PHOTO of one employee's monthly fingerprint attendance sheet to their payslip (same storage as setPayslipAttendanceSheet) and, where the runtime provides vision inference, transcribes it row by row — header name/Empcode/report range, every day row (Date, Shift, ArrTim, LateHrs, DepTim, EarlHrs, WrkHrs, OvTim, Present, Absent, Paid_Lv, UnPaidLv, PrsAbs, Remarks, handwritten OT/off marks) and the handwritten Day OT / Time OT summary at the bottom. Transcription only: no amounts are computed or saved here. The client turns the PRINTED rows into a reviewable summary (MIS missing-punch rows excluded from Late, device OvTim never used as Time OT — Time OT is DepTim minus ArrTim minus 9 hours in 30-minute blocks, EarlHrs is Time out, Day OT from the sheet's OT marking not POW alone). The handwritten summary is transcribed only so the Admin can compare it beside the photo — handwriting OCR is never trusted for the summary numbers: staff re-check their sheet and handwrite Day OT / Time OT / Late / Unpaid Leave / Time out, and the Admin reads the photo and types/confirms those figures before anything applies to the payslip. When inference is unavailable (production server) or the file is not a readable photo, extracted is null with a Burmese note and the sheet stays attached as evidence for manual summary entry or Excel/CSV import. Permission-gated: hrm.attendance or hrm.manage (Admin always).",
+    request: z.object({
+      userId: z.number().int().positive(),
+      period: hrmPeriod,
+      file: z.object({
+        dataBase64: z.string().min(1).max(14000000),
+        mimeType: z.string().max(120),
+        name: z.string().trim().min(1).max(200),
+      }),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      sheet: z.object({ url: z.string(), name: z.string(), mime: z.string() }),
+      extracted: attendanceExtractOut.nullable(),
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireAttendancePermission(ctx, args.viewerAuth);
+      const loginName = await verifiedLoginName(ctx, args.viewerAuth);
+      const row = await ensurePayslipRow(ctx, args.userId, args.period, loginName);
+      const sheet = await storeAttendanceSheet(ctx, row, args.file, loginName);
+      if (!sheet) throw new Error("Attendance စာရွက် သိမ်းလို့ မရပါ — ပြန်စမ်းပါ");
+      ctx.invalidateQueries();
+      const isPhoto =
+        args.file.mimeType === "image/jpeg" || args.file.mimeType === "image/png";
+      if (!isPhoto)
+        return {
+          ok: true as const,
+          sheet,
+          extracted: null,
+          note: "ဖိုင်ကို သက်သေအဖြစ် attach လုပ်ပြီးပါပြီ — ပုံမဟုတ်လို့ auto မဖတ်ပါ၊ summary ကို လက်နဲ့ ဖြည့်ပါ (Excel/CSV ဆို import နဲ့ auto တွက်လို့ရပါတယ်)။",
+        };
+      // Production server provides no inference (ctx.inference is
+      // undefined there) — the photo stays attached as evidence and
+      // the Admin types the staff-checked handwritten summary.
+      // Cast through unknown: in the production tree ctx.inference
+      // is typed unknown, so calling it directly fails typecheck
+      // (TS18046) even behind the typeof guard below.
+      const inference = ctx.inference as unknown as
+        | {
+            complete?: (
+              prompt: string,
+              opts: {
+                schema: typeof attendanceExtractOut;
+                images: {
+                  dataBase64: string;
+                  mimeType: "image/jpeg" | "image/png";
+                  filename?: string;
+                }[];
+                timeout_secs?: number;
+              },
+            ) => Promise<z.infer<typeof attendanceExtractOut>>;
+          }
+        | undefined;
+      if (!inference || typeof inference.complete !== "function")
+        return {
+          ok: true as const,
+          sheet,
+          extracted: null,
+          note: "ပုံကို သက်သေအဖြစ် attach လုပ်ပြီးပါပြီ — ဒီ server မှာ ပုံ auto ဖတ်တဲ့စနစ် မရသေးလို့ စာရွက်ကြည့်ပြီး summary ဖြည့်ပါ၊ ဒါမှမဟုတ် fingerprint Excel/CSV import လုပ်ရင် auto တွက်ပေးပါမယ်။",
+        };
+      try {
+        const extracted = (await inference.complete(
+          [
+            "Transcribe this employee monthly fingerprint attendance sheet exactly as printed and handwritten. Do not compute, total, correct or interpret anything.",
+            "Header: employeeName (Name), empCode (Empcode), reportFrom and reportTo (the Report Date range, as printed).",
+            "One row per day line in the table, in order: date, shift (001 or OFF), arrTim, lateHrs, depTim, earlHrs, wrkHrs, ovTim, present, absent, paidLv, unpaidLv, prsAbs (P, A, POW or MIS), remarks (printed remarks such as MIS), handwritten (any handwriting on that row, e.g. OT, off, a corrected P — empty string when none). Times exactly as printed (HH:MM); blank cells are empty strings, blank numbers are 0.",
+            "handwrittenSummary: the handwriting below the table — dayOtDays (number of Day OT days written, null when not written), timeOtHours (Time OT hours written, null when not written), text (all of that handwriting transcribed).",
+            "If a cell is unreadable, use an empty string or 0 rather than guessing.",
+          ].join("\n"),
+          {
+            schema: attendanceExtractOut,
+            images: [
+              {
+                dataBase64: args.file.dataBase64,
+                mimeType:
+                  args.file.mimeType === "image/png"
+                    ? ("image/png" as const)
+                    : ("image/jpeg" as const),
+                filename: args.file.name,
+              },
+            ],
+            timeout_secs: 180,
+          },
+        )) as z.infer<typeof attendanceExtractOut>;
+        if (!extracted || !Array.isArray(extracted.rows) || extracted.rows.length === 0)
+          return {
+            ok: true as const,
+            sheet,
+            extracted: null,
+            note: "ပုံ attach လုပ်ပြီးပါပြီ — စာရွက်ကို auto ဖတ်လို့ မရပါ (ပုံ မှုန်နေလား စစ်ပါ)၊ summary ကို လက်နဲ့ ဖြည့်ပါ။",
+          };
+        return {
+          ok: true as const,
+          sheet,
+          extracted,
+          note: "ပုံ attach လုပ်ပြီး printed အတန်းတွေ ဖတ်ပြီးပါပြီ — လက်ရေးအကျဉ်းဂဏန်းတွေကိုတော့ ပုံကြည့်ပြီး ကိုယ်တိုင် ဖြည့်/အတည်ပြုပါ (လက်ရေး auto ဖတ်တာကို မယုံပါ)။",
+        };
+      } catch {
+        return {
+          ok: true as const,
+          sheet,
+          extracted: null,
+          note: "ပုံ attach လုပ်ပြီးပါပြီ — auto ဖတ်တာ မအောင်မြင်ပါ၊ summary ကို လက်နဲ့ ဖြည့်ပါ ဒါမှမဟုတ် Excel/CSV import လုပ်ပါ။",
+        };
+      }
     },
   }),
 

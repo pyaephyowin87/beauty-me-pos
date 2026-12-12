@@ -1,8 +1,17 @@
-import { useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import { fileToBase64 } from "@hatch/space-sdk/client";
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
+import { ExportButtons } from "./DataTable";
+import {
+  gridToAttendanceExtract,
+  parseCsv,
+  summarizeAttendance,
+  type AttendanceExtract,
+  type AttendanceSummary,
+} from "./attendanceSheet";
 
 const FIELDS = actionFields<typeof Actions>();
 import { useAuth } from "./auth";
@@ -172,7 +181,7 @@ function useHrmHome(period: string) {
   });
 }
 
-type HrmView = "payroll" | "my" | "setup" | "rules";
+type HrmView = "payroll" | "list" | "my" | "setup" | "rules";
 
 function HrmContent() {
   const L = useL();
@@ -180,12 +189,20 @@ function HrmContent() {
   const [view, setView] = useState<HrmView>("payroll");
   const home = useHrmHome(period);
   const data = home.data;
-  const showPayroll = !!data && (data.canViewAll || data.canFine);
+  const showPayroll =
+    !!data && (data.canViewAll || data.canFine || data.canAttendance);
   const effectiveView: HrmView =
-    view === "payroll" && data && !showPayroll ? "my" : view;
+    view === "payroll" && data && !showPayroll
+      ? "my"
+      : view === "list" && data && !data.canPayrollList
+        ? "my"
+        : view;
 
   const tabs: { id: HrmView; label: string; show: boolean }[] = [
-    { id: "payroll", label: L("လစာစာရင်း", "Payroll"), show: showPayroll },
+    { id: "payroll", label: L("လစာတွက်", "Payroll"), show: showPayroll },
+    // Payroll List (Pyae, 2026-12-12): the month's whole payroll in
+    // one table + Excel export, Admin (hrm.payroll_list / manage).
+    { id: "list", label: L("Payroll List", "Payroll List"), show: !!data?.canPayrollList },
     { id: "my", label: L("ကိုယ့်လစာ", "My Salary"), show: !!data?.canMySalary },
     { id: "setup", label: L("ဝန်ထမ်း လစာ သတ်မှတ်", "Salary Setup"), show: !!data?.canManage },
     { id: "rules", label: L("HRM Rules", "HRM Rules"), show: !!data },
@@ -231,6 +248,9 @@ function HrmContent() {
       {data && effectiveView === "payroll" && (
         <PayrollView data={data} period={period} setPeriod={setPeriod} />
       )}
+      {data && effectiveView === "list" && (
+        <PayrollListView data={data} period={period} setPeriod={setPeriod} />
+      )}
       {data && effectiveView === "my" && <MySalaryList data={data} />}
       {data && effectiveView === "setup" && <SalarySetupView data={data} period={period} />}
       {data && effectiveView === "rules" && <RulesView data={data} period={period} />}
@@ -268,6 +288,7 @@ function PayrollView({
   const [detail, setDetail] = useState<Payslip | null>(null);
   const [editing, setEditing] = useState<{ employee: Employee; payslip: Payslip | null } | null>(null);
   const [fineEditing, setFineEditing] = useState<{ employee: Employee; payslip: Payslip | null } | null>(null);
+  const [sheetFor, setSheetFor] = useState<{ employee: Employee; payslip: Payslip | null } | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
@@ -332,8 +353,8 @@ function PayrollView({
       </div>
       <p className="mt-2 text-[13px] text-[var(--dim)]">
         {L(
-          "Fingerprint attendance စာရွက်ကြည့်ပြီး တစ်ယောက်ချင်း ထည့်ပါ — Late / Time out က စာရွက်မှာ ပေါ်တဲ့ မိနစ်ပဲ နှုတ်ပါတယ်၊ မပေါ်ရင် မနှုတ်ပါ။ Day OT က စာရွက်မှာ OT မှတ်ထားပြီး တစ်ပတ် ၇ ရက် ဆက်တိုက်ဆင်းတဲ့ ရက်တွေပဲ ထည့်ပါ။",
-          "Enter each person from the fingerprint attendance sheet — Late / Time out deduct only the minutes the sheet shows. Day OT: only sheet-marked OT days in a 7-consecutive-day week.",
+          "လကုန်ရင် ဝန်ထမ်းတစ်ယောက်ချင်းရဲ့ attendance စာရွက်ကို 📎 Attendance မှာ attach လုပ်ပါ — Excel/CSV import လုပ်ရင် Late / Time out / OT တွေ auto တွက်ပေးပြီး preview စစ်ပြီးမှ အတည်ပြုရပါမယ်။ ပုံ/PDF ဆို သက်သေအဖြစ် သိမ်းထားပြီး summary ဖြည့်ရပါမယ်။ Late / Time out က စာရွက်မှာ ပေါ်တဲ့ မိနစ်ပဲ နှုတ်ပါတယ်။ Day OT က စာရွက်မှာ OT မှတ်ထားပြီး တစ်ပတ် ၇ ရက် ဆက်တိုက်ဆင်းတဲ့ ရက်တွေပဲပါ။",
+          "At month end attach each person's attendance sheet via 📎 Attendance — Excel/CSV import auto-calculates Late / Time out / OT with a review preview before applying; a photo/PDF is kept as evidence with the summary entered by hand. Late / Time out deduct only the minutes the sheet shows. Day OT: only sheet-marked OT days in a 7-consecutive-day week.",
         )}
       </p>
       {notice && (
@@ -370,6 +391,9 @@ function PayrollView({
                         : ` · ${L("လစာစာရင်း မဆောက်ရသေး", "No payslip yet")}`}
                       {p && p.presentDays === 0 && p.status === "draft"
                         ? ` · ⚠ ${L("Attendance မထည့်ရသေး", "Attendance not entered")}`
+                        : ""}
+                      {p?.attendanceSheet
+                        ? ` · 📎 ${L("စာရွက် attach ပြီး", "Sheet attached")}`
                         : ""}
                     </p>
                   </div>
@@ -411,6 +435,16 @@ function PayrollView({
                       {L("Fine ထည့်/ပြင်", "Add / edit Fine")}
                     </button>
                   )}
+                  {data.canAttendance && (
+                    <button
+                      type="button"
+                      onClick={() => setSheetFor({ employee: emp, payslip: p })}
+                      className={btnGhost}
+                      aria-label={`${emp.name} ${L("Attendance စာရွက်", "Attendance sheet")}`}
+                    >
+                      📎 {L("Attendance စာရွက်", "Attendance sheet")}
+                    </button>
+                  )}
                 </div>
               </li>
             );
@@ -435,11 +469,22 @@ function PayrollView({
           payslip={editing.payslip}
           period={period}
           rules={data.rules}
+          canAttendance={data.canAttendance}
           onClose={() => setEditing(null)}
           onSaved={() => {
             setEditing(null);
             invalidate();
           }}
+        />
+      )}
+      {sheetFor && (
+        <AttendanceSheetPanel
+          employee={sheetFor.employee}
+          payslip={sheetFor.payslip}
+          period={period}
+          canManage={data.canManage}
+          onClose={() => setSheetFor(null)}
+          onChanged={invalidate}
         />
       )}
       {fineEditing && (
@@ -539,6 +584,7 @@ function PayslipEditor({
   payslip,
   period,
   rules,
+  canAttendance,
   onClose,
   onSaved,
 }: {
@@ -546,12 +592,16 @@ function PayslipEditor({
   payslip: Payslip | null;
   period: string;
   rules: Rules;
+  canAttendance: boolean;
   onClose: () => void;
   onSaved: () => void;
 }) {
   const L = useL();
   const { viewerAuth } = useAuth();
+  const qc = useQueryClient();
   const [error, setError] = useState("");
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [sheetNotice, setSheetNotice] = useState("");
   const [presentDays, setPresentDays] = useState(String(payslip?.presentDays ?? 0));
   const [unpaidDays, setUnpaidDays] = useState(String(payslip?.unpaidLeaveDays ?? 0));
   const [paidDays, setPaidDays] = useState(String(payslip?.paidLeaveDays ?? 0));
@@ -739,6 +789,39 @@ function PayslipEditor({
         </p>
       </div>
 
+      {canAttendance && (
+        <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-sm font-bold text-[var(--text)]">
+              📎 {L("Attendance စာရွက်", "Attendance sheet")}
+            </p>
+            <button
+              type="button"
+              onClick={() => setSheetOpen(true)}
+              className={`${btnGhost} ml-auto`}
+              aria-label={L("Attendance စာရွက် attach/import", "Attach / import attendance sheet")}
+            >
+              {payslip?.attendanceSheet
+                ? L("စာရွက် ကြည့်/လဲ/import", "View / replace / import")
+                : L("စာရွက် attach/import လုပ်မယ်", "Attach / import sheet")}
+            </button>
+          </div>
+          <p className="mt-1 text-xs text-[var(--dim)]">
+            {payslip?.attendanceSheet
+              ? `${L("attach ထားပြီး", "Attached")}: ${payslip.attendanceSheet.name}${payslip.attendanceSheet.by ? ` · ${payslip.attendanceSheet.by}` : ""}`
+              : L(
+                  "ဒီလအတွက် စာရွက် မ attach ရသေးပါ — ပုံ/PDF/Excel/CSV တင်လို့ရပါတယ်။ Excel/CSV ဆို အောက်က summary auto ဖြည့်ပေးပါမယ်။",
+                  "No sheet attached for this month yet — photo/PDF/Excel/CSV. Excel/CSV auto-fills the summary below.",
+                )}
+          </p>
+          {sheetNotice && (
+            <p className="mt-1.5 rounded-lg bg-[var(--ok-bg)] px-2.5 py-1.5 text-xs font-semibold text-[var(--ok)]">
+              {sheetNotice}
+            </p>
+          )}
+        </div>
+      )}
+
       <h3 className="mt-4 text-sm font-extrabold text-[var(--text)]">
         {L("Attendance စာရွက်က ထည့်ရန်", "From the attendance sheet")}
       </h3>
@@ -852,6 +935,32 @@ function PayslipEditor({
       </div>
       {error && (
         <p role="alert" className="mt-3 rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-semibold text-[var(--danger)]">{error}</p>
+      )}
+      {sheetOpen && (
+        <AttendanceSheetPanel
+          employee={employee}
+          payslip={payslip}
+          period={period}
+          canManage={false}
+          onClose={() => setSheetOpen(false)}
+          onChanged={() => qc.invalidateQueries({ queryKey: ["hrmHome"] })}
+          onApplySummary={(s) => {
+            setPresentDays(String(s.presentDays));
+            setUnpaidDays(String(s.unpaidLeaveDays));
+            setPaidDays(String(s.paidLeaveDays));
+            setLateMin(String(s.lateMinutes));
+            setEarlyMin(String(s.earlyOutMinutes));
+            setTimeOtMin(String(s.timeOtMinutes));
+            setDayOtMin(String(s.dayOtMinutes));
+            setSheetOpen(false);
+            setSheetNotice(
+              L(
+                "Attendance summary ဖြည့်ပြီးပါပြီ — အောက်က တွက်ချက်မှုကို စစ်ပြီး သိမ်းပါ။",
+                "Attendance summary filled — check the calculation below, then Save.",
+              ),
+            );
+          }}
+        />
       )}
     </Sheet>
   );
@@ -1187,6 +1296,46 @@ function PayslipDetail({
         </div>
       </div>
 
+      {payslip.attendanceSheet && (
+        <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+          <p className="text-sm font-bold text-[var(--text)]">
+            📎 {L("Attendance စာရွက်", "Attendance sheet")}
+          </p>
+          <p className="mt-0.5 break-all text-xs text-[var(--dim)]">
+            {payslip.attendanceSheet.name}
+            {payslip.attendanceSheet.by
+              ? ` · ${L("attach လုပ်သူ", "attached by")} ${payslip.attendanceSheet.by}`
+              : ""}
+            {payslip.attendanceSheet.at
+              ? ` · ${fmtDateTime(payslip.attendanceSheet.at)}`
+              : ""}
+          </p>
+          {payslip.attendanceSheet.mime.startsWith("image/") ? (
+            <a
+              href={payslip.attendanceSheet.url}
+              target="_blank"
+              rel="noreferrer"
+              aria-label={L("Attendance စာရွက် ပုံကြီး ကြည့်ရန်", "Open attendance sheet photo")}
+            >
+              <img
+                src={payslip.attendanceSheet.url}
+                alt={L("Attendance စာရွက်", "Attendance sheet")}
+                className="mt-2 max-h-72 w-full rounded-lg border border-[var(--border)] object-contain"
+              />
+            </a>
+          ) : (
+            <a
+              href={payslip.attendanceSheet.url}
+              target="_blank"
+              rel="noreferrer"
+              className="mt-2 inline-block text-sm font-bold text-[var(--accent)] underline underline-offset-2"
+            >
+              {L("ဖိုင် ဖွင့်ကြည့်ရန်", "Open file")}
+            </a>
+          )}
+        </div>
+      )}
+
       {canManage && !payslip.amountsMasked && (
         <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
           {payslip.status === "draft" ? (
@@ -1511,6 +1660,8 @@ function RulesView({ data, period }: { data: HrmHome; period: string }) {
     ["Senior OT", `Time ${ks(r.seniorTimeOtRate)}/hr · Day ${ks(r.seniorDayOtRate)}/hr`],
     ["OT", L("၃၀ မိနစ် အပိုင်းလိုက် (၃၀ အောက် ၀ · ၃၀–၅၀ က ၃၀ မိနစ် · ၅၀ ကျော် ၁ နာရီ), အလုပ်ချိန် ၈ နာရီ ထမင်းစား ၁ နာရီ နှုတ်ပြီး", "30-min blocks (under 30 = 0, 30–50 = 30 min, over 50 = 1 hr), beyond 8 worked hours, lunch deducted")],
     ["Day OT", L("ကိုယ့်ပိတ်ရက် လာဆင်းတာ — attendance စာရွက်မှာ OT မှတ်ထားပြီး တစ်ပတ် ၇ ရက် ဆက်တိုက်ဆင်းမှ", "Working one's own off day — sheet-marked OT in a 7-consecutive-day week")],
+    [L("Attendance စာရွက်", "Attendance sheet"), L("လကုန်ရင် တစ်ယောက်ချင်း 📎 attach လုပ်ပါ — Excel/CSV import က Late/Time out/OT auto တွက်ပေးပြီး preview စစ်ပြီးမှ အတည်ပြုရမယ်။ MIS နေ့ရဲ့ Late မနှုတ်ပါ၊ device OvTim ကို Time OT အဖြစ် မသုံးပါ (ထမင်းစား ၁ နာရီ မနှုတ်ထားလို့)။", "Attach each person's sheet at month end — Excel/CSV import auto-calculates Late/Time out/OT with a review preview before applying. MIS-day Late is never deducted; device OvTim is never Time OT (lunch not deducted).")],
+    ["Payroll List", L("လအလိုက် ဝန်ထမ်းအားလုံး လစာ တစ်စာရင်းတည်း ကြည့်ပြီး Excel ထုတ်လို့ရတယ် (Admin) — လဟောင်းတွေလည်း ပြန်ကြည့်လို့ရတယ်။", "The whole month's payroll in one table with Excel export (Admin) — past months stay reviewable.")],
   ];
 
   return (
@@ -1558,6 +1709,849 @@ function RulesView({ data, period }: { data: HrmHome; period: string }) {
           </p>
         </section>
       )}
+    </div>
+  );
+}
+
+/** Attendance sheet panel (Pyae, 2026-12-12): attach the employee's
+ * monthly fingerprint sheet to the payslip as evidence and turn it
+ * into a reviewable summary that drives the existing payslip
+ * calculation. Real workflow: staff re-check their printed sheet,
+ * handwrite the summary at the bottom (Day OT · Time OT · Late ·
+ * Unpaid Leave · Time out), photo it and send it to Pyae — so the
+ * photo sits beside the summary fields and the Admin types/confirms
+ * the handwritten figures; handwriting OCR is never trusted for
+ * those numbers. Excel/CSV import parses the printed rows
+ * deterministically in the browser into the same preview. Nothing
+ * applies until the Admin checks the preview and taps Apply: from
+ * the editor Apply fills the editor fields; from the payroll list
+ * Apply saves the payslip directly (bonus/fines/extras kept). */
+type SummaryDraft = {
+  presentDays: string;
+  unpaidLeaveDays: string;
+  paidLeaveDays: string;
+  lateMinutes: string;
+  earlyOutMinutes: string;
+  timeOtMinutes: string;
+  dayOtMinutes: string;
+};
+
+function AttendanceSheetPanel({
+  employee,
+  payslip,
+  period,
+  canManage,
+  onClose,
+  onChanged,
+  onApplySummary,
+}: {
+  employee: Employee;
+  payslip: Payslip | null;
+  period: string;
+  canManage: boolean;
+  onClose: () => void;
+  onChanged: () => void;
+  onApplySummary?: (s: {
+    presentDays: number;
+    unpaidLeaveDays: number;
+    paidLeaveDays: number;
+    lateMinutes: number;
+    earlyOutMinutes: number;
+    timeOtMinutes: number;
+    dayOtMinutes: number;
+  }) => void;
+}) {
+  const L = useL();
+  const { viewerAuth } = useAuth();
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [sheet, setSheet] = useState(payslip?.attendanceSheet ?? null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [note, setNote] = useState("");
+  const [applied, setApplied] = useState(false);
+  const [extract, setExtract] = useState<AttendanceExtract | null>(null);
+  const [summary, setSummary] = useState<AttendanceSummary | null>(null);
+  const [draft, setDraft] = useState<SummaryDraft | null>(null);
+  const [showRows, setShowRows] = useState(false);
+  const [dayOtDaysStr, setDayOtDaysStr] = useState("");
+  const [timeOtHoursStr, setTimeOtHoursStr] = useState("");
+  const [earlyHoursStr, setEarlyHoursStr] = useState("");
+
+  const n = (v: string) => {
+    const x = Number(v);
+    return Number.isFinite(x) ? x : 0;
+  };
+
+  const showSummary = (ex: AttendanceExtract, handwrittenTrusted = true) => {
+    const s = summarizeAttendance(ex, {
+      employeeName: employee.name,
+      period,
+      handwrittenTrusted,
+    });
+    setExtract(ex);
+    setSummary(s);
+    setDraft({
+      presentDays: String(s.presentDays),
+      unpaidLeaveDays: String(s.unpaidLeaveDays),
+      paidLeaveDays: String(s.paidLeaveDays),
+      lateMinutes: String(s.lateMinutes),
+      earlyOutMinutes: String(s.earlyOutMinutes),
+      timeOtMinutes: String(s.timeOtMinutes),
+      dayOtMinutes: String(s.dayOtMinutes),
+    });
+    setDayOtDaysStr(String(s.dayOtMinutes / 480));
+    setTimeOtHoursStr(String(s.timeOtMinutes / 60));
+    setEarlyHoursStr(String(s.earlyOutMinutes / 60));
+  };
+
+  const manualSummary = () => {
+    setExtract(null);
+    setSummary(null);
+    setDraft({
+      presentDays: String(payslip?.presentDays ?? 0),
+      unpaidLeaveDays: String(payslip?.unpaidLeaveDays ?? 0),
+      paidLeaveDays: String(payslip?.paidLeaveDays ?? 0),
+      lateMinutes: String(payslip?.lateMinutes ?? 0),
+      earlyOutMinutes: String(payslip?.earlyOutMinutes ?? 0),
+      timeOtMinutes: String(payslip?.timeOtMinutes ?? 0),
+      dayOtMinutes: String(payslip?.dayOtMinutes ?? 0),
+    });
+    setDayOtDaysStr(String((payslip?.dayOtMinutes ?? 0) / 480));
+    setTimeOtHoursStr(String((payslip?.timeOtMinutes ?? 0) / 60));
+    setEarlyHoursStr(String((payslip?.earlyOutMinutes ?? 0) / 60));
+    setNote(
+      L(
+        "စာရွက်အောက်က လက်ရေးအကျဉ်းအတိုင်း ဖြည့်ပါ — Day OT (ရက်)၊ Time OT (နာရီ)၊ Late (မိနစ်)၊ Time out (နာရီ/မိနစ်)၊ Unpaid Leave (ရက်)။",
+        "Fill from the handwritten summary at the bottom of the sheet — Day OT (days), Time OT (hours), Late (minutes), Time out (hours/minutes), Unpaid Leave (days).",
+      ),
+    );
+  };
+
+  async function onPickFile(file: File | undefined) {
+    if (!file) return;
+    setError("");
+    setNote("");
+    setApplied(false);
+    if (file.size > 10 * 1024 * 1024) {
+      setError(L("ဖိုင် 10MB ထက် ကြီးနေပါတယ် — ပိုသေးတာ တင်ပါ", "File is over 10MB — upload a smaller one"));
+      return;
+    }
+    const lower = file.name.toLowerCase();
+    const isSpreadsheet =
+      lower.endsWith(".xlsx") || lower.endsWith(".xls") || lower.endsWith(".csv");
+    const isPhoto = file.type === "image/jpeg" || file.type === "image/png";
+    setBusy(true);
+    try {
+      const { dataBase64, mimeType } = await fileToBase64(file);
+      const mime = isSpreadsheet
+        ? lower.endsWith(".csv")
+          ? "text/csv"
+          : lower.endsWith(".xls")
+            ? "application/vnd.ms-excel"
+            : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        : mimeType;
+      if (isPhoto) {
+        const r = await api.analyzeAttendanceSheet({
+          userId: employee.id,
+          period,
+          file: { dataBase64, mimeType, name: file.name },
+          viewerAuth,
+        });
+        setSheet({ ...r.sheet, by: "", at: null });
+        if (r.extracted) showSummary(r.extracted, false);
+        else manualSummary();
+        setNote(r.note);
+        onChanged();
+        return;
+      }
+      // PDF / WebP / Excel / CSV: attach as evidence first.
+      const r = await api.setPayslipAttendanceSheet({
+        userId: employee.id,
+        period,
+        file: { dataBase64, mimeType: mime, name: file.name },
+        viewerAuth,
+      });
+      setSheet(r.sheet ? { ...r.sheet, by: "", at: null } : null);
+      onChanged();
+      if (!isSpreadsheet) {
+        manualSummary();
+        setNote(
+          L(
+            "ဖိုင်ကို သက်သေအဖြစ် attach လုပ်ပြီးပါပြီ — လက်ရေးအကျဉ်းအတိုင်း summary ဖြည့်ပါ။",
+            "File attached as evidence — fill the summary from the handwritten figures.",
+          ),
+        );
+        return;
+      }
+      // Parse the device report in the browser and preview the summary.
+      let grid: unknown[][];
+      if (lower.endsWith(".csv")) {
+        grid = parseCsv(await file.text());
+      } else {
+        const XLSX = await import("xlsx");
+        const wb = XLSX.read(new Uint8Array(await file.arrayBuffer()), {
+          type: "array",
+        });
+        const sheetName = wb.SheetNames[0];
+        const ws = sheetName ? wb.Sheets[sheetName] : undefined;
+        if (!ws) throw new Error(L("ဖိုင်ထဲမှာ sheet မတွေ့ပါ", "No sheet found in the file"));
+        grid = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+          header: 1,
+          raw: true,
+          defval: "",
+        });
+      }
+      const ex = gridToAttendanceExtract(grid);
+      if (!ex) {
+        setError(
+          L(
+            "ဖိုင် attach လုပ်ပြီးပါပြီ ဒါပေမယ့် attendance အတန်းတွေ ဖတ်လို့ မရပါ — Date / ArrTim / LateHrs ကော်လံတွေ ပါတဲ့ fingerprint report ဟုတ်/မဟုတ် စစ်ပါ၊ summary ကို လက်နဲ့ ဖြည့်လို့ရပါတယ်။",
+            "File attached, but no attendance rows could be read — check it is the fingerprint report with Date / ArrTim / LateHrs columns; the summary can still be filled by hand.",
+          ),
+        );
+        return;
+      }
+      setNote(
+        L(
+          `ဖိုင် attach လုပ်ပြီး အတန်း ${num(ex.rows.length)} တန်း ဖတ်ပြီးပါပြီ — summary ကို စစ်ပြီးမှ အတည်ပြုပါ။`,
+          `File attached and ${ex.rows.length} rows read — check the summary before applying.`,
+        ),
+      );
+      showSummary(ex);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Error");
+    } finally {
+      setBusy(false);
+      if (fileRef.current) fileRef.current.value = "";
+    }
+  }
+
+  const removeSheet = useMutation({
+    mutationFn: async () =>
+      await api.setPayslipAttendanceSheet({
+        userId: employee.id,
+        period,
+        viewerAuth,
+      }),
+    onSuccess: () => {
+      setSheet(null);
+      setNote(L("စာရွက် ဖြုတ်ပြီးပါပြီ", "Sheet removed"));
+      onChanged();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  const applySave = useMutation({
+    mutationFn: async (s: {
+      presentDays: number;
+      unpaidLeaveDays: number;
+      paidLeaveDays: number;
+      lateMinutes: number;
+      earlyOutMinutes: number;
+      timeOtMinutes: number;
+      dayOtMinutes: number;
+    }) =>
+      await api.savePayslip({
+        payslipId: payslip?.id,
+        userId: employee.id,
+        period,
+        ...s,
+        targetBonus: payslip?.targetBonus ?? 0,
+        extraEarnings: payslip?.extraEarnings ?? [],
+        extraDeductions: payslip?.extraDeductions ?? [],
+        fines: (payslip?.fines ?? []).map((f) => ({
+          amount: f.amount,
+          reason: f.reason,
+        })),
+        adjustment: payslip?.adjustment ?? 0,
+        note: payslip?.note ?? "",
+        viewerAuth,
+      }),
+    onSuccess: () => {
+      setApplied(true);
+      onChanged();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
+  const draftNumbers = draft
+    ? {
+        presentDays: n(draft.presentDays),
+        unpaidLeaveDays: n(draft.unpaidLeaveDays),
+        paidLeaveDays: n(draft.paidLeaveDays),
+        lateMinutes: Math.round(n(draft.lateMinutes)),
+        earlyOutMinutes: Math.round(n(draft.earlyOutMinutes)),
+        timeOtMinutes: Math.round(n(draft.timeOtMinutes)),
+        dayOtMinutes: Math.round(n(draft.dayOtMinutes)),
+      }
+    : null;
+  const canApply = !!draftNumbers && (!!onApplySummary || canManage);
+  const paidLocked = payslip?.status === "paid" && !onApplySummary;
+
+  return (
+    <Sheet
+      title={`📎 ${employee.name} — ${L("Attendance စာရွက်", "Attendance sheet")} (${periodLabel(period)})`}
+      onClose={onClose}
+      footer={
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" onClick={onClose} className={`${btnGhost} ml-auto`}>
+            {L("ပိတ်မယ်", "Close")}
+          </button>
+          {canApply && draftNumbers && (
+            <button
+              type="button"
+              disabled={busy || applySave.isPending || paidLocked}
+              onClick={() => {
+                setError("");
+                if (onApplySummary) onApplySummary(draftNumbers);
+                else applySave.mutate(draftNumbers);
+              }}
+              className={btnPrimary}
+            >
+              {applySave.isPending
+                ? L("သိမ်းနေပါတယ်…", "Saving…")
+                : onApplySummary
+                  ? L("Summary အတည်ပြုပြီး ဖြည့်မယ်", "Confirm summary & fill")
+                  : L("Summary အတည်ပြုပြီး လစာ တွက်သိမ်းမယ်", "Confirm summary & save payslip")}
+            </button>
+          )}
+        </div>
+      }
+    >
+      <p className="text-sm text-[var(--dim)]">
+        {L(
+          "ဝန်ထမ်းက ကိုယ့်စာရွက် ပြန်စစ်ပြီး အောက်မှာ လက်ရေးအကျဉ်း (Day OT · Time OT · Late · Unpaid Leave · Time out) ရေးထားတဲ့ ပုံ/PDF ကို attach လုပ်ပါ — ပုံကြည့်ပြီး အဲ့ဂဏန်းတွေ ဖြည့်လိုက်ရင် လစာ auto တွက်ပါမယ်။ Excel/CSV import ဆို printed အတန်းတွေကနေ auto တွက်ပြီး preview ပြပါမယ်။ ဘာမှ မျက်စိမှိတ် မသိမ်းပါ။",
+          "Attach the photo/PDF of the sheet the staff member re-checked, with their handwritten summary at the bottom (Day OT · Time OT · Late · Unpaid Leave · Time out) — type those figures beside the photo and the payslip auto-calculates. Excel/CSV import computes from the printed rows into a preview. Nothing saves blind.",
+        )}
+      </p>
+
+      {sheet ? (
+        <div className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+          <p className="break-all text-sm font-semibold text-[var(--text)]">
+            📎 {sheet.name}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            <a
+              href={sheet.url}
+              target="_blank"
+              rel="noreferrer"
+              className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm font-semibold text-[var(--text)]"
+            >
+              {L("ဖိုင် ဖွင့်ကြည့်ရန်", "Open file")}
+            </a>
+            <button
+              type="button"
+              disabled={busy || removeSheet.isPending}
+              onClick={() => removeSheet.mutate()}
+              className="rounded-lg px-3 py-2 text-sm font-bold text-[var(--danger)]"
+            >
+              {L("စာရွက် ဖြုတ်မယ်", "Remove sheet")}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <p className="mt-3 rounded-xl bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--dim)]">
+          {L("ဒီလအတွက် စာရွက် မ attach ရသေးပါ", "No sheet attached for this month yet")}
+        </p>
+      )}
+
+      <input
+        ref={fileRef}
+        type="file"
+        accept="image/jpeg,image/png,image/webp,application/pdf,.xlsx,.xls,.csv"
+        className="hidden"
+        aria-label={L("Attendance စာရွက် ဖိုင် ရွေးရန်", "Choose attendance sheet file")}
+        onChange={(e) => void onPickFile(e.target.files?.[0])}
+      />
+      <div className="mt-3 flex flex-wrap gap-1.5">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => fileRef.current?.click()}
+          className={btnPrimary}
+        >
+          {busy
+            ? L("ဖတ်နေပါတယ်…", "Reading…")
+            : sheet
+              ? L("စာရွက် အသစ် တင်/import", "Upload / import new sheet")
+              : L("စာရွက် တင်/import လုပ်မယ်", "Upload / import sheet")}
+        </button>
+        <button type="button" disabled={busy} onClick={manualSummary} className={btnGhost}>
+          {L("Summary လက်နဲ့ ဖြည့်မယ်", "Fill summary by hand")}
+        </button>
+      </div>
+      <p className="mt-1.5 text-xs text-[var(--dim)]">
+        {L(
+          "ပုံ (JPG/PNG) · PDF · Excel (.xlsx/.xls) · CSV — fingerprint report ရဲ့ Date/ArrTim/LateHrs/EarlHrs/PrsAbs ကော်လံတွေ ပါရပါမယ်။",
+          "Photo (JPG/PNG) · PDF · Excel (.xlsx/.xls) · CSV — the fingerprint report with Date/ArrTim/LateHrs/EarlHrs/PrsAbs columns.",
+        )}
+      </p>
+
+      {note && (
+        <p className="mt-3 rounded-lg bg-[var(--ok-bg)] px-3 py-2 text-sm font-semibold text-[var(--ok)]">{note}</p>
+      )}
+      {applied && (
+        <p className="mt-3 rounded-lg bg-[var(--ok-bg)] px-3 py-2 text-sm font-semibold text-[var(--ok)]">
+          {L(
+            "လစာ တွက်သိမ်းပြီးပါပြီ ✓ — Payslip မှာ စစ်ကြည့်ပါ။ Target Bonus က ၁၀ ရက်နေ့လောက် ထပ်ဖြည့်ရင် Paid မမှတ်ခင် ပြင်ထည့်ပါ။",
+            "Payslip calculated and saved ✓ — check it in the payslip. Add Target Bonus around the 10th before marking paid.",
+          )}
+        </p>
+      )}
+      {paidLocked && draft && (
+        <p className="mt-3 rounded-lg bg-[var(--warn-bg)] px-3 py-2 text-sm font-semibold text-[var(--warn)]">
+          {L(
+            "ဒီလစာ ပေးပြီးသားပါ — summary ပြန်ထည့်ချင်ရင် Payslip မှာ Paid အရင် ပြန်ဖြုတ်ပါ။ စာရွက် attach ကတော့ ရပါတယ်။",
+            "This salary is already paid — unmark Paid in the payslip before re-applying a summary. Attaching the sheet still works.",
+          )}
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="mt-3 rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-semibold text-[var(--danger)]">{error}</p>
+      )}
+
+      {draft && (
+        <div className="mt-4">
+          <h3 className="text-sm font-extrabold text-[var(--text)]">
+            {L("Summary preview — စစ်ပြီး ပြင်လို့ရပါတယ်", "Summary preview — check and edit")}
+          </h3>
+          {summary && summary.flags.length > 0 && (
+            <ul className="mt-2 space-y-1.5">
+              {summary.flags.map((f, i) => (
+                <li
+                  key={i}
+                  className="rounded-lg bg-[var(--warn-bg)] px-3 py-2 text-[13px] font-semibold text-[var(--warn)]"
+                >
+                  ⚠ {L(f.my, f.en)}
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className={sheet?.mime.startsWith("image/") ? "mt-3 grid gap-3 lg:grid-cols-2" : "mt-3"}>
+            {sheet?.mime.startsWith("image/") && (
+              <div className="lg:sticky lg:top-0 lg:self-start">
+                <a href={sheet.url} target="_blank" rel="noreferrer" aria-label={L("Attendance စာရွက် ပုံကြီး ကြည့်ရန်", "Open attendance sheet photo")}>
+                  <img
+                    src={sheet.url}
+                    alt={L("Attendance စာရွက် — လက်ရေးအကျဉ်း ကြည့်ပြီး ဖြည့်ရန်", "Attendance sheet — read the handwritten summary")}
+                    className="max-h-[70vh] w-full rounded-lg border border-[var(--border)] object-contain"
+                  />
+                </a>
+                <p className="mt-1 text-xs text-[var(--dim)]">
+                  {L("ပုံကို နှိပ်ရင် အကြီးကြည့်လို့ရပါတယ် — လက်ရေးအကျဉ်းအတိုင်း ဖြည့်ပါ။", "Tap the photo to enlarge — fill from the handwritten summary.")}
+                </p>
+              </div>
+            )}
+          <div className="grid grid-cols-2 gap-2.5 self-start">
+            <NumField
+              label={L("Day OT (ရက် × ၈ နာရီ)", "Day OT (days × 8 hr)")}
+              value={dayOtDaysStr}
+              onChange={(v) => {
+                setDayOtDaysStr(v);
+                setDraft({ ...draft, dayOtMinutes: String(Math.round(n(v) * 480)) });
+              }}
+              allowDecimal
+              hint={`${fmtHours(n(draft.dayOtMinutes))} · ${num(n(draft.dayOtMinutes))} min`}
+            />
+            <NumField
+              label={L("Day OT (မိနစ်)", "Day OT (minutes)")}
+              value={draft.dayOtMinutes}
+              onChange={(v) => {
+                setDraft({ ...draft, dayOtMinutes: v });
+                setDayOtDaysStr(String(n(v) / 480));
+              }}
+            />
+            <NumField
+              label={L("Time OT (နာရီ)", "Time OT (hours)")}
+              value={timeOtHoursStr}
+              onChange={(v) => {
+                setTimeOtHoursStr(v);
+                setDraft({ ...draft, timeOtMinutes: String(Math.round(n(v) * 60)) });
+              }}
+              allowDecimal
+              hint={`${num(n(draft.timeOtMinutes))} min`}
+            />
+            <NumField
+              label={L("Time OT (မိနစ်)", "Time OT (minutes)")}
+              value={draft.timeOtMinutes}
+              onChange={(v) => {
+                setDraft({ ...draft, timeOtMinutes: v });
+                setTimeOtHoursStr(String(n(v) / 60));
+              }}
+            />
+            <NumField
+              label={L("Late စုစုပေါင်း (မိနစ်)", "Late total (minutes)")}
+              value={draft.lateMinutes}
+              onChange={(v) => setDraft({ ...draft, lateMinutes: v })}
+              hint={summary && summary.computed.misDays > 0 ? L("MIS နေ့ မပါပါ", "MIS days excluded") : undefined}
+            />
+            <NumField
+              label={L("Time out (နာရီ)", "Time out (hours)")}
+              value={earlyHoursStr}
+              onChange={(v) => {
+                setEarlyHoursStr(v);
+                setDraft({ ...draft, earlyOutMinutes: String(Math.round(n(v) * 60)) });
+              }}
+              allowDecimal
+              hint={`${num(n(draft.earlyOutMinutes))} min`}
+            />
+            <NumField
+              label={L("Time out / EarlHrs (မိနစ်)", "Time out / EarlHrs (minutes)")}
+              value={draft.earlyOutMinutes}
+              onChange={(v) => {
+                setDraft({ ...draft, earlyOutMinutes: v });
+                setEarlyHoursStr(String(n(v) / 60));
+              }}
+            />
+            <NumField
+              label={L("Unpaid Leave (ရက်)", "Unpaid leave (days)")}
+              value={draft.unpaidLeaveDays}
+              onChange={(v) => setDraft({ ...draft, unpaidLeaveDays: v })}
+              allowDecimal
+            />
+            <NumField
+              label={L("လာရက် (POW အပါ)", "Present days (incl. POW)")}
+              value={draft.presentDays}
+              onChange={(v) => setDraft({ ...draft, presentDays: v })}
+              allowDecimal
+            />
+            <NumField
+              label={L("လစာနဲ့ ခွင့် (ရက်)", "Paid leave (days)")}
+              value={draft.paidLeaveDays}
+              onChange={(v) => setDraft({ ...draft, paidLeaveDays: v })}
+              allowDecimal
+            />
+          </div>
+          </div>
+          <p className="mt-2 text-xs text-[var(--dim)]">
+            {L(
+              "အတည်ပြုလိုက်ရင် Transportation (လာရက် ၈၀% ပြည့်မှ)၊ Attendance (ပျက်/ခွင့် ရှိရင် ပျောက်)၊ Late/Time out နှုတ်၊ Unpaid Leave၊ OT နှုန်းတွေ စည်းကမ်းအတိုင်း auto တွက်ပါမယ်။",
+              "Confirming auto-calculates Transportation (≥80% present), Attendance (lost with any absence/leave), Late/Time out deductions, Unpaid Leave and OT at the set rates.",
+            )}
+          </p>
+          {!canApply && (
+            <p className="mt-2 text-xs font-semibold text-[var(--dim)]">
+              {L(
+                "ဒီ account က summary ကို လစာထဲ ထည့်ခွင့် မရှိပါ — hrm.manage ရှိသူက အတည်ပြုရပါမယ်။",
+                "This account cannot apply the summary to the payslip — an hrm.manage login must confirm it.",
+              )}
+            </p>
+          )}
+          {extract && extract.rows.length > 0 && (
+            <div className="mt-3">
+              <button
+                type="button"
+                onClick={() => setShowRows((v) => !v)}
+                className="text-sm font-bold text-[var(--accent)]"
+                aria-expanded={showRows}
+              >
+                {showRows
+                  ? L("ဖတ်ထားတဲ့ အတန်းတွေ ပိတ်မယ်", "Hide read rows")
+                  : L(`ဖတ်ထားတဲ့ အတန်း ${num(extract.rows.length)} တန်း ကြည့်မယ်`, `Show ${extract.rows.length} read rows`)}
+              </button>
+              {showRows && (
+                <div className="mt-2 max-h-72 overflow-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+                  <table className="w-full text-left text-xs tabular-nums">
+                    <thead>
+                      <tr className="border-b border-[var(--border)] text-[var(--dim)]">
+                        <th className="px-2 py-1.5">Date</th>
+                        <th className="px-2 py-1.5">Arr</th>
+                        <th className="px-2 py-1.5">Late</th>
+                        <th className="px-2 py-1.5">Dep</th>
+                        <th className="px-2 py-1.5">Earl</th>
+                        <th className="px-2 py-1.5">PrsAbs</th>
+                        <th className="px-2 py-1.5">{L("မှတ်ချက်", "Mark")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {extract.rows.map((r, i) => (
+                        <tr key={i} className="border-b border-[var(--border)] last:border-0">
+                          <td className="px-2 py-1">{r.date}</td>
+                          <td className="px-2 py-1">{r.arrTim}</td>
+                          <td className="px-2 py-1">{r.lateHrs}</td>
+                          <td className="px-2 py-1">{r.depTim}</td>
+                          <td className="px-2 py-1">{r.earlHrs}</td>
+                          <td className="px-2 py-1 font-semibold">{r.prsAbs}</td>
+                          <td className="px-2 py-1">
+                            {[r.remarks, r.handwritten].filter(Boolean).join(" · ")}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </Sheet>
+  );
+}
+
+/** Payroll List (Pyae, 2026-12-12): Admin's month table — every
+ * employee's earnings/deductions/net/status in one list, totals row,
+ * paid-only filter, Excel/CSV export of exactly the shown payslips,
+ * past months reviewable via the month picker. Data comes from
+ * getHrmHome (server-masked unless hrm.payroll_list / hrm.manage). */
+function PayrollListView({
+  data,
+  period,
+  setPeriod,
+}: {
+  data: HrmHome;
+  period: string;
+  setPeriod: (p: string) => void;
+}) {
+  const L = useL();
+  const [paidOnly, setPaidOnly] = useState(false);
+  const payslipByUser = new Map(data.payslips.map((p) => [p.userId, p]));
+  const rows = data.employees
+    .filter((e) => e.isActive || payslipByUser.has(e.id))
+    .map((e) => ({ emp: e, p: payslipByUser.get(e.id) ?? null }))
+    .filter((r) => !paidOnly || r.p?.status === "paid");
+  const shown = rows.flatMap((r) => (r.p ? [r.p] : []));
+  const sum = (f: (p: Payslip) => number) => shown.reduce((s, p) => s + f(p), 0);
+  const extraEarn = (p: Payslip) => p.extraEarnings.reduce((s, l) => s + l.amount, 0);
+  const extraDed = (p: Payslip) => p.extraDeductions.reduce((s, l) => s + l.amount, 0);
+  const totals = {
+    basic: sum((p) => p.basic ?? 0),
+    transportation: sum((p) => p.transportationPaid ?? 0),
+    attendance: sum((p) => p.attendancePaid ?? 0),
+    dayOt: sum((p) => p.dayOtAmount ?? 0),
+    timeOt: sum((p) => p.timeOtAmount ?? 0),
+    targetBonus: sum((p) => p.targetBonus ?? 0),
+    extraEarn: sum(extraEarn),
+    late: sum((p) => p.lateDeduction ?? 0),
+    early: sum((p) => p.earlyOutDeduction ?? 0),
+    unpaid: sum((p) => p.unpaidLeaveDeduction ?? 0),
+    fine: sum((p) => p.fineTotal),
+    extraDed: sum(extraDed),
+    adjustment: sum((p) => p.adjustment ?? 0),
+    net: sum((p) => p.netPay ?? 0),
+  };
+  const paidCount = shown.filter((p) => p.status === "paid").length;
+
+  const headers = [
+    "Name",
+    "Role",
+    "Present Days",
+    "Basic",
+    "Transportation",
+    "Attendance",
+    "Day OT",
+    "Time OT",
+    "Target Bonus",
+    "Extra Earnings",
+    "Late Deduction",
+    "Time Out Deduction",
+    "Unpaid Leave Deduction",
+    "Fine",
+    "Extra Deductions",
+    "Adjustment",
+    "Net Pay",
+    "Status",
+    "Paid Date",
+    "Paid Method",
+  ];
+  const exportRows = shown.map((p) => [
+    p.userName,
+    p.roleName,
+    p.presentDays,
+    p.basic ?? 0,
+    p.transportationPaid ?? 0,
+    p.attendancePaid ?? 0,
+    p.dayOtAmount ?? 0,
+    p.timeOtAmount ?? 0,
+    p.targetBonus ?? 0,
+    extraEarn(p),
+    p.lateDeduction ?? 0,
+    p.earlyOutDeduction ?? 0,
+    p.unpaidLeaveDeduction ?? 0,
+    p.fineTotal,
+    extraDed(p),
+    p.adjustment ?? 0,
+    p.netPay ?? 0,
+    p.status === "paid" ? "Paid" : "Draft",
+    p.paidAt ? p.paidAt.slice(0, 10) : "",
+    p.paidMethod,
+  ]);
+  exportRows.push([
+    `TOTAL (${periodLabel(period)})`,
+    "",
+    "",
+    totals.basic,
+    totals.transportation,
+    totals.attendance,
+    totals.dayOt,
+    totals.timeOt,
+    totals.targetBonus,
+    totals.extraEarn,
+    totals.late,
+    totals.early,
+    totals.unpaid,
+    totals.fine,
+    totals.extraDed,
+    totals.adjustment,
+    totals.net,
+    `${paidCount}/${shown.length} Paid`,
+    "",
+    "",
+  ]);
+
+  const th = "whitespace-nowrap px-2.5 py-2 text-right font-bold";
+  const td = "whitespace-nowrap px-2.5 py-2 text-right tabular-nums";
+  const money = (v: number | null | undefined) =>
+    v === null || v === undefined ? "—" : num(v);
+
+  return (
+    <div className="mt-4">
+      <div className="flex flex-wrap items-end gap-2">
+        <div>
+          <label className={labelCls} htmlFor="hrm-list-period">
+            {L("လစာလ", "Salary month")}
+          </label>
+          <input
+            id="hrm-list-period"
+            type="month"
+            value={period}
+            onChange={(e) => e.target.value && setPeriod(e.target.value)}
+            className={`${inputCls} mt-1 w-auto`}
+            aria-label={L("လစာလ", "Salary month")}
+          />
+        </div>
+        <label className="flex items-center gap-1.5 pb-2 text-sm font-semibold text-[var(--text)]">
+          <input
+            type="checkbox"
+            checked={paidOnly}
+            onChange={(e) => setPaidOnly(e.target.checked)}
+            aria-label={L("ပေးပြီးသားပဲ ပြရန်", "Paid only")}
+          />
+          {L("ပေးပြီးသားပဲ (Paid only)", "Paid only")}
+        </label>
+        <p className="ml-auto pb-2 text-sm tabular-nums text-[var(--dim)]">
+          {L("စုစုပေါင်း Net Pay", "Total Net Pay")}{" "}
+          <span className="text-base font-extrabold text-[var(--text)]">{ks(totals.net)}</span>
+          {" · "}
+          {L(`ပေးပြီး ${num(paidCount)}/${num(shown.length)}`, `Paid ${paidCount}/${shown.length}`)}
+        </p>
+      </div>
+      <p className="mt-1 text-[13px] text-[var(--dim)]">
+        {L(
+          "လဟောင်းတွေ ပြန်ကြည့်ဖို့ လ ရွေးပါ — ပေးပြီးသား payroll ကို Excel ထုတ်ထားလို့ရပါတယ်။ Export က ပြထားတဲ့ စာရင်းအတိုင်းပဲ ထွက်ပါမယ် (Paid only ဖွင့်ထားရင် ပေးပြီးသားပဲ)။",
+          "Pick a month to review past payroll — export the paid list to Excel. Export matches exactly what is shown (paid-only when ticked).",
+        )}
+      </p>
+      <ExportButtons
+        data={{
+          label: `Payroll ${periodLabel(period)}`,
+          filename: `payroll-${period}`,
+          headers,
+          rows: exportRows,
+        }}
+      />
+      {rows.length === 0 ? (
+        <p className="mt-4 rounded-xl bg-[var(--surface)] px-4 py-8 text-center text-[var(--dim)]">
+          {paidOnly
+            ? L("ဒီလမှာ ပေးပြီးသား လစာ မရှိသေးပါ", "No paid salaries this month yet")
+            : L("ဝန်ထမ်း မရှိသေးပါ", "No employees yet")}
+        </p>
+      ) : (
+        <div className="mt-3 overflow-x-auto rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+          <table className="pos-table w-full text-left text-[13px]">
+            <thead>
+              <tr className="border-b border-[var(--border)] text-[var(--dim)]">
+                <th className="whitespace-nowrap px-2.5 py-2 font-bold">{L("နာမည်", "Name")}</th>
+                <th className={th}>{L("လာရက်", "Present")}</th>
+                <th className={th}>Basic</th>
+                <th className={th}>Transport</th>
+                <th className={th}>Attendance</th>
+                <th className={th}>Day OT</th>
+                <th className={th}>Time OT</th>
+                <th className={th}>Target Bonus</th>
+                <th className={th}>{L("အပိုရငွေ", "Extra Earn")}</th>
+                <th className={th}>Late</th>
+                <th className={th}>Time out</th>
+                <th className={th}>Unpaid</th>
+                <th className={th}>Fine</th>
+                <th className={th}>{L("အပိုနှုတ်", "Extra Ded")}</th>
+                <th className={th}>Adjustment</th>
+                <th className={th}>Net Pay</th>
+                <th className="whitespace-nowrap px-2.5 py-2 font-bold">{L("အခြေအနေ", "Status")}</th>
+                <th className="whitespace-nowrap px-2.5 py-2 font-bold">{L("ပေးတဲ့နေ့", "Paid date")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map(({ emp, p }) => (
+                <tr key={emp.id} className={p ? "" : "text-[var(--dim)]"}>
+                  <td className="whitespace-nowrap px-2.5 py-2 font-semibold text-[var(--text)]">
+                    {emp.name}
+                    {p?.attendanceSheet ? " 📎" : ""}
+                    {!p && (
+                      <span className="block text-xs font-normal text-[var(--dim)]">
+                        {L("လစာစာရင်း မဆောက်ရသေး", "No payslip yet")}
+                      </span>
+                    )}
+                  </td>
+                  <td className={td}>{p ? `${num(p.presentDays)}/${num(p.workDaysPerMonth)}` : "—"}</td>
+                  <td className={td}>{money(p?.basic)}</td>
+                  <td className={td}>{money(p?.transportationPaid)}</td>
+                  <td className={td}>{money(p?.attendancePaid)}</td>
+                  <td className={td}>{money(p?.dayOtAmount)}</td>
+                  <td className={td}>{money(p?.timeOtAmount)}</td>
+                  <td className={td}>{money(p?.targetBonus)}</td>
+                  <td className={td}>{p ? num(extraEarn(p)) : "—"}</td>
+                  <td className={`${td} text-[var(--danger)]`}>{money(p?.lateDeduction)}</td>
+                  <td className={`${td} text-[var(--danger)]`}>{money(p?.earlyOutDeduction)}</td>
+                  <td className={`${td} text-[var(--danger)]`}>{money(p?.unpaidLeaveDeduction)}</td>
+                  <td className={`${td} text-[var(--danger)]`}>{p ? num(p.fineTotal) : "—"}</td>
+                  <td className={`${td} text-[var(--danger)]`}>{p ? num(extraDed(p)) : "—"}</td>
+                  <td className={td}>{money(p?.adjustment)}</td>
+                  <td className={`${td} font-extrabold text-[var(--text)]`}>{money(p?.netPay)}</td>
+                  <td className="whitespace-nowrap px-2.5 py-2">
+                    {p ? <StatusBadge status={p.status} /> : "—"}
+                  </td>
+                  <td className="whitespace-nowrap px-2.5 py-2 tabular-nums">
+                    {p?.paidAt ? fmtDate(p.paidAt.slice(0, 10)) : "—"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr className="border-t-2 border-[var(--border)] font-extrabold text-[var(--text)]">
+                <td className="whitespace-nowrap px-2.5 py-2">
+                  {L("စုစုပေါင်း", "TOTAL")} ({periodLabel(period)})
+                </td>
+                <td className={td}>—</td>
+                <td className={td}>{num(totals.basic)}</td>
+                <td className={td}>{num(totals.transportation)}</td>
+                <td className={td}>{num(totals.attendance)}</td>
+                <td className={td}>{num(totals.dayOt)}</td>
+                <td className={td}>{num(totals.timeOt)}</td>
+                <td className={td}>{num(totals.targetBonus)}</td>
+                <td className={td}>{num(totals.extraEarn)}</td>
+                <td className={td}>{num(totals.late)}</td>
+                <td className={td}>{num(totals.early)}</td>
+                <td className={td}>{num(totals.unpaid)}</td>
+                <td className={td}>{num(totals.fine)}</td>
+                <td className={td}>{num(totals.extraDed)}</td>
+                <td className={td}>{num(totals.adjustment)}</td>
+                <td className={td}>{num(totals.net)}</td>
+                <td className="whitespace-nowrap px-2.5 py-2">
+                  {num(paidCount)}/{num(shown.length)} Paid
+                </td>
+                <td className="px-2.5 py-2">—</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      )}
+      <p className="mt-2 text-xs text-[var(--dim)]">
+        {L(
+          "ပမာဏတွေက Ks ပါ။ 📎 က attendance စာရွက် attach ထားတာကို ပြပါတယ်။",
+          "Amounts in Ks. 📎 marks an attached attendance sheet.",
+        )}
+      </p>
     </div>
   );
 }

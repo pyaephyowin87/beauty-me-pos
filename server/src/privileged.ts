@@ -306,13 +306,16 @@ async function pushToWebsite(
 
 /** Anthropic config from the server env ONLY: ANTHROPIC_API_KEY
  * (Pyae's separate POS key) + optional ANTHROPIC_MODEL override.
- * Default model: a cost-efficient Claude vision model — one sheet
- * read costs cents; the Admin confirms every figure before save. */
+ * Default model: claude-sonnet-5-5, the model Pyae's n8n bot
+ * already runs on (the earlier claude-sonnet-4-5 default was
+ * retired 2026-11-30 and the API now 404s it — live test
+ * 2026-12-12). One sheet read costs cents; the Admin confirms
+ * every figure before save. */
 function anthropicConfig(): { apiKey: string; model: string } {
   return {
     apiKey: (process.env.ANTHROPIC_API_KEY ?? "").trim(),
     model:
-      (process.env.ANTHROPIC_MODEL ?? "").trim() || "claude-sonnet-4-5",
+      (process.env.ANTHROPIC_MODEL ?? "").trim() || "claude-sonnet-5-5",
   };
 }
 

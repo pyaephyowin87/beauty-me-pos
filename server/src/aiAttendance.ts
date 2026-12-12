@@ -78,8 +78,15 @@ export function buildAttendanceAiPrompt(args: {
 }
 
 /** Parse + validate the Anthropic Messages API response body.
- * Returns the structured result, or null when the body is not a
- * valid tool result (caller shows the manual-entry fallback). */
+ * Returns the structured result, or null when the body carries no
+ * valid result (caller shows the manual-entry fallback).
+ *
+ * Sonnet 5.5 may return a thinking block as content[0], so NO
+ * block position is ever assumed: the record_attendance_summary
+ * tool_use block is searched for anywhere in content, and when
+ * there is no usable tool result, ALL type "text" blocks are
+ * collected (concatenated in order) and parsed as JSON instead —
+ * a thinking block first must never hide the answer behind it. */
 export function parseAnthropicAttendanceBody(
   body: string,
 ): AiAttendanceResult | null {
@@ -99,8 +106,39 @@ export function parseAnthropicAttendanceBody(
       (b as { type?: unknown }).type === "tool_use" &&
       (b as { name?: unknown }).name === "record_attendance_summary",
   );
-  if (!block) return null;
-  const result = aiAttendanceResult.safeParse(block.input);
+  if (block) {
+    const result = aiAttendanceResult.safeParse(block.input);
+    if (result.success) return result.data;
+  }
+  // Fallback: collect every text block (skipping thinking and any
+  // other block types wherever they sit) and parse the joined
+  // text as the JSON result, tolerating a ```json fence or prose
+  // around the object. The same zod validation gates it.
+  const text = content
+    .filter(
+      (b): b is { type: string; text: string } =>
+        typeof b === "object" &&
+        b !== null &&
+        (b as { type?: unknown }).type === "text" &&
+        typeof (b as { text?: unknown }).text === "string",
+    )
+    .map((b) => b.text)
+    .join("")
+    .trim();
+  if (!text) return null;
+  const jsonText = text
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "");
+  const start = jsonText.indexOf("{");
+  const end = jsonText.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  let fromText: unknown;
+  try {
+    fromText = JSON.parse(jsonText.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+  const result = aiAttendanceResult.safeParse(fromText);
   return result.success ? result.data : null;
 }
 

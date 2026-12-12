@@ -31,6 +31,12 @@ import { and, asc, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-o
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import { websiteSyncContracts } from "@space/privileged";
+import {
+  attendanceAiMismatchWarnings,
+  buildAttendanceAiPrompt,
+  parseAnthropicAttendanceBody,
+  type AiAttendanceResult,
+} from "./aiAttendance";
 
 const voidResponse = z.object({ ok: z.literal(true) });
 
@@ -1147,6 +1153,14 @@ const PERMISSION_SECTIONS: {
       // both, so payroll work never needs two ticks for the same job.
       { key: "hrm.attendance", label: "Attendance စာရွက် attach/import လုပ်ရန်" },
       { key: "hrm.payroll_list", label: "Payroll List ကြည့်/Excel ထုတ်ရန်" },
+      // AI attendance photo read (Pyae, 2026-12-12): triggering an
+      // AI read spends Anthropic credit and sends the sheet photo
+      // to Anthropic, so it carries its OWN toggle — hrm.manage /
+      // hrm.attendance alone do NOT open it. Default OFF for every
+      // non-Admin role (Admin always holds every key); the Admin
+      // on/off switch in HRM Rules and the ANTHROPIC_API_KEY env
+      // var gate it further (either off/absent = no API call).
+      { key: "hrm.ai_attendance", label: "Attendance ပုံ AI နဲ့ auto ဖတ်ရန်" },
     ],
   },
   {
@@ -2544,49 +2558,17 @@ const hrmPeriod = z
 // EarlHrs, WrkHrs, OvTim, Present, Absent, Paid_Lv, UnPaidLv, PrsAbs
 // P/A/POW/MIS, Remarks, plus handwritten OT/off marks and a handwritten
 // Day OT / Time OT summary at the bottom). The sheet file (photo/PDF/
-// Excel/CSV) attaches to that month's payslip as evidence. A photo is
-// transcribed row-by-row (vision inference where the runtime provides
-// it; the production server has no inference, so there the photo is
-// saved and the summary is entered/confirmed by hand or via Excel/CSV
-// import) and the CLIENT turns rows into the payslip summary with the
-// traps handled deterministically: device OvTim never counts as Time
-// OT (it does not deduct the 1-hour lunch — real Time OT is
-// DepTim−ArrTim−9h per day, 30-minute blocks), MIS (missing punch)
-// rows never deduct their ~8h LateHrs, EarlHrs is the Time out total,
-// Day OT comes from the sheet's OT marking / handwritten summary, not
-// from POW alone. Nothing applies without the Admin reviewing the
+// Excel/CSV) attaches to that month's payslip as evidence. Excel/CSV
+// import parses the printed rows in the CLIENT with the traps handled
+// deterministically: device OvTim never counts as Time OT (it does
+// not deduct the 1-hour lunch — real Time OT is DepTim−ArrTim−9h per
+// day, 30-minute blocks), MIS (missing punch) rows never deduct their
+// ~8h LateHrs, EarlHrs is the Time out total, Day OT comes from the
+// sheet's OT marking / handwritten summary, not from POW alone. A
+// PHOTO can also be AI-read (Anthropic Claude vision, see the HRM AI
+// section below — toggle + permission + key gated) into the same
+// editable preview. Nothing applies without the Admin reviewing the
 // preview first — salary is never auto-saved from a sheet read.
-
-const attendanceRowOut = z.object({
-  date: z.string(),
-  shift: z.string(),
-  arrTim: z.string(),
-  lateHrs: z.string(),
-  depTim: z.string(),
-  earlHrs: z.string(),
-  wrkHrs: z.string(),
-  ovTim: z.string(),
-  present: z.number(),
-  absent: z.number(),
-  paidLv: z.number(),
-  unpaidLv: z.number(),
-  prsAbs: z.string(),
-  remarks: z.string(),
-  handwritten: z.string(),
-});
-
-const attendanceExtractOut = z.object({
-  employeeName: z.string(),
-  empCode: z.string(),
-  reportFrom: z.string(),
-  reportTo: z.string(),
-  rows: z.array(attendanceRowOut),
-  handwrittenSummary: z.object({
-    dayOtDays: z.number().nullable(),
-    timeOtHours: z.number().nullable(),
-    text: z.string(),
-  }),
-});
 
 /** The payslip row for (user, period), creating the zero-input draft
  * (setup + rules snapshot, like createPayslipsForMonth) when the month
@@ -2714,6 +2696,323 @@ async function requireAttendancePermission(
     throw new Error(
       "Attendance စာရွက် attach/import လုပ်ခွင့် မရှိပါ — hrm.attendance permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
     );
+}
+
+// ---------- HRM AI attendance read (Pyae, 2026-12-12) ----------
+//
+// "ပုံ auto ဖတ်ပြီး auto ဖြည့် — သူဖြည့်တာ မှားနေရင် ငါ ပြန်
+// ပြင်ပေးပေါ့ … ပိတ်ခလုတ်ပါပါ ဆောက်ပေး": the attached sheet photo
+// is sent to Anthropic Claude vision (privileged handler, key from
+// ANTHROPIC_API_KEY env only) and the summary figures come back as
+// an EDITABLE PREVIEW — nothing saves until the Admin corrects and
+// confirms through the existing payslip save. Gates, all checked
+// server-side BEFORE any API call: verified login + HRM password
+// re-auth token (issued by verifyHrmPassword) + hrm.ai_attendance
+// permission + Admin on/off toggle (app_settings, default ON but
+// inert without the key) + key presence. Toggle OFF or key removed
+// = no API call ever, manual entry exactly as before, zero credit.
+// Every attempt is logged (who / when / payslip / outcome — never
+// the image or key) in app_settings + server console.
+
+const HRM_AI_ENABLED_KEY = "hrm_ai_attendance_enabled";
+const HRM_AI_LOG_KEY = "hrm_ai_attendance_log";
+const HRM_REAUTH_TOKENS_KEY = "hrm_reauth_tokens";
+const HRM_REAUTH_TTL_MS = 2 * 60 * 60 * 1000;
+
+async function loadAppSetting(ctx: Ctx, key: string): Promise<string | null> {
+  const db = ctx.db<typeof schema>();
+  const [row] = await db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, key))
+    .limit(1);
+  return row?.value ?? null;
+}
+
+async function saveAppSetting(
+  ctx: Ctx,
+  key: string,
+  value: string,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db
+    .insert(schema.appSettings)
+    .values({ key, value })
+    .onConflictDoUpdate({
+      target: schema.appSettings.key,
+      set: { value },
+    });
+}
+
+/** Admin on/off switch for the AI read. Absent = ON (Pyae's
+ * default), but ON is inert until ANTHROPIC_API_KEY is set. */
+async function loadHrmAiEnabled(ctx: Ctx): Promise<boolean> {
+  return (await loadAppSetting(ctx, HRM_AI_ENABLED_KEY)) !== "off";
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(text),
+  );
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+type HrmReauthToken = { userId: number; hash: string; exp: number };
+
+async function loadHrmReauthTokens(ctx: Ctx): Promise<HrmReauthToken[]> {
+  try {
+    const raw = await loadAppSetting(ctx, HRM_REAUTH_TOKENS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    if (!Array.isArray(parsed)) return [];
+    const now = Date.now();
+    return parsed.filter(
+      (t): t is HrmReauthToken =>
+        typeof t === "object" &&
+        t !== null &&
+        typeof (t as HrmReauthToken).userId === "number" &&
+        typeof (t as HrmReauthToken).hash === "string" &&
+        typeof (t as HrmReauthToken).exp === "number" &&
+        (t as HrmReauthToken).exp > now,
+    );
+  } catch {
+    return [];
+  }
+}
+
+/** Issue the HRM re-auth token verifyHrmPassword hands back after
+ * the password gate passes. Only its hash is stored (2-hour TTL,
+ * pruned on every issue/check); the AI read requires it so the
+ * password gate is enforced server-side, not just by the client
+ * hiding the screen. */
+async function issueHrmReauthToken(
+  ctx: Ctx,
+  userId: number,
+): Promise<string> {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  const token = [...bytes]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const tokens = await loadHrmReauthTokens(ctx);
+  tokens.push({
+    userId,
+    hash: await sha256Hex(token),
+    exp: Date.now() + HRM_REAUTH_TTL_MS,
+  });
+  await saveAppSetting(
+    ctx,
+    HRM_REAUTH_TOKENS_KEY,
+    JSON.stringify(tokens.slice(-50)),
+  );
+  return token;
+}
+
+async function hasValidHrmReauthToken(
+  ctx: Ctx,
+  userId: number,
+  token: string | undefined,
+): Promise<boolean> {
+  if (!token) return false;
+  const hash = await sha256Hex(token);
+  const tokens = await loadHrmReauthTokens(ctx);
+  return tokens.some((t) => t.userId === userId && t.hash === hash);
+}
+
+/** Append one AI-read attempt to the log (who / when / payslip /
+ * outcome — never the image, prompt or key). Best-effort: a log
+ * failure never blocks the read result. */
+async function logHrmAiAttempt(
+  ctx: Ctx,
+  entry: {
+    by: string;
+    userId: number;
+    period: string;
+    payslipId: number | null;
+    outcome: string;
+  },
+): Promise<void> {
+  const at = new Date().toISOString();
+  console.log(
+    `[hrm-ai] ${at} by=${entry.by} employee=${entry.userId} period=${entry.period} payslip=${entry.payslipId ?? "-"} outcome=${entry.outcome}`,
+  );
+  try {
+    const raw = await loadAppSetting(ctx, HRM_AI_LOG_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    const list = Array.isArray(parsed) ? parsed : [];
+    list.push({ at, ...entry });
+    await saveAppSetting(
+      ctx,
+      HRM_AI_LOG_KEY,
+      JSON.stringify(list.slice(-100)),
+    );
+  } catch {
+    // Console line above is the fallback record.
+  }
+}
+
+const aiFieldOut = z.object({
+  value: z.number().nullable(),
+  confidence: z.enum(["high", "low"]),
+  source: z.enum(["handwritten", "printed", "computed", "unknown"]),
+});
+
+/** AI preview payload: one field object per summary figure so the
+ * client highlights low-confidence values, plus warnings. */
+const aiAttendanceOut = z.object({
+  employeeName: z.string(),
+  empCode: z.string(),
+  reportFrom: z.string(),
+  reportTo: z.string(),
+  handwrittenText: z.string(),
+  presentDays: aiFieldOut,
+  unpaidLeaveDays: aiFieldOut,
+  paidLeaveDays: aiFieldOut,
+  lateMinutes: aiFieldOut,
+  timeOutMinutes: aiFieldOut,
+  timeOtMinutes: aiFieldOut,
+  dayOtDays: aiFieldOut,
+  misDays: z.array(z.string()),
+  warnings: z.array(z.string()),
+  model: z.string(),
+});
+
+type AiAttendanceOut = z.infer<typeof aiAttendanceOut>;
+
+type AiReadOutcome =
+  | { status: "ok"; ai: AiAttendanceOut; note: string }
+  | {
+      status:
+        | "disabled"
+        | "no_key"
+        | "no_permission"
+        | "reauth_required"
+        | "not_photo"
+        | "failed";
+      ai: null;
+      note: string;
+    };
+
+/** The gated AI read shared by analyzeAttendanceSheet (photo just
+ * attached) and readAttendanceSheetAi (button on an attached
+ * photo / retry). Every gate is checked BEFORE the privileged
+ * handler runs, so a refused read makes no API call and spends no
+ * credit. Returns a status + Burmese note instead of throwing for
+ * gate/config states, so attaching + manual entry always work. */
+async function runAiAttendanceRead(
+  ctx: Ctx,
+  args: {
+    userId: number;
+    period: string;
+    payslipId: number | null;
+    file: { dataBase64: string; mimeType: string; name: string };
+    hrmToken?: string;
+    viewerAuth: ViewerAuth;
+  },
+): Promise<AiReadOutcome> {
+  const login = await verifiedLoginUser(ctx, args.viewerAuth);
+  const by = login?.name ?? "";
+  const refuse = async (
+    status: Exclude<AiReadOutcome["status"], "ok">,
+    note: string,
+  ): Promise<AiReadOutcome> => {
+    await logHrmAiAttempt(ctx, {
+      by: by || "(no login)",
+      userId: args.userId,
+      period: args.period,
+      payslipId: args.payslipId,
+      outcome: status,
+    });
+    return { status, ai: null, note };
+  };
+  if (!login)
+    return refuse(
+      "reauth_required",
+      "AI နဲ့ ဖတ်ဖို့ Login ဝင်ပြီး HRM Password ပြန်ရိုက်ထားရပါမယ် — summary ကို လက်နဲ့ ဖြည့်လို့လည်း ရပါတယ်။",
+    );
+  if (!(await hasValidHrmReauthToken(ctx, login.id, args.hrmToken)))
+    return refuse(
+      "reauth_required",
+      "HRM Password ပြန်ရိုက်ထားတဲ့ အချိန် ကုန်သွားပါပြီ — HRM ကနေ ထွက်ပြီး ပြန်ဝင်ပါ (Password ပြန်မေးပါမယ်)၊ ဒါမှမဟုတ် summary ကို လက်နဲ့ ဖြည့်ပါ။",
+    );
+  const perms = await viewerPermissions(ctx, args.viewerAuth);
+  if (!perms.has("hrm.ai_attendance"))
+    return refuse(
+      "no_permission",
+      "AI နဲ့ auto ဖတ်ခွင့် မရှိပါ — hrm.ai_attendance permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)။ summary ကို လက်နဲ့ ဖြည့်ပါ။",
+    );
+  if (!(await loadHrmAiEnabled(ctx)))
+    return refuse(
+      "disabled",
+      "AI auto ဖတ်တာ ပိတ်ထားပါတယ် (HRM Rules မှာ ပြန်ဖွင့်လို့ရတယ်) — summary ကို လက်နဲ့ ဖြည့်ပါ။ Credit လုံးဝ မကုန်ပါ။",
+    );
+  const mime = args.file.mimeType;
+  if (mime !== "image/jpeg" && mime !== "image/png" && mime !== "image/webp")
+    return refuse(
+      "not_photo",
+      "ဖိုင်ကို သက်သေအဖြစ် attach လုပ်ပြီးပါပြီ — ပုံမဟုတ်လို့ AI မဖတ်ပါ၊ summary ကို လက်နဲ့ ဖြည့်ပါ (Excel/CSV ဆို import နဲ့ auto တွက်လို့ရပါတယ်)။",
+    );
+  const db = ctx.db<typeof schema>();
+  const [emp] = await db
+    .select()
+    .from(schema.staffUsers)
+    .where(eq(schema.staffUsers.id, args.userId))
+    .limit(1);
+  if (!emp)
+    return refuse(
+      "failed",
+      "ဝန်ထမ်း မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပြီး စမ်းပါ။ summary ကို လက်နဲ့ ဖြည့်လို့ရပါတယ်။",
+    );
+  const res = await ctx.executePrivileged(
+    websiteSyncContracts.readAttendanceSheetAi,
+    {
+      dataBase64: args.file.dataBase64,
+      mimeType: mime,
+      prompt: buildAttendanceAiPrompt({
+        employeeName: emp.name,
+        period: args.period,
+      }),
+    },
+  );
+  if (!res.configured)
+    return refuse(
+      "no_key",
+      "API key မထည့်ရသေးဘူး — server (Render) မှာ ANTHROPIC_API_KEY ထည့်ပြီးမှ AI auto ဖတ်လို့ ရပါမယ်။ အခုတော့ summary ကို လက်နဲ့ ဖြည့်ပါ။",
+    );
+  if (res.status < 200 || res.status >= 300)
+    return refuse(
+      "failed",
+      `AI ဖတ်တာ မအောင်မြင်ပါ (server အဖြေ ${res.status || "ဆက်သွယ်မရ"}) — ထပ်စမ်းကြည့်ပါ၊ ဒါမှမဟုတ် summary ကို လက်နဲ့ ဖြည့်ပါ။`,
+    );
+  const parsed: AiAttendanceResult | null = parseAnthropicAttendanceBody(
+    res.body,
+  );
+  if (!parsed)
+    return refuse(
+      "failed",
+      "AI အဖြေ ဖတ်လို့ မရပါ (ပုံ မှုန်နေလား စစ်ပါ) — ထပ်စမ်းကြည့်ပါ၊ ဒါမှမဟုတ် summary ကို လက်နဲ့ ဖြည့်ပါ။",
+    );
+  const warnings = [
+    ...parsed.warnings,
+    ...attendanceAiMismatchWarnings(parsed, {
+      employeeName: emp.name,
+      period: args.period,
+    }),
+  ];
+  await logHrmAiAttempt(ctx, {
+    by,
+    userId: args.userId,
+    period: args.period,
+    payslipId: args.payslipId,
+    outcome: "ok",
+  });
+  return {
+    status: "ok",
+    ai: { ...parsed, warnings, model: res.model },
+    note: "AI ဖတ်ပြီးပါပြီ — ဂဏန်းတွေ summary ထဲ ဖြည့်ထားတယ်၊ ပုံနဲ့ တိုက်စစ်ပြီး မှားနေရင် ပြင်ပြီးမှ အတည်ပြုပါ။ အဝါရောင် မှတ်ထားတာတွေက မသေချာလို့ သေချာ စစ်ပါ။",
+  };
 }
 
 
@@ -17079,14 +17378,14 @@ export const Actions = {
   }),
   verifyHrmPassword: defineAction({
     description:
-      "HRM re-authentication gate (Pyae, 2026-12-12): entering the HRM section asks the logged-in account's OWN password again, every time — staff viewing only their own salary and managers/admin viewing payroll alike, and leaving HRM and coming back asks again (the client keeps the unlock only while the HRM screen is mounted and fetches no salary data before this passes). The entered secret is verified server-side against the verified login's stored password hash; an account with no password set falls back to its 4-digit PIN so PIN-only staff are not locked out of their own salary. Setup mode (no staff users yet) passes — there is nobody to re-authenticate and no salary data exists.",
+      "HRM re-authentication gate (Pyae, 2026-12-12): entering the HRM section asks the logged-in account's OWN password again, every time — staff viewing only their own salary and managers/admin viewing payroll alike, and leaving HRM and coming back asks again (the client keeps the unlock only while the HRM screen is mounted and fetches no salary data before this passes). The entered secret is verified server-side against the verified login's stored password hash; an account with no password set falls back to its 4-digit PIN so PIN-only staff are not locked out of their own salary. Setup mode (no staff users yet) passes — there is nobody to re-authenticate and no salary data exists. On success it also issues a short-lived HRM re-auth token (hash stored server-side, 2-hour TTL) that the AI attendance read requires, so that gate is enforced server-side and not only by the client hiding the screen.",
     request: z.object({
       secret: z.string().min(1).max(200),
       viewerAuth,
     }),
-    response: z.object({ ok: z.literal(true) }),
-    async handler(ctx, args): Promise<{ ok: true }> {
-      if (await inSetupMode(ctx)) return { ok: true };
+    response: z.object({ ok: z.literal(true), hrmToken: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; hrmToken: string }> {
+      if (await inSetupMode(ctx)) return { ok: true, hrmToken: "" };
       const login = await verifiedLoginUser(ctx, args.viewerAuth);
       if (!login)
         throw new Error("Login session ကုန်သွားပါပြီ — Logout လုပ်ပြီး ပြန် Login ဝင်ပါ");
@@ -17110,13 +17409,13 @@ export const Actions = {
           : false;
       if (!okPassword && !okPin)
         throw new Error("Password မှားနေပါတယ် — ကိုယ့် account ရဲ့ Password ပြန်ရိုက်ပါ");
-      return { ok: true };
+      return { ok: true, hrmToken: await issueHrmReauthToken(ctx, login.id) };
     },
   }),
 
   getHrmHome: defineAction({
     description:
-      "Everything the HRM section shows after the password re-auth gate (Pyae, 2026-12-12): the current HRM rules (Late/Time out per-minute rates, 26 work days, Transportation 80% rule, Junior/Senior Time OT + Day OT hourly rates, default 30,000 allowances), the employee salary-setup list and the chosen month's payslips when the login may see them, and ALWAYS the login's own payslips (newest month first) when it holds hrm.my_salary — staff only ever receive their own salary rows, enforced here from the verified login, never from a client-sent user id. A Fine-only login (Manager with hrm.fine but no hrm.view_all/hrm.manage) receives employee names + the month's payslips with every salary amount masked null (amountsMasked) so fines can be entered without seeing pay. Flags say what this login may do (canAttendance = attendance-sheet attach/import, canPayrollList = the Admin Payroll List + Excel export — each its own Roles toggle, hrm.manage opens both, and the list toggle unmasks amounts); every payslip carries its attached attendance-sheet evidence link when one exists (masked logins never receive it; staff receive their own). Every write re-checks its permission server-side.",
+      "Everything the HRM section shows after the password re-auth gate (Pyae, 2026-12-12): the current HRM rules (Late/Time out per-minute rates, 26 work days, Transportation 80% rule, Junior/Senior Time OT + Day OT hourly rates, default 30,000 allowances), the employee salary-setup list and the chosen month's payslips when the login may see them, and ALWAYS the login's own payslips (newest month first) when it holds hrm.my_salary — staff only ever receive their own salary rows, enforced here from the verified login, never from a client-sent user id. A Fine-only login (Manager with hrm.fine but no hrm.view_all/hrm.manage) receives employee names + the month's payslips with every salary amount masked null (amountsMasked) so fines can be entered without seeing pay. Flags say what this login may do (canAttendance = attendance-sheet attach/import, canPayrollList = the Admin Payroll List + Excel export — each its own Roles toggle, hrm.manage opens both, and the list toggle unmasks amounts); every payslip carries its attached attendance-sheet evidence link when one exists (masked logins never receive it; staff receive their own). aiAttendance reports the AI photo-read state for the UI (Admin toggle on/off, whether ANTHROPIC_API_KEY is set on the server, the model name, and whether this login holds hrm.ai_attendance) — the key itself never leaves the privileged handler. Every write re-checks its permission server-side.",
     request: z.object({ period: hrmPeriod, viewerAuth }),
     response: z.object({
       period: z.string(),
@@ -17128,6 +17427,12 @@ export const Actions = {
       canFine: z.boolean(),
       canAttendance: z.boolean(),
       canPayrollList: z.boolean(),
+      aiAttendance: z.object({
+        enabled: z.boolean(),
+        keyConfigured: z.boolean(),
+        model: z.string(),
+        canUse: z.boolean(),
+      }),
       employees: z.array(
         z.object({
           id: z.number(),
@@ -17143,6 +17448,7 @@ export const Actions = {
       payslips: z.array(payslipOut),
       myPayslips: z.array(payslipOut),
     }),
+    privileged: [websiteSyncContracts.anthropicEnvInfo],
     async handler(ctx, args) {
       const perms = await viewerPermissions(ctx, args.viewerAuth);
       const login = await verifiedLoginUser(ctx, args.viewerAuth);
@@ -17220,6 +17526,14 @@ export const Actions = {
           ),
         );
       }
+      // AI photo-read state for the UI: toggle + key presence +
+      // model (env info via the privileged handler — the key
+      // itself never crosses into action code) + this login's
+      // hrm.ai_attendance permission.
+      const aiEnv = await ctx.executePrivileged(
+        websiteSyncContracts.anthropicEnvInfo,
+        {},
+      );
       return {
         period: args.period,
         rules,
@@ -17230,6 +17544,12 @@ export const Actions = {
         canFine,
         canAttendance,
         canPayrollList,
+        aiAttendance: {
+          enabled: await loadHrmAiEnabled(ctx),
+          keyConfigured: aiEnv.keyConfigured,
+          model: aiEnv.model,
+          canUse: perms.has("hrm.ai_attendance"),
+        },
         employees,
         payslips,
         myPayslips,
@@ -17712,7 +18032,7 @@ export const Actions = {
 
   analyzeAttendanceSheet: defineAction({
     description:
-      "Attaches a PHOTO of one employee's monthly fingerprint attendance sheet to their payslip (same storage as setPayslipAttendanceSheet) and, where the runtime provides vision inference, transcribes it row by row — header name/Empcode/report range, every day row (Date, Shift, ArrTim, LateHrs, DepTim, EarlHrs, WrkHrs, OvTim, Present, Absent, Paid_Lv, UnPaidLv, PrsAbs, Remarks, handwritten OT/off marks) and the handwritten Day OT / Time OT summary at the bottom. Transcription only: no amounts are computed or saved here. The client turns the PRINTED rows into a reviewable summary (MIS missing-punch rows excluded from Late, device OvTim never used as Time OT — Time OT is DepTim minus ArrTim minus 9 hours in 30-minute blocks, EarlHrs is Time out, Day OT from the sheet's OT marking not POW alone). The handwritten summary is transcribed only so the Admin can compare it beside the photo — handwriting OCR is never trusted for the summary numbers: staff re-check their sheet and handwrite Day OT / Time OT / Late / Unpaid Leave / Time out, and the Admin reads the photo and types/confirms those figures before anything applies to the payslip. When inference is unavailable (production server) or the file is not a readable photo, extracted is null with a Burmese note and the sheet stays attached as evidence for manual summary entry or Excel/CSV import. Permission-gated: hrm.attendance or hrm.manage (Admin always).",
+      "Attaches a PHOTO of one employee's monthly fingerprint attendance sheet to their payslip (same storage as setPayslipAttendanceSheet) and then, when every AI gate passes, sends the photo to Anthropic Claude vision (privileged handler; key from the ANTHROPIC_API_KEY server env only, model ANTHROPIC_MODEL) to pre-fill the attendance summary as an EDITABLE PREVIEW: present days, unpaid/paid leave days, Late minutes, Time out minutes, Time OT minutes and Day OT days, each with a confidence (low = highlighted for checking) and source (handwritten summary wins — it is the staff-checked figures; printed rows are the cross-check), plus Burmese warnings (MIS missing-punch days whose ~8h LateHrs must never deduct, device OvTim never used as Time OT because lunch is not deducted, handwritten-vs-printed mismatch, employee name/month mismatch). NOTHING is saved from the AI read: the Admin corrects the preview and confirms through the existing payslip save. Gates checked server-side before any API call: verified login + HRM password re-auth token (from verifyHrmPassword) + hrm.ai_attendance permission + Admin on/off toggle in HRM Rules (default ON) + API key present — toggle OFF / key absent / no permission returns aiStatus disabled/no_key/no_permission with a Burmese note, makes NO API call, spends no credit, and manual summary entry works exactly as before. Every attempt is logged (who/when/payslip/outcome, never the image or key). Attach itself is permission-gated hrm.attendance or hrm.manage (Admin always).",
     request: z.object({
       userId: z.number().int().positive(),
       period: hrmPeriod,
@@ -17721,14 +18041,25 @@ export const Actions = {
         mimeType: z.string().max(120),
         name: z.string().trim().min(1).max(200),
       }),
+      hrmToken: z.string().max(200).optional(),
       viewerAuth,
     }),
     response: z.object({
       ok: z.literal(true),
       sheet: z.object({ url: z.string(), name: z.string(), mime: z.string() }),
-      extracted: attendanceExtractOut.nullable(),
+      aiStatus: z.enum([
+        "ok",
+        "disabled",
+        "no_key",
+        "no_permission",
+        "reauth_required",
+        "not_photo",
+        "failed",
+      ]),
+      ai: aiAttendanceOut.nullable(),
       note: z.string(),
     }),
+    privileged: [websiteSyncContracts.readAttendanceSheetAi],
     async handler(ctx, args) {
       await requireAttendancePermission(ctx, args.viewerAuth);
       const loginName = await verifiedLoginName(ctx, args.viewerAuth);
@@ -17736,89 +18067,108 @@ export const Actions = {
       const sheet = await storeAttendanceSheet(ctx, row, args.file, loginName);
       if (!sheet) throw new Error("Attendance စာရွက် သိမ်းလို့ မရပါ — ပြန်စမ်းပါ");
       ctx.invalidateQueries();
-      const isPhoto =
-        args.file.mimeType === "image/jpeg" || args.file.mimeType === "image/png";
-      if (!isPhoto)
-        return {
-          ok: true as const,
-          sheet,
-          extracted: null,
-          note: "ဖိုင်ကို သက်သေအဖြစ် attach လုပ်ပြီးပါပြီ — ပုံမဟုတ်လို့ auto မဖတ်ပါ၊ summary ကို လက်နဲ့ ဖြည့်ပါ (Excel/CSV ဆို import နဲ့ auto တွက်လို့ရပါတယ်)။",
-        };
-      // Production server provides no inference (ctx.inference is
-      // undefined there) — the photo stays attached as evidence and
-      // the Admin types the staff-checked handwritten summary.
-      // Cast through unknown: in the production tree ctx.inference
-      // is typed unknown, so calling it directly fails typecheck
-      // (TS18046) even behind the typeof guard below.
-      const inference = ctx.inference as unknown as
-        | {
-            complete?: (
-              prompt: string,
-              opts: {
-                schema: typeof attendanceExtractOut;
-                images: {
-                  dataBase64: string;
-                  mimeType: "image/jpeg" | "image/png";
-                  filename?: string;
-                }[];
-                timeout_secs?: number;
-              },
-            ) => Promise<z.infer<typeof attendanceExtractOut>>;
-          }
-        | undefined;
-      if (!inference || typeof inference.complete !== "function")
-        return {
-          ok: true as const,
-          sheet,
-          extracted: null,
-          note: "ပုံကို သက်သေအဖြစ် attach လုပ်ပြီးပါပြီ — ဒီ server မှာ ပုံ auto ဖတ်တဲ့စနစ် မရသေးလို့ စာရွက်ကြည့်ပြီး summary ဖြည့်ပါ၊ ဒါမှမဟုတ် fingerprint Excel/CSV import လုပ်ရင် auto တွက်ပေးပါမယ်။",
-        };
-      try {
-        const extracted = (await inference.complete(
-          [
-            "Transcribe this employee monthly fingerprint attendance sheet exactly as printed and handwritten. Do not compute, total, correct or interpret anything.",
-            "Header: employeeName (Name), empCode (Empcode), reportFrom and reportTo (the Report Date range, as printed).",
-            "One row per day line in the table, in order: date, shift (001 or OFF), arrTim, lateHrs, depTim, earlHrs, wrkHrs, ovTim, present, absent, paidLv, unpaidLv, prsAbs (P, A, POW or MIS), remarks (printed remarks such as MIS), handwritten (any handwriting on that row, e.g. OT, off, a corrected P — empty string when none). Times exactly as printed (HH:MM); blank cells are empty strings, blank numbers are 0.",
-            "handwrittenSummary: the handwriting below the table — dayOtDays (number of Day OT days written, null when not written), timeOtHours (Time OT hours written, null when not written), text (all of that handwriting transcribed).",
-            "If a cell is unreadable, use an empty string or 0 rather than guessing.",
-          ].join("\n"),
-          {
-            schema: attendanceExtractOut,
-            images: [
-              {
-                dataBase64: args.file.dataBase64,
-                mimeType:
-                  args.file.mimeType === "image/png"
-                    ? ("image/png" as const)
-                    : ("image/jpeg" as const),
-                filename: args.file.name,
-              },
-            ],
-            timeout_secs: 180,
-          },
-        )) as z.infer<typeof attendanceExtractOut>;
-        if (!extracted || !Array.isArray(extracted.rows) || extracted.rows.length === 0)
-          return {
-            ok: true as const,
-            sheet,
-            extracted: null,
-            note: "ပုံ attach လုပ်ပြီးပါပြီ — စာရွက်ကို auto ဖတ်လို့ မရပါ (ပုံ မှုန်နေလား စစ်ပါ)၊ summary ကို လက်နဲ့ ဖြည့်ပါ။",
-          };
-        return {
-          ok: true as const,
-          sheet,
-          extracted,
-          note: "ပုံ attach လုပ်ပြီး printed အတန်းတွေ ဖတ်ပြီးပါပြီ — လက်ရေးအကျဉ်းဂဏန်းတွေကိုတော့ ပုံကြည့်ပြီး ကိုယ်တိုင် ဖြည့်/အတည်ပြုပါ (လက်ရေး auto ဖတ်တာကို မယုံပါ)။",
-        };
-      } catch {
-        return {
-          ok: true as const,
-          sheet,
-          extracted: null,
-          note: "ပုံ attach လုပ်ပြီးပါပြီ — auto ဖတ်တာ မအောင်မြင်ပါ၊ summary ကို လက်နဲ့ ဖြည့်ပါ ဒါမှမဟုတ် Excel/CSV import လုပ်ပါ။",
-        };
-      }
+      const outcome = await runAiAttendanceRead(ctx, {
+        userId: args.userId,
+        period: args.period,
+        payslipId: row.id,
+        file: args.file,
+        hrmToken: args.hrmToken,
+        viewerAuth: args.viewerAuth,
+      });
+      return {
+        ok: true as const,
+        sheet,
+        aiStatus: outcome.status,
+        ai: outcome.ai,
+        note:
+          outcome.status === "ok"
+            ? `ပုံ attach လုပ်ပြီး ${outcome.note}`
+            : `ပုံ attach လုပ်ပြီးပါပြီ — ${outcome.note}`,
+      };
+    },
+  }),
+
+  readAttendanceSheetAi: defineAction({
+    description:
+      "Runs the AI attendance-sheet read WITHOUT attaching anything — the 'AI နဲ့ ဖတ်မယ်' button on an already-attached photo and the retry after a failed read (the client re-sends the photo bytes; ctx.blobs has no read-bytes API). Same gates and preview contract as analyzeAttendanceSheet: verified login + HRM password re-auth token + hrm.ai_attendance + Admin toggle ON + ANTHROPIC_API_KEY present, all checked before any API call (refused = no call, no credit, Burmese note, manual entry unaffected); handwritten summary wins, MIS Late excluded, OvTim never Time OT, low-confidence figures flagged, warnings returned; nothing saves until the Admin confirms the preview through the payslip save. Attempts are logged (who/when/payslip/outcome).",
+    request: z.object({
+      userId: z.number().int().positive(),
+      period: hrmPeriod,
+      file: z.object({
+        dataBase64: z.string().min(1).max(14000000),
+        mimeType: z.string().max(120),
+        name: z.string().trim().min(1).max(200),
+      }),
+      hrmToken: z.string().max(200).optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      aiStatus: z.enum([
+        "ok",
+        "disabled",
+        "no_key",
+        "no_permission",
+        "reauth_required",
+        "not_photo",
+        "failed",
+      ]),
+      ai: aiAttendanceOut.nullable(),
+      note: z.string(),
+    }),
+    privileged: [websiteSyncContracts.readAttendanceSheetAi],
+    async handler(ctx, args) {
+      await requireAttendancePermission(ctx, args.viewerAuth);
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select({ id: schema.payslips.id })
+        .from(schema.payslips)
+        .where(
+          and(
+            eq(schema.payslips.userId, args.userId),
+            eq(schema.payslips.period, args.period),
+          ),
+        )
+        .limit(1);
+      const outcome = await runAiAttendanceRead(ctx, {
+        userId: args.userId,
+        period: args.period,
+        payslipId: row?.id ?? null,
+        file: args.file,
+        hrmToken: args.hrmToken,
+        viewerAuth: args.viewerAuth,
+      });
+      return {
+        ok: true as const,
+        aiStatus: outcome.status,
+        ai: outcome.ai,
+        note: outcome.note,
+      };
+    },
+  }),
+
+  setHrmAiAttendanceEnabled: defineAction({
+    description:
+      "Admin on/off switch for the AI attendance-sheet photo read (Pyae, 2026-12-12 — 'ပိတ်ခလုတ်ပါပါ ဆောက်ပေး'), shown in HRM Rules. Default ON but inert until ANTHROPIC_API_KEY is set on the server. OFF = the AI read refuses before any API call (zero credit use) and manual summary entry is the only flow; removing the env key disables it fully too. Payslips, attachments and the rest of HRM are unaffected either way, so the feature can be removed later cleanly. Permission-gated: hrm.manage (Admin always).",
+    request: z.object({
+      enabled: z.boolean(),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), enabled: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; enabled: boolean }> {
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "hrm.manage",
+        "AI auto ဖတ် ပိတ်/ဖွင့် ခွင့်",
+      );
+      await saveAppSetting(
+        ctx,
+        HRM_AI_ENABLED_KEY,
+        args.enabled ? "on" : "off",
+      );
+      ctx.invalidateQueries();
+      return { ok: true, enabled: args.enabled };
     },
   }),
 

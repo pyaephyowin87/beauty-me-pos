@@ -18,6 +18,15 @@ services:
           property: connectionString
       - key: NODE_ENV
         value: production
+      # HRM AI attendance photo read (optional): Pyae sets a
+      # separate POS Anthropic key in the Render dashboard himself
+      # (sync: false = value never in git). Absent = AI read shows
+      # "API key မထည့်ရသေးဘူး" and manual entry works as before.
+      # ANTHROPIC_MODEL optionally overrides the default model.
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: ANTHROPIC_MODEL
+        sync: false
 
 databases:
   - name: beauty-me-pos-db

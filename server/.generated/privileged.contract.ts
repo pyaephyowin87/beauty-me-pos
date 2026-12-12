@@ -105,6 +105,33 @@ export const websiteSyncContracts = definePrivilegedContracts({
     }),
     timeoutMs: 15000,
   },
+  anthropicEnvInfo: {
+    request: z.object({}),
+    response: z.object({
+      keyConfigured: z.boolean(),
+      model: z.string(),
+    }),
+  },
+  readAttendanceSheetAi: {
+    request: z.object({
+      // Photo bytes as base64 (JPEG/PNG/WebP, same cap the attach
+      // action accepts). The prompt (rules + expected employee /
+      // month) is built in action code; the key never leaves here.
+      dataBase64: z.string().min(1).max(14000000),
+      mimeType: z.enum(["image/jpeg", "image/png", "image/webp"]),
+      prompt: z.string().min(1).max(8000),
+    }),
+    response: z.object({
+      configured: z.boolean(),
+      status: z.number(),
+      // Raw Anthropic response body (action code parses the
+      // tool_use block); capped well above a summary payload.
+      body: z.string().max(200000),
+      model: z.string(),
+    }),
+    // Vision read of a dense sheet can take 10–30s+.
+    timeoutMs: 120000,
+  },
   fetchWebsiteOrderScreenshot: {
     request: z.object({
       settingsUrl: z.string().max(500),

@@ -1,4 +1,12 @@
-import { useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import { fileToBase64 } from "@hatch/space-sdk/client";
@@ -23,6 +31,12 @@ type HrmHome = ApiResponse<typeof api, "getHrmHome">;
 type Payslip = HrmHome["payslips"][number];
 type Employee = HrmHome["employees"][number];
 type Rules = HrmHome["rules"];
+/** AI attendance photo-read state (toggle / key / model / this
+ * login's hrm.ai_attendance permission) from getHrmHome. */
+type AiAttendanceState = HrmHome["aiAttendance"];
+type AiReadResult = NonNullable<
+  ApiResponse<typeof api, "readAttendanceSheetAi">["ai"]
+>;
 
 const inputCls =
   "w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)]";
@@ -73,22 +87,34 @@ function fmtHours(minutes: number): string {
  * only their own salary and managers/admin alike. The unlock lives
  * only in this component's state, so leaving HRM (unmount) and coming
  * back asks again, and no salary query runs before the gate passes. */
+/** HRM re-auth token issued by verifyHrmPassword when the gate
+ * passes; the AI attendance read sends it so the server enforces
+ * the password gate too. Lives only while HRM is mounted. */
+const HrmTokenContext = createContext("");
+
 function PasswordGate({ children }: { children: ReactNode }) {
   const L = useL();
   const { viewerAuth, session } = useAuth();
   const [unlocked, setUnlocked] = useState(false);
+  const [hrmToken, setHrmToken] = useState("");
   const [secret, setSecret] = useState("");
   const [error, setError] = useState("");
   const verify = useMutation({
     mutationFn: async () => await api.verifyHrmPassword({ secret, viewerAuth }),
-    onSuccess: () => {
+    onSuccess: (r) => {
       setError("");
       setSecret("");
+      setHrmToken(r.hrmToken);
       setUnlocked(true);
     },
     onError: (e) => setError(e instanceof Error ? e.message : "Error"),
   });
-  if (unlocked) return <>{children}</>;
+  if (unlocked)
+    return (
+      <HrmTokenContext.Provider value={hrmToken}>
+        {children}
+      </HrmTokenContext.Provider>
+    );
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (!session) {
@@ -353,8 +379,8 @@ function PayrollView({
       </div>
       <p className="mt-2 text-[13px] text-[var(--dim)]">
         {L(
-          "လကုန်ရင် ဝန်ထမ်းတစ်ယောက်ချင်းရဲ့ attendance စာရွက်ကို 📎 Attendance မှာ attach လုပ်ပါ — Excel/CSV import လုပ်ရင် Late / Time out / OT တွေ auto တွက်ပေးပြီး preview စစ်ပြီးမှ အတည်ပြုရပါမယ်။ ပုံ/PDF ဆို သက်သေအဖြစ် သိမ်းထားပြီး summary ဖြည့်ရပါမယ်။ Late / Time out က စာရွက်မှာ ပေါ်တဲ့ မိနစ်ပဲ နှုတ်ပါတယ်။ Day OT က စာရွက်မှာ OT မှတ်ထားပြီး တစ်ပတ် ၇ ရက် ဆက်တိုက်ဆင်းတဲ့ ရက်တွေပဲပါ။",
-          "At month end attach each person's attendance sheet via 📎 Attendance — Excel/CSV import auto-calculates Late / Time out / OT with a review preview before applying; a photo/PDF is kept as evidence with the summary entered by hand. Late / Time out deduct only the minutes the sheet shows. Day OT: only sheet-marked OT days in a 7-consecutive-day week.",
+          "လကုန်ရင် ဝန်ထမ်းတစ်ယောက်ချင်းရဲ့ attendance စာရွက်ကို 📎 Attendance မှာ attach လုပ်ပါ — ပုံ attach လုပ်ရင် AI က summary auto ဖြည့်ပေးမယ် (ပိတ်/ဖွင့် HRM Rules မှာ)၊ Excel/CSV import ကလည်း auto တွက်ပေးမယ် — နှစ်မျိုးလုံး preview စစ်ပြင်ပြီး အတည်ပြုပြီးမှ သိမ်းရပါမယ်။ PDF ဆို သက်သေအဖြစ် သိမ်းပြီး summary လက်နဲ့ ဖြည့်ရပါမယ်။ Late / Time out က စာရွက်မှာ ပေါ်တဲ့ မိနစ်ပဲ နှုတ်ပါတယ်။ Day OT က စာရွက်မှာ OT မှတ်ထားပြီး တစ်ပတ် ၇ ရက် ဆက်တိုက်ဆင်းတဲ့ ရက်တွေပဲပါ။",
+          "At month end attach each person's attendance sheet via 📎 Attendance — a photo is AI-read into the summary (on/off in HRM Rules) and Excel/CSV import auto-calculates Late / Time out / OT — both into a review preview you correct and confirm before saving; a PDF is kept as evidence with the summary entered by hand. Late / Time out deduct only the minutes the sheet shows. Day OT: only sheet-marked OT days in a 7-consecutive-day week.",
         )}
       </p>
       {notice && (
@@ -470,6 +496,7 @@ function PayrollView({
           period={period}
           rules={data.rules}
           canAttendance={data.canAttendance}
+          ai={data.aiAttendance}
           onClose={() => setEditing(null)}
           onSaved={() => {
             setEditing(null);
@@ -483,6 +510,7 @@ function PayrollView({
           payslip={sheetFor.payslip}
           period={period}
           canManage={data.canManage}
+          ai={data.aiAttendance}
           onClose={() => setSheetFor(null)}
           onChanged={invalidate}
         />
@@ -540,6 +568,7 @@ function NumField({
   hint,
   allowDecimal,
   allowNegative,
+  warn,
 }: {
   label: string;
   value: string;
@@ -547,6 +576,8 @@ function NumField({
   hint?: string;
   allowDecimal?: boolean;
   allowNegative?: boolean;
+  /** AI low-confidence value — amber highlight until edited. */
+  warn?: boolean;
 }) {
   const id = useMemo(
     () => `hrm-f-${label.replace(/[^a-z0-9]+/gi, "-")}-${Math.random().toString(36).slice(2, 7)}`,
@@ -568,7 +599,11 @@ function NumField({
               : v.replace(/[^0-9]/g, "");
           onChange(v);
         }}
-        className={`${inputCls} mt-1 tabular-nums`}
+        className={`${inputCls} mt-1 tabular-nums ${
+          warn
+            ? "border-[var(--warn)] bg-[var(--warn-bg)] font-bold"
+            : ""
+        }`}
         aria-label={label}
       />
       {hint && <p className="mt-0.5 text-xs text-[var(--dim)]">{hint}</p>}
@@ -585,6 +620,7 @@ function PayslipEditor({
   period,
   rules,
   canAttendance,
+  ai,
   onClose,
   onSaved,
 }: {
@@ -593,6 +629,7 @@ function PayslipEditor({
   period: string;
   rules: Rules;
   canAttendance: boolean;
+  ai: AiAttendanceState;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -942,6 +979,7 @@ function PayslipEditor({
           payslip={payslip}
           period={period}
           canManage={false}
+          ai={ai}
           onClose={() => setSheetOpen(false)}
           onChanged={() => qc.invalidateQueries({ queryKey: ["hrmHome"] })}
           onApplySummary={(s) => {
@@ -1649,6 +1687,16 @@ function RulesView({ data, period }: { data: HrmHome; period: string }) {
     onError: (e) => setError(e instanceof Error ? e.message : "Error"),
   });
 
+  const aiToggle = useMutation({
+    mutationFn: async (enabled: boolean) =>
+      await api.setHrmAiAttendanceEnabled({ enabled, viewerAuth }),
+    onSuccess: () => {
+      setError("");
+      qc.invalidateQueries({ queryKey: ["hrmHome"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Error"),
+  });
+
   const summary: [string, string][] = [
     [L("Late နှုတ်", "Late deduction"), `${num(r.lateRatePerMin)} Ks/min`],
     [L("Time out (အစောပြန်) နှုတ်", "Time out deduction"), `${num(r.earlyOutRatePerMin)} Ks/min`],
@@ -1662,6 +1710,11 @@ function RulesView({ data, period }: { data: HrmHome; period: string }) {
     ["Day OT", L("ကိုယ့်ပိတ်ရက် လာဆင်းတာ — attendance စာရွက်မှာ OT မှတ်ထားပြီး တစ်ပတ် ၇ ရက် ဆက်တိုက်ဆင်းမှ", "Working one's own off day — sheet-marked OT in a 7-consecutive-day week")],
     [L("Attendance စာရွက်", "Attendance sheet"), L("လကုန်ရင် တစ်ယောက်ချင်း 📎 attach လုပ်ပါ — Excel/CSV import က Late/Time out/OT auto တွက်ပေးပြီး preview စစ်ပြီးမှ အတည်ပြုရမယ်။ MIS နေ့ရဲ့ Late မနှုတ်ပါ၊ device OvTim ကို Time OT အဖြစ် မသုံးပါ (ထမင်းစား ၁ နာရီ မနှုတ်ထားလို့)။", "Attach each person's sheet at month end — Excel/CSV import auto-calculates Late/Time out/OT with a review preview before applying. MIS-day Late is never deducted; device OvTim is never Time OT (lunch not deducted).")],
     ["Payroll List", L("လအလိုက် ဝန်ထမ်းအားလုံး လစာ တစ်စာရင်းတည်း ကြည့်ပြီး Excel ထုတ်လို့ရတယ် (Admin) — လဟောင်းတွေလည်း ပြန်ကြည့်လို့ရတယ်။", "The whole month's payroll in one table with Excel export (Admin) — past months stay reviewable.")],
+    [L("AI ပုံ auto ဖတ်", "AI photo read"), data.aiAttendance.enabled
+      ? data.aiAttendance.keyConfigured
+        ? L(`ဖွင့်ထားတယ် (${data.aiAttendance.model}) — attendance ပုံ attach လုပ်ရင် AI က summary auto ဖြည့်ပေးပြီး စစ်ပြင်အတည်ပြုပြီးမှ သိမ်းရမယ်။ မသေချာတဲ့ ဂဏန်း အဝါရောင် မှတ်ပြမယ်။`, `On (${data.aiAttendance.model}) — attaching an attendance photo auto-fills the summary for review/correction before saving. Uncertain figures are highlighted amber.`)
+        : L("ဖွင့်ထားပေမယ့် API key မထည့်ရသေးဘူး — server (Render) မှာ ANTHROPIC_API_KEY ထည့်မှ အလုပ်လုပ်မယ်။ အခုတော့ လက်နဲ့ဖြည့်တဲ့ ပုံစံပဲ။", "On, but no API key yet — set ANTHROPIC_API_KEY on the server (Render) to activate. Manual entry until then.")
+      : L("ပိတ်ထားတယ် — AI လုံးဝ မဖတ်ပါ၊ credit မကုန်ပါ၊ လက်နဲ့ဖြည့်တဲ့ ပုံစံပဲ။", "Off — no AI reads, no credit use, manual entry only.")],
   ];
 
   return (
@@ -1677,6 +1730,55 @@ function RulesView({ data, period }: { data: HrmHome; period: string }) {
           ))}
         </dl>
       </section>
+      {data.canManage && (
+        <section className={cardCls} aria-label={L("AI ပုံ auto ဖတ် ပိတ်/ဖွင့်", "AI photo read on/off")}>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-base font-extrabold text-[var(--text)]">
+              🤖 {L("AI ပုံ auto ဖတ်", "AI photo auto-read")}
+            </h2>
+            <span
+              className={`rounded-full px-2 py-0.5 text-xs font-bold ${
+                data.aiAttendance.enabled
+                  ? "bg-[var(--ok-bg)] text-[var(--ok)]"
+                  : "bg-[var(--warn-bg)] text-[var(--warn)]"
+              }`}
+            >
+              {data.aiAttendance.enabled ? L("ဖွင့်ထားတယ် (ON)", "ON") : L("ပိတ်ထားတယ် (OFF)", "OFF")}
+            </span>
+            <button
+              type="button"
+              disabled={aiToggle.isPending}
+              onClick={() => aiToggle.mutate(!data.aiAttendance.enabled)}
+              aria-pressed={data.aiAttendance.enabled}
+              aria-label={L("AI ပုံ auto ဖတ် ပိတ်/ဖွင့် ခလုတ်", "Toggle AI photo auto-read")}
+              className={`${data.aiAttendance.enabled ? btnGhost : btnPrimary} ml-auto`}
+            >
+              {aiToggle.isPending
+                ? L("ပြောင်းနေပါတယ်…", "Switching…")
+                : data.aiAttendance.enabled
+                  ? L("AI ပိတ်မယ်", "Turn AI off")
+                  : L("AI ဖွင့်မယ်", "Turn AI on")}
+            </button>
+          </div>
+          <p className="mt-2 text-sm text-[var(--dim)]">
+            {data.aiAttendance.keyConfigured
+              ? L(
+                  `API key ထည့်ထားပြီး (${data.aiAttendance.model}) — attendance ပုံ attach လုပ်ရင် AI က လက်ရေးအကျဉ်းကို အဓိကထားဖတ်ပြီး summary auto ဖြည့်ပေးမယ်၊ စစ်ပြင်ပြီး အတည်ပြုပြီးမှ သိမ်းရမယ်။ ပိတ်လိုက်ရင် AI လုံးဝ မဖတ်တော့ဘူး၊ credit မကုန်ဘူး၊ လက်နဲ့ဖြည့်တဲ့ ပုံစံပဲ ပြန်ဖြစ်မယ်။ ပုံက Anthropic (Claude) ဆီ ပို့ရတာမို့ ဝန်ထမ်း နာမည်/အလုပ်ချိန်တွေ ပါသွားမယ် (လစာ ပမာဏ မပါပါ)။`,
+                  `API key is set (${data.aiAttendance.model}) — attaching an attendance photo lets AI read it (handwritten summary first) and auto-fill the summary for your review/correction before saving. Turning it off stops all AI reads and credit use; manual entry only. The photo is sent to Anthropic (Claude), so the employee name/work times leave the server (no salary amounts).`,
+                )
+              : L(
+                  "API key မထည့်ရသေးဘူး — Render မှာ ANTHROPIC_API_KEY (POS အတွက် သီးသန့် key) ထည့်ပြီးမှ AI အလုပ်လုပ်မယ်။ Key မရှိသေးသရွေ့ ခလုတ် ဖွင့်ထားလည်း ဘာမှ မဖြစ်ပါ၊ credit မကုန်ပါ၊ လက်နဲ့ဖြည့်တဲ့ ပုံစံပဲ။ Key ကို chat မှာ မပို့ပါနဲ့ — Render မှာပဲ ကိုယ်တိုင် ထည့်ပါ။",
+                  "API key မထည့်ရသေးဘူး (not set yet) — set ANTHROPIC_API_KEY (a separate POS key) on Render to activate AI. Until then the switch does nothing, no credit is used, and manual entry works as now. Never send the key in chat — set it on Render yourself.",
+                )}
+          </p>
+          <p className="mt-1 text-xs text-[var(--dim)]">
+            {L(
+              "AI ဖတ်ခွင့်က Roles မှာ hrm.ai_attendance သီးသန့် ခလုတ် ရှိတယ် (Admin ပဲ ပုံမှန်) — ဖတ်တိုင်း ဘယ်သူ/ဘယ်အချိန် မှတ်တမ်း ကျန်မယ်။",
+              "Triggering an AI read needs its own Roles toggle, hrm.ai_attendance (Admin by default) — every read is logged with who/when.",
+            )}
+          </p>
+        </section>
+      )}
       {data.canManage && (
         <section className={cardCls} aria-label={L("HRM Rules ပြင်ရန်", "Edit HRM rules")}>
           <h2 className="text-base font-extrabold text-[var(--text)]">{L("နှုန်းတွေ ပြင်ရန်", "Edit rates")}</h2>
@@ -1741,6 +1843,7 @@ function AttendanceSheetPanel({
   payslip,
   period,
   canManage,
+  ai,
   onClose,
   onChanged,
   onApplySummary,
@@ -1749,6 +1852,7 @@ function AttendanceSheetPanel({
   payslip: Payslip | null;
   period: string;
   canManage: boolean;
+  ai: AiAttendanceState;
   onClose: () => void;
   onChanged: () => void;
   onApplySummary?: (s: {
@@ -1763,9 +1867,18 @@ function AttendanceSheetPanel({
 }) {
   const L = useL();
   const { viewerAuth } = useAuth();
+  const hrmToken = useContext(HrmTokenContext);
   const fileRef = useRef<HTMLInputElement>(null);
   const [sheet, setSheet] = useState(payslip?.attendanceSheet ?? null);
   const [busy, setBusy] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiResult, setAiResult] = useState<AiReadResult | null>(null);
+  const [aiLow, setAiLow] = useState<string[]>([]);
+  const [lastPhoto, setLastPhoto] = useState<{
+    dataBase64: string;
+    mimeType: string;
+    name: string;
+  } | null>(null);
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [applied, setApplied] = useState(false);
@@ -1782,7 +1895,73 @@ function AttendanceSheetPanel({
     return Number.isFinite(x) ? x : 0;
   };
 
+  const clearAi = () => {
+    setAiResult(null);
+    setAiLow([]);
+  };
+  const touch = (key: string) =>
+    setAiLow((prev) => prev.filter((k) => k !== key));
+
+  /** AI preview: fill the same summary fields from the AI read.
+   * Low-confidence (or unreadable) figures keep the current
+   * payslip value and stay amber-highlighted until edited —
+   * nothing applies until the Admin confirms below. */
+  const showAiSummary = (r: AiReadResult) => {
+    const cur = {
+      presentDays: payslip?.presentDays ?? 0,
+      unpaidLeaveDays: payslip?.unpaidLeaveDays ?? 0,
+      paidLeaveDays: payslip?.paidLeaveDays ?? 0,
+      lateMinutes: payslip?.lateMinutes ?? 0,
+      earlyOutMinutes: payslip?.earlyOutMinutes ?? 0,
+      timeOtMinutes: payslip?.timeOtMinutes ?? 0,
+      dayOtMinutes: payslip?.dayOtMinutes ?? 0,
+    };
+    const pick = (
+      f: { value: number | null; confidence: string },
+      fallback: number,
+    ) => (f.value === null ? fallback : f.value);
+    const low: string[] = [];
+    const mark = (
+      key: string,
+      f: { value: number | null; confidence: string },
+    ) => {
+      if (f.confidence === "low" || f.value === null) low.push(key);
+    };
+    mark("presentDays", r.presentDays);
+    mark("unpaidLeaveDays", r.unpaidLeaveDays);
+    mark("paidLeaveDays", r.paidLeaveDays);
+    mark("lateMinutes", r.lateMinutes);
+    mark("earlyOutMinutes", r.timeOutMinutes);
+    mark("timeOtMinutes", r.timeOtMinutes);
+    mark("dayOtMinutes", r.dayOtDays);
+    const dayOtMinutes =
+      r.dayOtDays.value === null
+        ? cur.dayOtMinutes
+        : Math.round(r.dayOtDays.value * 480);
+    const timeOtMinutes = Math.round(pick(r.timeOtMinutes, cur.timeOtMinutes));
+    const earlyOutMinutes = Math.round(
+      pick(r.timeOutMinutes, cur.earlyOutMinutes),
+    );
+    setExtract(null);
+    setSummary(null);
+    setAiResult(r);
+    setAiLow(low);
+    setDraft({
+      presentDays: String(pick(r.presentDays, cur.presentDays)),
+      unpaidLeaveDays: String(pick(r.unpaidLeaveDays, cur.unpaidLeaveDays)),
+      paidLeaveDays: String(pick(r.paidLeaveDays, cur.paidLeaveDays)),
+      lateMinutes: String(Math.round(pick(r.lateMinutes, cur.lateMinutes))),
+      earlyOutMinutes: String(earlyOutMinutes),
+      timeOtMinutes: String(timeOtMinutes),
+      dayOtMinutes: String(dayOtMinutes),
+    });
+    setDayOtDaysStr(String(dayOtMinutes / 480));
+    setTimeOtHoursStr(String(timeOtMinutes / 60));
+    setEarlyHoursStr(String(earlyOutMinutes / 60));
+  };
+
   const showSummary = (ex: AttendanceExtract, handwrittenTrusted = true) => {
+    clearAi();
     const s = summarizeAttendance(ex, {
       employeeName: employee.name,
       period,
@@ -1805,6 +1984,7 @@ function AttendanceSheetPanel({
   };
 
   const manualSummary = () => {
+    clearAi();
     setExtract(null);
     setSummary(null);
     setDraft({
@@ -1839,7 +2019,10 @@ function AttendanceSheetPanel({
     const lower = file.name.toLowerCase();
     const isSpreadsheet =
       lower.endsWith(".xlsx") || lower.endsWith(".xls") || lower.endsWith(".csv");
-    const isPhoto = file.type === "image/jpeg" || file.type === "image/png";
+    const isPhoto =
+      file.type === "image/jpeg" ||
+      file.type === "image/png" ||
+      file.type === "image/webp";
     setBusy(true);
     try {
       const { dataBase64, mimeType } = await fileToBase64(file);
@@ -1851,17 +2034,24 @@ function AttendanceSheetPanel({
             : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         : mimeType;
       if (isPhoto) {
-        const r = await api.analyzeAttendanceSheet({
-          userId: employee.id,
-          period,
-          file: { dataBase64, mimeType, name: file.name },
-          viewerAuth,
-        });
-        setSheet({ ...r.sheet, by: "", at: null });
-        if (r.extracted) showSummary(r.extracted, false);
-        else manualSummary();
-        setNote(r.note);
-        onChanged();
+        setLastPhoto({ dataBase64, mimeType, name: file.name });
+        setAiBusy(true);
+        try {
+          const r = await api.analyzeAttendanceSheet({
+            userId: employee.id,
+            period,
+            file: { dataBase64, mimeType, name: file.name },
+            hrmToken,
+            viewerAuth,
+          });
+          setSheet({ ...r.sheet, by: "", at: null });
+          if (r.ai) showAiSummary(r.ai);
+          else manualSummary();
+          setNote(r.note);
+          onChanged();
+        } finally {
+          setAiBusy(false);
+        }
         return;
       }
       // PDF / WebP / Excel / CSV: attach as evidence first.
@@ -1934,12 +2124,62 @@ function AttendanceSheetPanel({
         viewerAuth,
       }),
     onSuccess: () => {
+      clearAi();
+      setLastPhoto(null);
       setSheet(null);
       setNote(L("စာရွက် ဖြုတ်ပြီးပါပြီ", "Sheet removed"));
       onChanged();
     },
     onError: (e) => setError(e instanceof Error ? e.message : "Error"),
   });
+
+  /** "AI နဲ့ ဖတ်မယ်" on an attached photo / retry after a failed
+   * read. Bytes come from the last picked photo, else by fetching
+   * the attached image (ctx.blobs has no read-bytes API server-side). */
+  async function runAiRead() {
+    setError("");
+    setAiBusy(true);
+    try {
+      let photo = lastPhoto;
+      if (!photo && sheet?.mime.startsWith("image/")) {
+        const res = await fetch(sheet.url);
+        if (!res.ok) throw new Error("fetch failed");
+        const blob = await res.blob();
+        const f = new File([blob], sheet.name, { type: sheet.mime });
+        const { dataBase64, mimeType } = await fileToBase64(f);
+        photo = { dataBase64, mimeType, name: sheet.name };
+        setLastPhoto(photo);
+      }
+      if (!photo) {
+        setError(
+          L(
+            "ပုံ မတွေ့ပါ — စာရွက် ပုံ အရင် attach လုပ်ပါ",
+            "No photo found — attach the sheet photo first",
+          ),
+        );
+        return;
+      }
+      const r = await api.readAttendanceSheetAi({
+        userId: employee.id,
+        period,
+        file: photo,
+        hrmToken,
+        viewerAuth,
+      });
+      if (r.ai) showAiSummary(r.ai);
+      else if (!draft) manualSummary();
+      setNote(r.note);
+    } catch {
+      setError(
+        L(
+          "AI ဖတ်ဖို့ ပုံ ယူလို့ မရပါ — ပုံကို ပြန် attach လုပ်ပြီး စမ်းပါ၊ ဒါမှမဟုတ် summary ကို လက်နဲ့ ဖြည့်ပါ။",
+          "Could not load the photo for AI read — re-attach it and retry, or fill the summary by hand.",
+        ),
+      );
+    } finally {
+      setAiBusy(false);
+    }
+  }
 
   const applySave = useMutation({
     mutationFn: async (s: {
@@ -2020,8 +2260,8 @@ function AttendanceSheetPanel({
     >
       <p className="text-sm text-[var(--dim)]">
         {L(
-          "ဝန်ထမ်းက ကိုယ့်စာရွက် ပြန်စစ်ပြီး အောက်မှာ လက်ရေးအကျဉ်း (Day OT · Time OT · Late · Unpaid Leave · Time out) ရေးထားတဲ့ ပုံ/PDF ကို attach လုပ်ပါ — ပုံကြည့်ပြီး အဲ့ဂဏန်းတွေ ဖြည့်လိုက်ရင် လစာ auto တွက်ပါမယ်။ Excel/CSV import ဆို printed အတန်းတွေကနေ auto တွက်ပြီး preview ပြပါမယ်။ ဘာမှ မျက်စိမှိတ် မသိမ်းပါ။",
-          "Attach the photo/PDF of the sheet the staff member re-checked, with their handwritten summary at the bottom (Day OT · Time OT · Late · Unpaid Leave · Time out) — type those figures beside the photo and the payslip auto-calculates. Excel/CSV import computes from the printed rows into a preview. Nothing saves blind.",
+          "ဝန်ထမ်းက ကိုယ့်စာရွက် ပြန်စစ်ပြီး အောက်မှာ လက်ရေးအကျဉ်း (Day OT · Time OT · Late · Unpaid Leave · Time out) ရေးထားတဲ့ ပုံ/PDF ကို attach လုပ်ပါ — AI က ပုံဖတ်ပြီး အဲ့ဂဏန်းတွေ auto ဖြည့်ပေးမယ် (မသေချာတာ အဝါရောင် မှတ်ပြမယ်) — ပုံနဲ့ တိုက်စစ်ပြင်ပြီး အတည်ပြုမှ လစာ auto တွက်သိမ်းပါမယ်။ Excel/CSV import ဆိုလည်း printed အတန်းတွေကနေ auto တွက်ပြီး preview ပြပါမယ်။ ဘာမှ မျက်စိမှိတ် မသိမ်းပါ။",
+          "Attach the photo/PDF of the sheet the staff member re-checked, with their handwritten summary at the bottom (Day OT · Time OT · Late · Unpaid Leave · Time out) — AI reads the photo and auto-fills the summary (handwritten figures first, uncertain ones highlighted), you check/correct beside the photo, and confirming auto-calculates the payslip. Excel/CSV import computes from the printed rows into the same preview. Nothing saves blind.",
         )}
       </p>
 
@@ -2071,7 +2311,9 @@ function AttendanceSheetPanel({
           className={btnPrimary}
         >
           {busy
-            ? L("ဖတ်နေပါတယ်…", "Reading…")
+            ? aiBusy
+              ? L("AI ဖတ်နေပါတယ်… (၁၀–၃၀ စက္ကန့်)", "AI reading… (10–30s)")
+              : L("ဖတ်နေပါတယ်…", "Reading…")
             : sheet
               ? L("စာရွက် အသစ် တင်/import", "Upload / import new sheet")
               : L("စာရွက် တင်/import လုပ်မယ်", "Upload / import sheet")}
@@ -2086,6 +2328,60 @@ function AttendanceSheetPanel({
           "Photo (JPG/PNG) · PDF · Excel (.xlsx/.xls) · CSV — the fingerprint report with Date/ArrTim/LateHrs/EarlHrs/PrsAbs columns.",
         )}
       </p>
+
+      <div className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="text-sm font-bold text-[var(--text)]">
+            🤖 {L("AI ပုံ auto ဖတ်", "AI photo auto-read")}
+          </p>
+          <button
+            type="button"
+            disabled={
+              busy ||
+              aiBusy ||
+              !ai.enabled ||
+              !ai.keyConfigured ||
+              !ai.canUse ||
+              !(sheet?.mime.startsWith("image/") || lastPhoto)
+            }
+            onClick={() => void runAiRead()}
+            className={`${btnGhost} ml-auto`}
+            aria-label={L("AI နဲ့ attendance ပုံ ဖတ်မယ်", "Read attendance photo with AI")}
+          >
+            {aiBusy
+              ? L("AI ဖတ်နေပါတယ်… (၁၀–၃၀ စက္ကန့် ကြာနိုင်တယ်)", "AI reading… (may take 10–30s)")
+              : aiResult
+                ? L("AI ပြန်ဖတ်မယ်", "Re-read with AI")
+                : L("AI နဲ့ ဖတ်မယ်", "Read with AI")}
+          </button>
+        </div>
+        <p className="mt-1 text-xs text-[var(--dim)]">
+          {!ai.enabled
+            ? L(
+                "AI ပိတ်ထားပါတယ် — HRM Rules မှာ ပြန်ဖွင့်လို့ရတယ်။ အခုတော့ လက်နဲ့ဖြည့်တဲ့ ပုံစံပဲ၊ credit မကုန်ပါ။",
+                "AI is off — turn it on in HRM Rules. Manual entry only for now, no credit use.",
+              )
+            : !ai.keyConfigured
+              ? L(
+                  "API key မထည့်ရသေးဘူး — Render မှာ ANTHROPIC_API_KEY ထည့်ပြီးမှ AI ဖတ်လို့ ရပါမယ်။ အခုတော့ လက်နဲ့ဖြည့်ပါ။",
+                  "API key မထည့်ရသေးဘူး — set ANTHROPIC_API_KEY on Render first. Fill by hand for now.",
+                )
+              : !ai.canUse
+                ? L(
+                    "ဒီ account မှာ AI ဖတ်ခွင့် မရှိပါ (hrm.ai_attendance) — လက်နဲ့ဖြည့်ပါ။",
+                    "This account cannot trigger AI reads (hrm.ai_attendance) — fill by hand.",
+                  )
+                : sheet?.mime.startsWith("image/") || lastPhoto
+                  ? L(
+                      "ပုံ attach လုပ်ရင် AI က လက်ရေးအကျဉ်းကို အဓိကထားဖတ်ပြီး summary auto ဖြည့်ပေးမယ် — စစ်ပြင်ပြီး အတည်ပြုပြီးမှ သိမ်းရမယ်။ MIS နေ့ Late မနှုတ်ပါ၊ OvTim ကို Time OT အဖြစ် မသုံးပါ။",
+                      "Attaching a photo lets AI read it (handwritten summary first) and auto-fill the summary — check, correct, then confirm to save. MIS-day Late is excluded; OvTim is never Time OT.",
+                    )
+                  : L(
+                      "ပုံ attach လုပ်လိုက်ရင် AI က summary auto ဖြည့်ပေးမယ် — စစ်ပြင်အတည်ပြုပြီးမှ သိမ်းရမယ်။",
+                      "Attach a photo and AI auto-fills the summary — review and confirm before saving.",
+                    )}
+        </p>
+      </div>
 
       {note && (
         <p className="mt-3 rounded-lg bg-[var(--ok-bg)] px-3 py-2 text-sm font-semibold text-[var(--ok)]">{note}</p>
@@ -2115,6 +2411,37 @@ function AttendanceSheetPanel({
           <h3 className="text-sm font-extrabold text-[var(--text)]">
             {L("Summary preview — စစ်ပြီး ပြင်လို့ရပါတယ်", "Summary preview — check and edit")}
           </h3>
+          {aiResult && (
+            <div className="mt-2 space-y-1.5">
+              <p className="rounded-lg bg-[var(--ok-bg)] px-3 py-2 text-[13px] font-semibold text-[var(--ok)]">
+                🤖{" "}
+                {L(
+                  `AI ဖြည့်ထားတာပါ (${aiResult.model}) — ပုံနဲ့ တိုက်စစ်ပြီး မှားနေရင် ပြင်ပါ၊ အတည်ပြုပြီးမှ သိမ်းပါမယ်။`,
+                  `Filled by AI (${aiResult.model}) — check against the photo, correct anything wrong, then confirm to save.`,
+                )}
+                {aiLow.length > 0
+                  ? L(
+                      " အဝါရောင် မှတ်ထားတဲ့ ဂဏန်းတွေက မသေချာလို့ သေချာ စစ်ပါ။",
+                      " Amber figures are uncertain — check them carefully.",
+                    )
+                  : ""}
+              </p>
+              {aiResult.handwrittenText.trim() && (
+                <p className="rounded-lg bg-[var(--surface)] px-3 py-2 text-[13px] text-[var(--dim)]">
+                  {L("လက်ရေးအကျဉ်း (AI ဖတ်မိတာ)", "Handwritten summary (as AI read it)")}: "
+                  {aiResult.handwrittenText.trim()}"
+                </p>
+              )}
+              {aiResult.warnings.map((w, i) => (
+                <p
+                  key={i}
+                  className="rounded-lg bg-[var(--warn-bg)] px-3 py-2 text-[13px] font-semibold text-[var(--warn)]"
+                >
+                  ⚠ {w}
+                </p>
+              ))}
+            </div>
+          )}
           {summary && summary.flags.length > 0 && (
             <ul className="mt-2 space-y-1.5">
               {summary.flags.map((f, i) => (
@@ -2146,7 +2473,9 @@ function AttendanceSheetPanel({
             <NumField
               label={L("Day OT (ရက် × ၈ နာရီ)", "Day OT (days × 8 hr)")}
               value={dayOtDaysStr}
+              warn={aiLow.includes("dayOtMinutes")}
               onChange={(v) => {
+                touch("dayOtMinutes");
                 setDayOtDaysStr(v);
                 setDraft({ ...draft, dayOtMinutes: String(Math.round(n(v) * 480)) });
               }}
@@ -2156,7 +2485,9 @@ function AttendanceSheetPanel({
             <NumField
               label={L("Day OT (မိနစ်)", "Day OT (minutes)")}
               value={draft.dayOtMinutes}
+              warn={aiLow.includes("dayOtMinutes")}
               onChange={(v) => {
+                touch("dayOtMinutes");
                 setDraft({ ...draft, dayOtMinutes: v });
                 setDayOtDaysStr(String(n(v) / 480));
               }}
@@ -2164,7 +2495,9 @@ function AttendanceSheetPanel({
             <NumField
               label={L("Time OT (နာရီ)", "Time OT (hours)")}
               value={timeOtHoursStr}
+              warn={aiLow.includes("timeOtMinutes")}
               onChange={(v) => {
+                touch("timeOtMinutes");
                 setTimeOtHoursStr(v);
                 setDraft({ ...draft, timeOtMinutes: String(Math.round(n(v) * 60)) });
               }}
@@ -2174,7 +2507,9 @@ function AttendanceSheetPanel({
             <NumField
               label={L("Time OT (မိနစ်)", "Time OT (minutes)")}
               value={draft.timeOtMinutes}
+              warn={aiLow.includes("timeOtMinutes")}
               onChange={(v) => {
+                touch("timeOtMinutes");
                 setDraft({ ...draft, timeOtMinutes: v });
                 setTimeOtHoursStr(String(n(v) / 60));
               }}
@@ -2182,13 +2517,19 @@ function AttendanceSheetPanel({
             <NumField
               label={L("Late စုစုပေါင်း (မိနစ်)", "Late total (minutes)")}
               value={draft.lateMinutes}
-              onChange={(v) => setDraft({ ...draft, lateMinutes: v })}
+              warn={aiLow.includes("lateMinutes")}
+              onChange={(v) => {
+                touch("lateMinutes");
+                setDraft({ ...draft, lateMinutes: v });
+              }}
               hint={summary && summary.computed.misDays > 0 ? L("MIS နေ့ မပါပါ", "MIS days excluded") : undefined}
             />
             <NumField
               label={L("Time out (နာရီ)", "Time out (hours)")}
               value={earlyHoursStr}
+              warn={aiLow.includes("earlyOutMinutes")}
               onChange={(v) => {
+                touch("earlyOutMinutes");
                 setEarlyHoursStr(v);
                 setDraft({ ...draft, earlyOutMinutes: String(Math.round(n(v) * 60)) });
               }}
@@ -2198,7 +2539,9 @@ function AttendanceSheetPanel({
             <NumField
               label={L("Time out / EarlHrs (မိနစ်)", "Time out / EarlHrs (minutes)")}
               value={draft.earlyOutMinutes}
+              warn={aiLow.includes("earlyOutMinutes")}
               onChange={(v) => {
+                touch("earlyOutMinutes");
                 setDraft({ ...draft, earlyOutMinutes: v });
                 setEarlyHoursStr(String(n(v) / 60));
               }}
@@ -2206,19 +2549,31 @@ function AttendanceSheetPanel({
             <NumField
               label={L("Unpaid Leave (ရက်)", "Unpaid leave (days)")}
               value={draft.unpaidLeaveDays}
-              onChange={(v) => setDraft({ ...draft, unpaidLeaveDays: v })}
+              warn={aiLow.includes("unpaidLeaveDays")}
+              onChange={(v) => {
+                touch("unpaidLeaveDays");
+                setDraft({ ...draft, unpaidLeaveDays: v });
+              }}
               allowDecimal
             />
             <NumField
               label={L("လာရက် (POW အပါ)", "Present days (incl. POW)")}
               value={draft.presentDays}
-              onChange={(v) => setDraft({ ...draft, presentDays: v })}
+              warn={aiLow.includes("presentDays")}
+              onChange={(v) => {
+                touch("presentDays");
+                setDraft({ ...draft, presentDays: v });
+              }}
               allowDecimal
             />
             <NumField
               label={L("လစာနဲ့ ခွင့် (ရက်)", "Paid leave (days)")}
               value={draft.paidLeaveDays}
-              onChange={(v) => setDraft({ ...draft, paidLeaveDays: v })}
+              warn={aiLow.includes("paidLeaveDays")}
+              onChange={(v) => {
+                touch("paidLeaveDays");
+                setDraft({ ...draft, paidLeaveDays: v });
+              }}
               allowDecimal
             />
           </div>

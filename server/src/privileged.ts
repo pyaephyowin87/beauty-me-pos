@@ -47,6 +47,24 @@
 // fetchWebsiteOrderScreenshot fetches the bytes here with the
 // header and hands them back base64; action code caches them as an
 // owned blob and staff view the cached copy.
+//
+// HRM AI attendance read (Pyae, 2026-12-12 — "ပိတ်ခလုတ်ပါပါ
+// ဆောက်ပေး"): readAttendanceSheetAi sends ONE attendance-sheet
+// photo to the Anthropic Messages API (Claude vision) and returns
+// the raw response body; action code parses/validates the
+// structured tool result and turns it into an editable preview —
+// nothing is saved from the AI read without Admin confirmation.
+// The API key is read ONLY here, from the server env
+// ANTHROPIC_API_KEY (Pyae creates a separate POS key on his
+// existing Anthropic account and sets it on Render himself — it is
+// never stored in the DB, settings or code, and never crosses back
+// into action code). No key → configured:false and NO network call
+// (manual summary entry works exactly as before). Model from env
+// ANTHROPIC_MODEL, default a cost-efficient vision model. The
+// Admin on/off toggle + hrm.ai_attendance permission + HRM
+// password re-auth are enforced in action code BEFORE this handler
+// is ever invoked, so toggle OFF means zero API calls / zero
+// credit use. Removing the env key disables the feature fully.
 
 import {
 definePrivilegedContracts,
@@ -158,6 +176,33 @@ export const websiteSyncContracts = definePrivilegedContracts({
     }),
     timeoutMs: 15000,
   },
+  anthropicEnvInfo: {
+    request: z.object({}),
+    response: z.object({
+      keyConfigured: z.boolean(),
+      model: z.string(),
+    }),
+  },
+  readAttendanceSheetAi: {
+    request: z.object({
+      // Photo bytes as base64 (JPEG/PNG/WebP, same cap the attach
+      // action accepts). The prompt (rules + expected employee /
+      // month) is built in action code; the key never leaves here.
+      dataBase64: z.string().min(1).max(14000000),
+      mimeType: z.enum(["image/jpeg", "image/png", "image/webp"]),
+      prompt: z.string().min(1).max(8000),
+    }),
+    response: z.object({
+      configured: z.boolean(),
+      status: z.number(),
+      // Raw Anthropic response body (action code parses the
+      // tool_use block); capped well above a summary payload.
+      body: z.string().max(200000),
+      model: z.string(),
+    }),
+    // Vision read of a dense sheet can take 10–30s+.
+    timeoutMs: 120000,
+  },
   fetchWebsiteOrderScreenshot: {
     request: z.object({
       settingsUrl: z.string().max(500),
@@ -258,6 +303,78 @@ async function pushToWebsite(
     };
   }
 }
+
+/** Anthropic config from the server env ONLY: ANTHROPIC_API_KEY
+ * (Pyae's separate POS key) + optional ANTHROPIC_MODEL override.
+ * Default model: a cost-efficient Claude vision model — one sheet
+ * read costs cents; the Admin confirms every figure before save. */
+function anthropicConfig(): { apiKey: string; model: string } {
+  return {
+    apiKey: (process.env.ANTHROPIC_API_KEY ?? "").trim(),
+    model:
+      (process.env.ANTHROPIC_MODEL ?? "").trim() || "claude-sonnet-4-5",
+  };
+}
+
+/** Structured-output tool the model must answer through: one field
+ * object per summary figure (value + confidence + where it came
+ * from) so the preview can highlight uncertain values, plus the
+ * warnings list. Action code re-validates every value with zod —
+ * this schema only guides the model. */
+const ATTENDANCE_AI_TOOL = {
+  name: "record_attendance_summary",
+  description:
+    "Record the attendance summary read from the sheet photo, with a confidence and source per figure and any warnings for the Admin.",
+  input_schema: {
+    type: "object",
+    properties: {
+      employeeName: { type: "string" },
+      empCode: { type: "string" },
+      reportFrom: { type: "string" },
+      reportTo: { type: "string" },
+      handwrittenText: { type: "string" },
+      presentDays: { $ref: "#/$defs/field" },
+      unpaidLeaveDays: { $ref: "#/$defs/field" },
+      paidLeaveDays: { $ref: "#/$defs/field" },
+      lateMinutes: { $ref: "#/$defs/field" },
+      timeOutMinutes: { $ref: "#/$defs/field" },
+      timeOtMinutes: { $ref: "#/$defs/field" },
+      dayOtDays: { $ref: "#/$defs/field" },
+      misDays: { type: "array", items: { type: "string" } },
+      warnings: { type: "array", items: { type: "string" } },
+    },
+    required: [
+      "employeeName",
+      "empCode",
+      "reportFrom",
+      "reportTo",
+      "handwrittenText",
+      "presentDays",
+      "unpaidLeaveDays",
+      "paidLeaveDays",
+      "lateMinutes",
+      "timeOutMinutes",
+      "timeOtMinutes",
+      "dayOtDays",
+      "misDays",
+      "warnings",
+    ],
+    $defs: {
+      field: {
+        type: "object",
+        properties: {
+          value: { type: ["number", "null"] },
+          confidence: { type: "string", enum: ["high", "low"] },
+          source: {
+            type: "string",
+            enum: ["handwritten", "printed", "computed", "unknown"],
+          },
+        },
+        required: ["value", "confidence", "source"],
+      },
+    },
+  },
+} as const;
 
 export const websiteSyncHandlers = definePrivilegedHandlers(
   websiteSyncContracts,
@@ -430,6 +547,62 @@ export const websiteSyncHandlers = definePrivilegedHandlers(
           contentType: "",
           dataBase64: "",
           body: e instanceof Error ? e.message : "website ကို ဆက်သွယ်လို့ မရပါ",
+        };
+      }
+    },
+    async anthropicEnvInfo() {
+      const { apiKey, model } = anthropicConfig();
+      return { keyConfigured: apiKey !== "", model };
+    },
+    async readAttendanceSheetAi(args) {
+      const { apiKey, model } = anthropicConfig();
+      // No key → refuse with configured:false, NO network call.
+      if (!apiKey)
+        return { configured: false, status: 0, body: "", model };
+      try {
+        const res = await fetch("https://api.anthropic.com/v1/messages", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-api-key": apiKey,
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify({
+            model,
+            max_tokens: 2000,
+            temperature: 0,
+            tools: [ATTENDANCE_AI_TOOL],
+            tool_choice: {
+              type: "tool",
+              name: "record_attendance_summary",
+            },
+            messages: [
+              {
+                role: "user",
+                content: [
+                  {
+                    type: "image",
+                    source: {
+                      type: "base64",
+                      media_type: args.mimeType,
+                      data: args.dataBase64,
+                    },
+                  },
+                  { type: "text", text: args.prompt },
+                ],
+              },
+            ],
+          }),
+          signal: AbortSignal.timeout(110000),
+        });
+        const body = (await res.text()).slice(0, 200000);
+        return { configured: true, status: res.status, body, model };
+      } catch (e) {
+        return {
+          configured: true,
+          status: 0,
+          body: e instanceof Error ? e.message : "AI ကို ဆက်သွယ်လို့ မရပါ",
+          model,
         };
       }
     },

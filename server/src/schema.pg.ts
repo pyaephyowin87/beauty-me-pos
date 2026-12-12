@@ -1499,6 +1499,11 @@ export const leaveRequests = pgTable("leave_requests", {
   decidedById: integer("decided_by_id"),
   decidedAt: timestampMs("decided_at"),
   rejectReason: text("reject_reason").notNull().default(""),
+  // On-behalf submit (Pyae, 2026-12-12): when an Admin/Manager submits
+  // leave for a staff member, the submitter's name + id are stamped
+  // here and shown as "… တင်ပေးထား"; self-requests leave both empty.
+  submittedBy: text("submitted_by").notNull().default(""),
+  submittedById: integer("submitted_by_id"),
   createdAt: timestampMs("created_at")
     .notNull()
     .$defaultFn(() => new Date()),

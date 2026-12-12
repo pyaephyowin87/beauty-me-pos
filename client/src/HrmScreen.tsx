@@ -267,7 +267,11 @@ function HrmContent() {
   const showPayroll =
     !!data && (data.canViewAll || data.canFine || data.canAttendance);
   const showLeave =
-    !!data && (data.canLeaveRequest || data.canLeaveApprove || data.canLeaveSummary);
+    !!data &&
+    (data.canLeaveRequest ||
+      data.canLeaveApprove ||
+      data.canLeaveSummary ||
+      data.canLeaveOnBehalf);
   const effectiveView: HrmView =
     view === "payroll" && data && !showPayroll
       ? showLeave

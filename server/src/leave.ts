@@ -96,18 +96,42 @@ export function leaveDayCount(startDate: string, endDate: string): number {
 /** Request guard shared by the action and its tests: returns the
  * Burmese refusal, or null when the request may proceed. Identity
  * (logged-in), permanent status and the medical clinic-paper
- * attachment are all hard requirements. */
+ * attachment are all hard requirements. On-behalf requests (Admin /
+ * Manager submitting for a staff member, Pyae 2026-12-12) additionally
+ * need the hrm.leave_on_behalf permission, and the permanent refusal
+ * names the staff member being submitted for. */
 export function leaveRequestRefusal(input: {
   loggedIn: boolean;
   isPermanent: boolean;
   type: LeaveType;
   hasAttachment: boolean;
+  onBehalf?: boolean;
+  hasOnBehalfPermission?: boolean;
+  targetName?: string;
 }): string | null {
   if (!input.loggedIn)
     return "Login session ကုန်သွားပါပြီ — Logout လုပ်ပြီး ပြန် Login ဝင်ပါ";
+  if (input.onBehalf && !input.hasOnBehalfPermission)
+    return "ဝန်ထမ်းကိုယ်စား Leave တင်ပေးခွင့် မရှိပါ — hrm.leave_on_behalf permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)";
   if (!input.isPermanent)
-    return "Permanent ဝန်ထမ်းပဲ Annual / Medical Leave ရပါတယ် — Admin ကို Salary Setup မှာ Permanent သတ်မှတ်ခိုင်းပါ";
+    return input.onBehalf && input.targetName
+      ? `${input.targetName} က Permanent ဝန်ထမ်း မဟုတ်ပါ — Permanent ဝန်ထမ်းပဲ Annual / Medical Leave ရပါတယ် (Salary Setup မှာ Permanent သတ်မှတ်ပါ)`
+      : "Permanent ဝန်ထမ်းပဲ Annual / Medical Leave ရပါတယ် — Admin ကို Salary Setup မှာ Permanent သတ်မှတ်ခိုင်းပါ";
   if (input.type === "medical" && !input.hasAttachment)
     return "Medical Leave ဆို ဆေးခန်းပြထားတဲ့ စာရွက် ပုံ attach လုပ်ရပါမယ်";
   return null;
+}
+
+/** Who submitted a leave request, stamped on the row: the submitter's
+ * name + id only when they submitted on behalf of ANOTHER staff
+ * member (shown as "… တင်ပေးထား" on the approval card, the staff
+ * member's history and the Leave Summary detail). A self-request
+ * stamps nothing. */
+export function leaveSubmittedBy(
+  login: { id: number; name: string },
+  targetUserId: number,
+): { submittedBy: string; submittedById: number | null } {
+  if (targetUserId === login.id)
+    return { submittedBy: "", submittedById: null };
+  return { submittedBy: login.name, submittedById: login.id };
 }

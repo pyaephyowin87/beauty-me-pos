@@ -47,6 +47,7 @@ import {
   clinicReimbursement,
   leaveDayCount,
   leaveRequestRefusal,
+  leaveSubmittedBy,
   splitLeaveDays,
   LEAVE_ENTITLEMENT_DAYS,
   type LeaveType,
@@ -1184,13 +1185,23 @@ const PERMISSION_SECTIONS: {
       { key: "hrm.ai_attendance", label: "Attendance ပုံ AI နဲ့ auto ဖတ်ရန်" },
       // HRM Leave (Pyae, 2026-12-12): permanent staff request Annual /
       // Medical leave, Manager/Admin approves, Admin/Manager sees the
-      // Leave Summary. leave_request seeds to every role (staff must
-      // be able to ask); approve + summary seed to Manager; Admin
-      // always holds every key. Approvers never see salary amounts
-      // through the leave screens.
+      // Leave Summary and can submit on a staff member's behalf.
+      // leave_request seeds to every role (staff must be able to ask);
+      // approve + summary + on_behalf seed to Manager; Admin always
+      // holds every key. Approvers never see salary amounts through
+      // the leave screens.
       { key: "hrm.leave_request", label: "Leave တင်ရန် (Annual / Medical)" },
       { key: "hrm.leave_approve", label: "Leave approve/reject လုပ်ရန်" },
       { key: "hrm.leave_summary", label: "Leave Summary ကြည့်/Excel ထုတ်ရန်" },
+      // On-behalf submit (Pyae, 2026-12-12 — "Admin က ဝန်ထမ်းကိုယ်စား
+      // တင်လို့ရအောင် ထည့်ပေး"): Admin/Manager picks a permanent staff
+      // member and submits leave for them (same form/rules; the
+      // request stays Pending for normal approval and stamps who
+      // submitted it). Seeds to Manager; Admin always holds every key.
+      {
+        key: "hrm.leave_on_behalf",
+        label: "ဝန်ထမ်းကိုယ်စား Leave တင်ပေးရန်",
+      },
     ],
   },
   {
@@ -1267,6 +1278,7 @@ const MANAGER_PERMISSIONS = [
   "hrm.leave_request",
   "hrm.leave_approve",
   "hrm.leave_summary",
+  "hrm.leave_on_behalf",
   "sell.view",
   "sell.add",
   "stock.view",
@@ -1279,7 +1291,7 @@ const MANAGER_PERMISSIONS = [
   "customers.edit",
 ];
 const MANAGER_DESCRIPTION =
-  "ရောင်း / stock / expense / customer နဲ့ Stock Report ၃ ခုပဲ ရတယ် (ခွင့်ပြုချက် ၁၇ ခု) — အရင်းဈေး·အမြတ် မမြင်ရ၊ Purchase လုပ်မရ၊ ဘောင်ချာ ပယ်ဖျက်မရ၊ Transfer approve လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ (အဲ့ဒါတွေ Admin ပဲ)";
+  "ရောင်း / stock / expense / customer နဲ့ Stock Report ၃ ခုပဲ ရတယ် (ခွင့်ပြုချက် ၁၈ ခု) — အရင်းဈေး·အမြတ် မမြင်ရ၊ Purchase လုပ်မရ၊ ဘောင်ချာ ပယ်ဖျက်မရ၊ Transfer approve လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ (အဲ့ဒါတွေ Admin ပဲ)";
 const STOCK_KEEPER_DESCRIPTION =
   "ဂိုဒေါင်/stock တာဝန်ခံ — stock ကြည့်/ရွှေ့/လက်ခံ နဲ့ Stock Report ၃ ခုပဲ၊ Purchase လုပ်မရ (Admin ပဲ)";
 
@@ -1434,6 +1446,12 @@ const HRM_PERMISSIONS_FLAG = "roles_hrm_permissions_2026_12_12";
  * Roles editor decides. */
 const HRM_LEAVE_PERMISSIONS_FLAG = "roles_hrm_leave_permissions_2026_12_12";
 
+/** One-time flag for the on-behalf Leave permission (Pyae,
+ * 2026-12-12): stored roles predate hrm.leave_on_behalf, so the
+ * stored Manager role gains it ONCE (Admin always holds every key);
+ * afterwards the Roles editor decides. */
+const HRM_LEAVE_ON_BEHALF_FLAG = "roles_hrm_leave_on_behalf_2026_12_12";
+
 async function setRoleFlag(ctx: Ctx, key: string): Promise<void> {
   const db = ctx.db<typeof schema>();
   await db
@@ -1468,6 +1486,7 @@ async function ensureSeedRoles(ctx: Ctx): Promise<void> {
     await setRoleFlag(ctx, REPORT_PERMISSIONS_FLAG);
     await setRoleFlag(ctx, HRM_PERMISSIONS_FLAG);
     await setRoleFlag(ctx, HRM_LEAVE_PERMISSIONS_FLAG);
+    await setRoleFlag(ctx, HRM_LEAVE_ON_BEHALF_FLAG);
     return;
   }
   // No expense.manage backfill for the stored Manager role: the
@@ -1650,6 +1669,30 @@ async function ensureSeedRoles(ctx: Ctx): Promise<void> {
         .where(eq(schema.roles.id, r.id));
     }
     await setRoleFlag(ctx, HRM_LEAVE_PERMISSIONS_FLAG);
+  }
+  // One-time on-behalf Leave permission grant (Pyae, 2026-12-12): see
+  // HRM_LEAVE_ON_BEHALF_FLAG above.
+  const [onBehalfFlag] = await db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, HRM_LEAVE_ON_BEHALF_FLAG))
+    .limit(1);
+  if (!onBehalfFlag) {
+    const rows = await db.select().from(schema.roles);
+    for (const r of rows) {
+      if (r.name !== "Manager") continue;
+      const perms = parsePermissions(r.permissions);
+      if (!perms.includes("hrm.leave_on_behalf"))
+        perms.push("hrm.leave_on_behalf");
+      await db
+        .update(schema.roles)
+        .set({
+          permissions: JSON.stringify([...new Set(perms)]),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.roles.id, r.id));
+    }
+    await setRoleFlag(ctx, HRM_LEAVE_ON_BEHALF_FLAG);
   }
 }
 
@@ -2972,8 +3015,10 @@ async function hasValidHrmReauthToken(
 // accrued 0.5/month plus a 1-day December top-up (Dec = 1.5, year
 // total 7; February accrued = 1) from the leave-start month.
 // Staff request (full-day range or half-day 0.5, reason required;
-// Medical also needs the clinic-paper photo + clinic fee), a
-// Manager or Admin approves/rejects (who/when stamped). The portion
+// Medical also needs the clinic-paper photo + clinic fee) — or an
+// Admin/Manager submits on their behalf (hrm.leave_on_behalf, same
+// rules, submitter stamped, still Pending) — and a Manager or Admin
+// approves/rejects (who/when stamped). The portion
 // beyond the balance accrued by the leave date is Unpaid Leave
 // excess. Approved leave merges into that month's payslip (max with
 // the manual attendance summary — never double-counted), loses the
@@ -3023,6 +3068,10 @@ const leaveRequestOut = z.object({
   decidedBy: z.string(),
   decidedAt: z.string().nullable(),
   rejectReason: z.string(),
+  // On-behalf submit stamp: submitter name + id when an Admin/Manager
+  // submitted for this staff member; "" / null for self-requests.
+  submittedBy: z.string(),
+  submittedById: z.number().nullable(),
   createdAt: z.string(),
 });
 
@@ -3164,6 +3213,8 @@ async function toLeaveOut(
     decidedBy: row.decidedBy,
     decidedAt: row.decidedAt ? row.decidedAt.toISOString() : null,
     rejectReason: row.rejectReason,
+    submittedBy: row.submittedBy,
+    submittedById: row.submittedById,
     createdAt: row.createdAt.toISOString(),
   };
 }
@@ -18031,6 +18082,7 @@ export const Actions = {
       canLeaveRequest: z.boolean(),
       canLeaveApprove: z.boolean(),
       canLeaveSummary: z.boolean(),
+      canLeaveOnBehalf: z.boolean(),
       aiAttendance: z.object({
         enabled: z.boolean(),
         keyConfigured: z.boolean(),
@@ -18083,6 +18135,7 @@ export const Actions = {
       const canLeaveRequest = perms.has("hrm.leave_request");
       const canLeaveApprove = perms.has("hrm.leave_approve");
       const canLeaveSummary = perms.has("hrm.leave_summary");
+      const canLeaveOnBehalf = perms.has("hrm.leave_on_behalf");
       if (
         !setup &&
         !canMySalary &&
@@ -18091,7 +18144,8 @@ export const Actions = {
         !canPayrollList &&
         !canLeaveRequest &&
         !canLeaveApprove &&
-        !canLeaveSummary
+        !canLeaveSummary &&
+        !canLeaveOnBehalf
       )
         throw new Error(
           "HRM ဝင်ခွင့် မရှိပါ — hrm.my_salary permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
@@ -18187,6 +18241,7 @@ export const Actions = {
         canLeaveRequest,
         canLeaveApprove,
         canLeaveSummary,
+        canLeaveOnBehalf,
         leavePayroll,
         aiAttendance: {
           enabled: await loadHrmAiEnabled(ctx),
@@ -18989,7 +19044,7 @@ export const Actions = {
 
   getLeaveHome: defineAction({
     description:
-      "HRM Leave home (Pyae, 2026-12-12): the login's own Annual/Medical balances for the chosen year (accrued 0.5/month + December top-up = 7/yr each, paid days used, unpaid excess, remaining), own leave requests with status and paid/unpaid split, the pending-approval queue when the login holds hrm.leave_approve (Manager/Admin — requester, dates, type, days, reason, projected paid/unpaid split, clinic fee + reimbursement state and the clinic-paper photo; NO salary amounts ever), and the Leave Summary when the login holds hrm.leave_summary (one row per permanent staff: Annual/Medical accrued/used/remaining, unpaid excess, clinic reimbursement paid that year, pending count, plus that year's leave history per person for the tap-to-expand view and Excel/CSV export). Staff without the summary toggle receive only their own balance/history. Requires the HRM password re-auth token; permanent status comes from Salary Setup.",
+      "HRM Leave home (Pyae, 2026-12-12): the login's own Annual/Medical balances for the chosen year (accrued 0.5/month + December top-up = 7/yr each, paid days used, unpaid excess, remaining), own leave requests with status and paid/unpaid split (including who submitted on their behalf, when an Admin/Manager did), the pending-approval queue when the login holds hrm.leave_approve (Manager/Admin — requester, dates, type, days, reason, projected paid/unpaid split, clinic fee + reimbursement state, the clinic-paper photo and the on-behalf submitter stamp; NO salary amounts ever), the Leave Summary when the login holds hrm.leave_summary (one row per permanent staff: Annual/Medical accrued/used/remaining, unpaid excess, clinic reimbursement paid that year, pending count, plus that year's leave history per person for the tap-to-expand view and Excel/CSV export), and the on-behalf staff picker when the login holds hrm.leave_on_behalf (active permanent staff with their Annual/Medical balances for the year, shown before submitting leave for them). Staff without those toggles receive only their own balance/history. Requires the HRM password re-auth token; permanent status comes from Salary Setup.",
     request: z.object({
       year: z.number().int().min(2020).max(2100),
       hrmToken: z.string().max(200).optional(),
@@ -19007,10 +19062,21 @@ export const Actions = {
       canApprove: z.boolean(),
       canSummary: z.boolean(),
       canManage: z.boolean(),
+      canOnBehalf: z.boolean(),
       annual: leaveBalanceOut,
       medical: leaveBalanceOut,
       myRequests: z.array(leaveRequestOut),
       pendingApprovals: z.array(leaveRequestOut),
+      // On-behalf picker (hrm.leave_on_behalf only): active permanent
+      // staff + their balances for the chosen year.
+      onBehalfStaff: z.array(
+        z.object({
+          userId: z.number(),
+          userName: z.string(),
+          annual: leaveBalanceOut,
+          medical: leaveBalanceOut,
+        }),
+      ),
       summary: z.array(
         z.object({
           userId: z.number(),
@@ -19032,7 +19098,8 @@ export const Actions = {
       const canApprove = perms.has("hrm.leave_approve");
       const canSummary = perms.has("hrm.leave_summary");
       const canManage = perms.has("hrm.manage");
-      if (!canRequest && !canApprove && !canSummary)
+      const canOnBehalf = perms.has("hrm.leave_on_behalf");
+      if (!canRequest && !canApprove && !canSummary && !canOnBehalf)
         throw new Error(
           "Leave ဝင်ခွင့် မရှိပါ — hrm.leave_request permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
         );
@@ -19103,6 +19170,16 @@ export const Actions = {
               }),
           )
         : [];
+      const onBehalfStaff = canOnBehalf
+        ? users
+            .filter((u) => u.isPermanent && u.isActive)
+            .map((u) => ({
+              userId: u.id,
+              userName: u.name,
+              annual: leaveBalance(u, rows, "annual", args.year, asOfMonth),
+              medical: leaveBalance(u, rows, "medical", args.year, asOfMonth),
+            }))
+        : [];
       return {
         year: args.year,
         me: {
@@ -19115,10 +19192,12 @@ export const Actions = {
         canApprove,
         canSummary,
         canManage,
+        canOnBehalf,
         annual: leaveBalance(me, rows, "annual", args.year, asOfMonth),
         medical: leaveBalance(me, rows, "medical", args.year, asOfMonth),
         myRequests,
         pendingApprovals,
+        onBehalfStaff,
         summary,
       };
     },
@@ -19126,8 +19205,10 @@ export const Actions = {
 
   requestLeave: defineAction({
     description:
-      "Submits the logged-in permanent staff member's own Annual/Medical leave request (Pyae, 2026-12-12): full-day date range or half-day 0.5 on one date, reason required. Medical requires the clinic-paper photo attached (JPEG/PNG/WebP, stored as an owned blob) plus the clinic fee amount — without the photo the request is refused. Non-permanent staff are refused with a clear message; overlapping pending/approved leave and dates before the leave-start date are refused. The request starts pending for a Manager/Admin to approve; the response carries the projected paid/unpaid split (portion beyond the balance accrued by the leave date becomes Unpaid Leave). Requires hrm.leave_request + the HRM password re-auth token.",
+      "Submits an Annual/Medical leave request (Pyae, 2026-12-12): full-day date range or half-day 0.5 on one date, reason required. Medical requires the clinic-paper photo attached (JPEG/PNG/WebP, stored as an owned blob) plus the clinic fee amount — without the photo the request is refused. Non-permanent staff are refused with a clear message; overlapping pending/approved leave and dates before the leave-start date are refused. The request starts pending for a Manager/Admin to approve; the response carries the projected paid/unpaid split (portion beyond the balance accrued by the leave date becomes Unpaid Leave). Own request requires hrm.leave_request; with forUserId naming another permanent staff member it is an on-behalf submit requiring hrm.leave_on_behalf (Admin/Manager) — same form/rules, the submitter is stamped as submittedBy on the request, and it still starts pending for normal approval. Requires the HRM password re-auth token.",
     request: z.object({
+      // On-behalf target: omit (or own id) for a self-request.
+      forUserId: z.number().int().positive().optional(),
       type: z.enum(["annual", "medical"]),
       startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -19147,30 +19228,40 @@ export const Actions = {
     response: z.object({ ok: z.literal(true), request: leaveRequestOut }),
     async handler(ctx, args) {
       const login = await requireHrmLogin(ctx, args.viewerAuth, args.hrmToken);
-      await requirePermission(
-        ctx,
-        args.viewerAuth,
-        "hrm.leave_request",
-        "Leave တင်ခွင့်",
-      );
+      const targetId = args.forUserId ?? login.id;
+      const onBehalf = targetId !== login.id;
+      const perms = await viewerPermissions(ctx, args.viewerAuth);
+      if (!onBehalf && !perms.has("hrm.leave_request"))
+        throw new Error(
+          "Leave တင်ခွင့် မရှိပါ — hrm.leave_request permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
+        );
       const db = ctx.db<typeof schema>();
       const [me] = await db
         .select()
         .from(schema.staffUsers)
-        .where(eq(schema.staffUsers.id, login.id))
+        .where(eq(schema.staffUsers.id, targetId))
         .limit(1);
       if (!me)
-        throw new Error("Login session ကုန်သွားပါပြီ — Logout လုပ်ပြီး ပြန် Login ဝင်ပါ");
+        throw new Error(
+          onBehalf
+            ? "ဝန်ထမ်း မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပြီး စမ်းပါ"
+            : "Login session ကုန်သွားပါပြီ — Logout လုပ်ပြီး ပြန် Login ဝင်ပါ",
+        );
       const refusal = leaveRequestRefusal({
         loggedIn: true,
         isPermanent: me.isPermanent,
         type: args.type,
         hasAttachment: !!args.attachment,
+        onBehalf,
+        hasOnBehalfPermission: perms.has("hrm.leave_on_behalf"),
+        targetName: me.name,
       });
       if (refusal) throw new Error(refusal);
       if (!me.leaveStartDate)
         throw new Error(
-          "Leave စရက် မသတ်မှတ်ရသေးပါ — Admin ကို Salary Setup မှာ သတ်မှတ်ခိုင်းပါ",
+          onBehalf
+            ? `${me.name} ရဲ့ Leave စရက် မသတ်မှတ်ရသေးပါ — Salary Setup မှာ သတ်မှတ်ပါ`
+            : "Leave စရက် မသတ်မှတ်ရသေးပါ — Admin ကို Salary Setup မှာ သတ်မှတ်ခိုင်းပါ",
         );
       if (args.startDate < me.leaveStartDate)
         throw new Error(
@@ -19236,6 +19327,7 @@ export const Actions = {
           attachmentName,
           attachmentMime,
           status: "pending",
+          ...leaveSubmittedBy(login, me.id),
         })
         .returning();
       const row = ins[0];

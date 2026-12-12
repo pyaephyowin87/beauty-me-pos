@@ -2,8 +2,11 @@
 // balance cards with progress bars (blue Annual / pink Medical),
 // segmented Annual|Medical and full-day|half-day controls, medical
 // clinic-paper panel, pending-approval cards (avatar initial, chip,
-// green Approve / outline Reject), own history, and the
-// Admin/Manager Leave Summary with year selector + Excel/CSV export.
+// green Approve / outline Reject), own history, the Admin/Manager
+// Leave Summary with year selector + Excel/CSV export, and the
+// on-behalf form (Admin/Manager picks a permanent staff member, sees
+// their balance, submits for them — same form/rules, stays Pending,
+// "… တင်ပေးထား" stamp shown wherever the request appears).
 // All figures come from getLeaveHome; every write re-checks its
 // permission + HRM password token server-side.
 import { Fragment, useRef, useState } from "react";
@@ -22,6 +25,7 @@ import { DataTable, ExportButtons } from "./DataTable";
 type LeaveHome = ApiResponse<typeof api, "getLeaveHome">;
 type LeaveReq = LeaveHome["myRequests"][number];
 type Balance = LeaveHome["annual"];
+type OnBehalfStaff = LeaveHome["onBehalfStaff"][number];
 
 const inputCls =
   "w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-[var(--text)]";
@@ -114,6 +118,64 @@ function BalanceCard({
   );
 }
 
+/** Compact balance panel inside the on-behalf form (the selected
+ * staff member's balance before submitting) — same figures/colors as
+ * BalanceCard, without nesting a card inside the form card. */
+function BalanceMini({
+  title,
+  color,
+  balance,
+}: {
+  title: string;
+  color: string;
+  balance: Balance;
+}) {
+  const L = useL();
+  const pct = Math.min(
+    100,
+    Math.max(0, (balance.remaining / balance.entitlement) * 100),
+  );
+  return (
+    <div className="rounded-xl bg-[var(--surface-alt)] p-3">
+      <p className="flex items-baseline justify-between gap-2">
+        <span className="text-xs font-extrabold text-[var(--text)]">{title}</span>
+        <span className="text-sm tabular-nums text-[var(--dim)]">
+          <b className="text-lg font-extrabold" style={{ color }}>
+            {num(balance.remaining)}
+          </b>{" "}
+          {L("လက်ကျန် ရက်", "days left")}
+        </span>
+      </p>
+      <div
+        className="mt-2 h-2 overflow-hidden rounded-full bg-[var(--surface)]"
+        role="progressbar"
+        aria-valuenow={balance.remaining}
+        aria-valuemin={0}
+        aria-valuemax={balance.entitlement}
+        aria-label={title}
+      >
+        <div
+          className="h-full rounded-full transition-[width]"
+          style={{ width: `${pct}%`, background: color }}
+        />
+      </div>
+      <p className="mt-1.5 flex flex-wrap gap-x-3 text-xs tabular-nums text-[var(--dim)]">
+        <span>
+          {L("စုပြီး", "Accrued")} <b className="text-[var(--text)]">{num(balance.accrued)}</b>
+        </span>
+        <span>
+          {L("သုံးပြီး", "Used")} <b className="text-[var(--text)]">{num(balance.usedPaid)}</b>
+        </span>
+        {balance.unpaidExcess > 0 && (
+          <span className="font-semibold text-[var(--danger)]">
+            Unpaid {num(balance.unpaidExcess)} {L("ရက်", "days")}
+          </span>
+        )}
+      </p>
+    </div>
+  );
+}
+
 function Segmented<T extends string>({
   value,
   onChange,
@@ -188,6 +250,13 @@ function RequestMeta({ r }: { r: LeaveReq }) {
         {r.endDate !== r.startDate && <> → {fmtDate(r.endDate)}</>}
       </p>
       <p className="mt-0.5 text-[var(--dim)]">{r.reason}</p>
+      {r.submittedBy && (
+        <p className="mt-1">
+          <span className="rounded-full bg-[var(--surface-alt)] px-2 py-0.5 text-xs font-bold text-[var(--text)]">
+            👤 {L(`${r.submittedBy} တင်ပေးထား`, `Submitted by ${r.submittedBy}`)}
+          </span>
+        </p>
+      )}
       <p className="mt-1 text-xs tabular-nums text-[var(--dim)]">
         {L("လစာနဲ့ ခွင့်", "Paid")}{" "}
         <b className="text-[var(--ok)]">{daysLabel(L, r.paidDays)}</b>
@@ -244,6 +313,342 @@ function RequestMeta({ r }: { r: LeaveReq }) {
   );
 }
 
+/** The leave request form (preview v2) — own request, or on-behalf
+ * when `staffOptions` is given (Admin/Manager picks a permanent staff
+ * member, sees their balance, submits with the same rules; the
+ * request stays Pending and stamps the submitter server-side). */
+function LeaveRequestForm({
+  hrmToken,
+  idPrefix,
+  year,
+  staffOptions,
+  onNotice,
+  onError,
+  onSubmitted,
+}: {
+  hrmToken: string;
+  idPrefix: string;
+  year: number;
+  staffOptions?: OnBehalfStaff[];
+  onNotice: (msg: string) => void;
+  onError: (e: unknown) => void;
+  onSubmitted: () => void;
+}) {
+  const L = useL();
+  const { viewerAuth } = useAuth();
+  const [staffId, setStaffId] = useState<number | null>(null);
+  const selectedStaff = staffOptions?.find((s) => s.userId === staffId);
+  const [type, setType] = useState<"annual" | "medical">("annual");
+  const [half, setHalf] = useState<"full" | "half">("full");
+  const [startDate, setStartDate] = useState(todayStr());
+  const [endDate, setEndDate] = useState(todayStr());
+  const [reason, setReason] = useState("");
+  const [clinicFee, setClinicFee] = useState("");
+  const [attachment, setAttachment] = useState<{
+    dataBase64: string;
+    mimeType: string;
+    name: string;
+  } | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const submit = useMutation({
+    mutationFn: async () =>
+      await api.requestLeave({
+        forUserId: staffId ?? undefined,
+        type,
+        startDate,
+        endDate: half === "half" ? startDate : endDate,
+        isHalfDay: half === "half",
+        reason: reason.trim(),
+        clinicFee: type === "medical" ? Number(clinicFee) || 0 : 0,
+        attachment: type === "medical" ? (attachment ?? undefined) : undefined,
+        hrmToken,
+        viewerAuth,
+      }),
+    onSuccess: (r) => {
+      setReason("");
+      setClinicFee("");
+      setAttachment(null);
+      const split = L(
+        `လစာနဲ့ ${num(r.request.paidDays)} ရက်${r.request.unpaidDays > 0 ? ` · Unpaid ${num(r.request.unpaidDays)} ရက်` : ""}`,
+        `Paid ${num(r.request.paidDays)} days${r.request.unpaidDays > 0 ? ` · Unpaid ${num(r.request.unpaidDays)} days` : ""}`,
+      );
+      onNotice(
+        staffOptions
+          ? L(
+              `${selectedStaff?.userName ?? ""} ကိုယ်စား Leave တင်ပြီးပါပြီ — Pending ဖြစ်နေပါတယ်, Manager/Admin approve စောင့်ပါ။ ${split}`,
+              `Leave submitted for ${selectedStaff?.userName ?? ""} — Pending, waiting for Manager/Admin approval. ${split}`,
+            )
+          : L(
+              `Leave တင်ပြီးပါပြီ — Manager/Admin approve စောင့်ပါ။ ${split}`,
+              `Leave requested — waiting for Manager/Admin approval. ${split}`,
+            ),
+      );
+      onSubmitted();
+    },
+    onError,
+  });
+
+  return (
+    <section
+      className={cardCls}
+      aria-label={
+        staffOptions
+          ? L("ဝန်ထမ်းကိုယ်စား Leave တင်ရန်", "Submit leave on behalf of staff")
+          : L("Leave တင်ရန်", "Request leave")
+      }
+    >
+      <h3 className="text-sm font-extrabold text-[var(--text)]">
+        {staffOptions
+          ? L("👥 ဝန်ထမ်းကိုယ်စား Leave တင်မယ်", "👥 Submit leave on behalf of staff")
+          : L("Leave တင်မယ်", "Request leave")}
+      </h3>
+      {staffOptions && (
+        <p className="mt-0.5 text-xs text-[var(--dim)]">
+          {L(
+            "ဝန်ထမ်းက ဖုန်းဆက်ပြီး ခွင့်တောင်းရင် ဒီကနေ ကိုယ်စား တင်ပေးနိုင်ပါတယ် — Pending ဖြစ်နေပြီး Manager/Admin approve လုပ်မှ အတည်ဖြစ်ပါမယ်။",
+            "When a staff member phones in a leave request, submit it for them here — it stays Pending until a Manager/Admin approves.",
+          )}
+        </p>
+      )}
+      <div className="mt-3 space-y-3">
+        {staffOptions &&
+          (staffOptions.length === 0 ? (
+            <p className="rounded-xl bg-[var(--surface-alt)] px-3 py-2.5 text-sm font-semibold text-[var(--dim)]">
+              {L(
+                "Permanent ဝန်ထမ်း မရှိသေးပါ — Salary Setup မှာ Permanent သတ်မှတ်ပါ",
+                "No permanent staff yet — set them in Salary Setup",
+              )}
+            </p>
+          ) : (
+            <>
+              <div>
+                <label className={labelCls} htmlFor={`${idPrefix}-staff`}>
+                  {L("ဝန်ထမ်း (Permanent)", "Staff member (Permanent)")}
+                </label>
+                <select
+                  id={`${idPrefix}-staff`}
+                  value={staffId ?? ""}
+                  onChange={(e) =>
+                    setStaffId(e.target.value ? Number(e.target.value) : null)
+                  }
+                  aria-label={L("Leave တင်ပေးမယ့် ဝန်ထမ်း ရွေးရန်", "Choose staff member")}
+                  className={`${inputCls} mt-1 font-semibold`}
+                >
+                  <option value="">
+                    {L("— ဝန်ထမ်း ရွေးပါ —", "— Choose a staff member —")}
+                  </option>
+                  {staffOptions.map((s) => (
+                    <option key={s.userId} value={s.userId}>
+                      {s.userName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {selectedStaff && (
+                <div>
+                  <p className="text-xs font-bold text-[var(--dim)]">
+                    {L(
+                      `${selectedStaff.userName} ရဲ့ Leave လက်ကျန် (${year})`,
+                      `${selectedStaff.userName}'s leave balance (${year})`,
+                    )}
+                  </p>
+                  <div className="mt-1.5 grid gap-2.5 sm:grid-cols-2">
+                    <BalanceMini
+                      title="🌴 Annual Leave"
+                      color="#2563eb"
+                      balance={selectedStaff.annual}
+                    />
+                    <BalanceMini
+                      title="🏥 Medical Leave"
+                      color="var(--accent)"
+                      balance={selectedStaff.medical}
+                    />
+                  </div>
+                </div>
+              )}
+            </>
+          ))}
+        <Segmented
+          ariaLabel={L("Leave အမျိုးအစား", "Leave type")}
+          value={type}
+          onChange={setType}
+          options={[
+            { value: "annual", label: "🌴 Annual" },
+            { value: "medical", label: "🏥 Medical" },
+          ]}
+        />
+        <Segmented
+          ariaLabel={L("တစ်ရက်လုံး / နေ့ဝက်", "Full day / half day")}
+          value={half}
+          onChange={setHalf}
+          options={[
+            { value: "full", label: L("တစ်ရက်လုံး", "Full day") },
+            { value: "half", label: L("နေ့ဝက် 0.5", "Half day 0.5") },
+          ]}
+        />
+        <div className={`grid gap-2.5 ${half === "full" ? "grid-cols-2" : "grid-cols-1"}`}>
+          <div>
+            <label className={labelCls} htmlFor={`${idPrefix}-start`}>
+              {half === "half" ? L("ရက်စွဲ", "Date") : L("စရက်", "From")}
+            </label>
+            <input
+              id={`${idPrefix}-start`}
+              type="date"
+              value={startDate}
+              onChange={(e) => {
+                setStartDate(e.target.value);
+                if (endDate < e.target.value) setEndDate(e.target.value);
+              }}
+              aria-label={L("Leave စရက်", "Leave start date")}
+              className={`${inputCls} mt-1`}
+            />
+          </div>
+          {half === "full" && (
+            <div>
+              <label className={labelCls} htmlFor={`${idPrefix}-end`}>
+                {L("ပြီးဆုံးရက်", "To")}
+              </label>
+              <input
+                id={`${idPrefix}-end`}
+                type="date"
+                value={endDate}
+                min={startDate}
+                onChange={(e) => setEndDate(e.target.value)}
+                aria-label={L("Leave ပြီးဆုံးရက်", "Leave end date")}
+                className={`${inputCls} mt-1`}
+              />
+            </div>
+          )}
+        </div>
+        <div>
+          <label className={labelCls} htmlFor={`${idPrefix}-reason`}>
+            {L("အကြောင်းရင်း", "Reason")}
+          </label>
+          <input
+            {...FIELDS.requestLeave.reason}
+            id={`${idPrefix}-reason`}
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            placeholder={L("ဥပမာ — အိမ်ကိစ္စ / ဖျားနာ", "e.g. family matter / sick")}
+            aria-label={L("Leave အကြောင်းရင်း", "Leave reason")}
+            className={`${inputCls} mt-1`}
+          />
+        </div>
+        {type === "medical" && (
+          <div className="rounded-xl bg-[var(--danger-bg)] p-3">
+            <p className="text-sm font-bold text-[var(--text)]">
+              🏥 {L("ဆေးခန်းစာရွက် ပုံ attach လုပ်ရပါမယ်", "Clinic paper photo required")}
+            </p>
+            <p className="mt-0.5 text-xs text-[var(--dim)]">
+              {L(
+                "ဆေးခန်းဖိုး အများဆုံး 10,000 Ks ပြန်ပေးပါတယ် — တစ်လ တစ်ခါပဲ။",
+                "Clinic fee reimbursed up to 10,000 Ks — once per month.",
+              )}
+            </p>
+            <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
+              <div>
+                <label className={labelCls} htmlFor={`${idPrefix}-clinic-fee`}>
+                  {L("ဆေးခန်းဖိုး (Ks)", "Clinic fee (Ks)")}
+                </label>
+                <input
+                  {...FIELDS.requestLeave.clinicFee}
+                  id={`${idPrefix}-clinic-fee`}
+                  inputMode="numeric"
+                  value={clinicFee}
+                  onChange={(e) => setClinicFee(e.target.value.replace(/[^0-9]/g, ""))}
+                  placeholder="0"
+                  aria-label={L("ဆေးခန်းဖိုး Ks", "Clinic fee Ks")}
+                  className={`${inputCls} mt-1 tabular-nums`}
+                />
+              </div>
+              <div>
+                <span className={labelCls}>{L("ဆေးခန်းစာရွက် ပုံ", "Clinic paper photo")}</span>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  className="hidden"
+                  aria-label={L("ဆေးခန်းစာရွက် ပုံ ရွေးရန်", "Choose clinic paper photo")}
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = "";
+                    if (!f) return;
+                    try {
+                      const { dataBase64, mimeType } = await fileToBase64(f);
+                      setAttachment({ dataBase64, mimeType, name: f.name });
+                    } catch {
+                      onError(L("ပုံ ဖတ်လို့ မရပါ — ပြန်ရွေးပါ", "Could not read the photo — pick again"));
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileRef.current?.click()}
+                  className="mt-1 w-full rounded-xl border border-dashed border-[var(--accent)] bg-[var(--surface)] px-3 py-2.5 text-sm font-bold text-[var(--accent)]"
+                >
+                  {attachment
+                    ? `📎 ${attachment.name}`
+                    : `📷 ${L("ပုံ attach လုပ်မယ်", "Attach photo")}`}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        <button
+          type="button"
+          disabled={submit.isPending}
+          onClick={() => {
+            if (staffOptions && !selectedStaff) {
+              onError(
+                L(
+                  "Leave တင်ပေးမယ့် ဝန်ထမ်း အရင် ရွေးပါ",
+                  "Choose the staff member first",
+                ),
+              );
+              return;
+            }
+            if (!reason.trim()) {
+              onError(L("အကြောင်းရင်း ရေးရပါမယ်", "Write a reason"));
+              return;
+            }
+            if (type === "medical" && !attachment) {
+              onError(
+                L(
+                  "Medical Leave ဆို ဆေးခန်းစာရွက် ပုံ attach လုပ်ရပါမယ်",
+                  "Medical leave needs the clinic paper photo attached",
+                ),
+              );
+              return;
+            }
+            submit.mutate();
+          }}
+          className="w-full rounded-xl bg-[var(--accent)] px-4 py-3 text-sm font-extrabold text-[var(--accent-ink)] disabled:opacity-50"
+        >
+          {submit.isPending
+            ? L("တင်နေပါတယ်…", "Submitting…")
+            : staffOptions
+              ? L(
+                  selectedStaff
+                    ? `${selectedStaff.userName} ကိုယ်စား Leave တင်မယ်`
+                    : "ဝန်ထမ်းကိုယ်စား Leave တင်မယ်",
+                  selectedStaff
+                    ? `Submit leave for ${selectedStaff.userName}`
+                    : "Submit leave on behalf",
+                )
+              : L("Leave တင်မယ်", "Submit leave request")}
+        </button>
+        <p className="text-center text-xs text-[var(--dim)]">
+          {L(
+            "Balance ထက် ပိုယူရင် ပိုတဲ့ရက်က Unpaid Leave ဖြစ်ပြီး လစာထဲက နှုတ်ပါမယ်။ Leave ယူတဲ့လ Attendance allowance ပျောက်ပါတယ်။",
+            "Days beyond your accrued balance become Unpaid Leave (deducted from salary). Attendance allowance is lost in a leave month.",
+          )}
+        </p>
+      </div>
+    </section>
+  );
+}
+
 export function LeaveView({ hrmToken }: { hrmToken: string }) {
   const L = useL();
   const { viewerAuth } = useAuth();
@@ -263,51 +668,15 @@ export function LeaveView({ hrmToken }: { hrmToken: string }) {
   };
   const onErr = (e: unknown) => {
     setNotice("");
-    setError(e instanceof Error ? e.message : "Error");
+    setError(
+      typeof e === "string" ? e : e instanceof Error ? e.message : "Error",
+    );
+  };
+  const showNotice = (msg: string) => {
+    setError("");
+    setNotice(msg);
   };
 
-  // ---- request form ----
-  const [type, setType] = useState<"annual" | "medical">("annual");
-  const [half, setHalf] = useState<"full" | "half">("full");
-  const [startDate, setStartDate] = useState(todayStr());
-  const [endDate, setEndDate] = useState(todayStr());
-  const [reason, setReason] = useState("");
-  const [clinicFee, setClinicFee] = useState("");
-  const [attachment, setAttachment] = useState<{
-    dataBase64: string;
-    mimeType: string;
-    name: string;
-  } | null>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
-
-  const submit = useMutation({
-    mutationFn: async () =>
-      await api.requestLeave({
-        type,
-        startDate,
-        endDate: half === "half" ? startDate : endDate,
-        isHalfDay: half === "half",
-        reason: reason.trim(),
-        clinicFee: type === "medical" ? Number(clinicFee) || 0 : 0,
-        attachment: type === "medical" ? (attachment ?? undefined) : undefined,
-        hrmToken,
-        viewerAuth,
-      }),
-    onSuccess: (r) => {
-      setError("");
-      setReason("");
-      setClinicFee("");
-      setAttachment(null);
-      setNotice(
-        L(
-          `Leave တင်ပြီးပါပြီ — Manager/Admin approve စောင့်ပါ။ လစာနဲ့ ${num(r.request.paidDays)} ရက်${r.request.unpaidDays > 0 ? ` · Unpaid ${num(r.request.unpaidDays)} ရက်` : ""}`,
-          `Leave requested — waiting for Manager/Admin approval. Paid ${num(r.request.paidDays)} days${r.request.unpaidDays > 0 ? ` · Unpaid ${num(r.request.unpaidDays)} days` : ""}`,
-        ),
-      );
-      invalidate();
-    },
-    onError: onErr,
-  });
 
   const cancel = useMutation({
     mutationFn: async (requestId: number) =>
@@ -428,10 +797,15 @@ export function LeaveView({ hrmToken }: { hrmToken: string }) {
             )}
           </p>
           <p className="mt-1 text-sm text-[var(--dim)]">
-            {L(
-              "သင့် account က Permanent မသတ်မှတ်ရသေးပါ — Admin ကို HRM → ဝန်ထမ်း လစာ သတ်မှတ် မှာ Permanent + Leave စရက် သတ်မှတ်ခိုင်းပါ။",
-              "Your account is not marked Permanent yet — ask Admin to set Permanent + leave-start date in HRM → Salary Setup.",
-            )}
+            {data.canOnBehalf
+              ? L(
+                  "သင့် account က Permanent မဟုတ်လို့ ကိုယ့် Leave balance မရှိပါ — ဝန်ထမ်းကိုယ်စား တင်ပေးချင်ရင် အောက်က form ကို သုံးပါ။",
+                  "Your account is not Permanent, so you have no own leave balance — use the form below to submit leave on behalf of staff.",
+                )
+              : L(
+                  "သင့် account က Permanent မသတ်မှတ်ရသေးပါ — Admin ကို HRM → ဝန်ထမ်း လစာ သတ်မှတ် မှာ Permanent + Leave စရက် သတ်မှတ်ခိုင်းပါ။",
+                  "Your account is not marked Permanent yet — ask Admin to set Permanent + leave-start date in HRM → Salary Setup.",
+                )}
           </p>
         </section>
       ) : (
@@ -454,172 +828,14 @@ export function LeaveView({ hrmToken }: { hrmToken: string }) {
           </div>
 
           {data.canRequest && (
-            <section className={cardCls} aria-label={L("Leave တင်ရန်", "Request leave")}>
-              <h3 className="text-sm font-extrabold text-[var(--text)]">
-                {L("Leave တင်မယ်", "Request leave")}
-              </h3>
-              <div className="mt-3 space-y-3">
-                <Segmented
-                  ariaLabel={L("Leave အမျိုးအစား", "Leave type")}
-                  value={type}
-                  onChange={setType}
-                  options={[
-                    { value: "annual", label: "🌴 Annual" },
-                    { value: "medical", label: "🏥 Medical" },
-                  ]}
-                />
-                <Segmented
-                  ariaLabel={L("တစ်ရက်လုံး / နေ့ဝက်", "Full day / half day")}
-                  value={half}
-                  onChange={setHalf}
-                  options={[
-                    { value: "full", label: L("တစ်ရက်လုံး", "Full day") },
-                    { value: "half", label: L("နေ့ဝက် 0.5", "Half day 0.5") },
-                  ]}
-                />
-                <div className={`grid gap-2.5 ${half === "full" ? "grid-cols-2" : "grid-cols-1"}`}>
-                  <div>
-                    <label className={labelCls} htmlFor="leave-start">
-                      {half === "half" ? L("ရက်စွဲ", "Date") : L("စရက်", "From")}
-                    </label>
-                    <input
-                      id="leave-start"
-                      type="date"
-                      value={startDate}
-                      onChange={(e) => {
-                        setStartDate(e.target.value);
-                        if (endDate < e.target.value) setEndDate(e.target.value);
-                      }}
-                      aria-label={L("Leave စရက်", "Leave start date")}
-                      className={`${inputCls} mt-1`}
-                    />
-                  </div>
-                  {half === "full" && (
-                    <div>
-                      <label className={labelCls} htmlFor="leave-end">
-                        {L("ပြီးဆုံးရက်", "To")}
-                      </label>
-                      <input
-                        id="leave-end"
-                        type="date"
-                        value={endDate}
-                        min={startDate}
-                        onChange={(e) => setEndDate(e.target.value)}
-                        aria-label={L("Leave ပြီးဆုံးရက်", "Leave end date")}
-                        className={`${inputCls} mt-1`}
-                      />
-                    </div>
-                  )}
-                </div>
-                <div>
-                  <label className={labelCls} htmlFor="leave-reason">
-                    {L("အကြောင်းရင်း", "Reason")}
-                  </label>
-                  <input
-                    {...FIELDS.requestLeave.reason}
-                    id="leave-reason"
-                    value={reason}
-                    onChange={(e) => setReason(e.target.value)}
-                    placeholder={L("ဥပမာ — အိမ်ကိစ္စ / ဖျားနာ", "e.g. family matter / sick")}
-                    aria-label={L("Leave အကြောင်းရင်း", "Leave reason")}
-                    className={`${inputCls} mt-1`}
-                  />
-                </div>
-                {type === "medical" && (
-                  <div className="rounded-xl bg-[var(--danger-bg)] p-3">
-                    <p className="text-sm font-bold text-[var(--text)]">
-                      🏥 {L("ဆေးခန်းစာရွက် ပုံ attach လုပ်ရပါမယ်", "Clinic paper photo required")}
-                    </p>
-                    <p className="mt-0.5 text-xs text-[var(--dim)]">
-                      {L(
-                        "ဆေးခန်းဖိုး အများဆုံး 10,000 Ks ပြန်ပေးပါတယ် — တစ်လ တစ်ခါပဲ။",
-                        "Clinic fee reimbursed up to 10,000 Ks — once per month.",
-                      )}
-                    </p>
-                    <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
-                      <div>
-                        <label className={labelCls} htmlFor="leave-clinic-fee">
-                          {L("ဆေးခန်းဖိုး (Ks)", "Clinic fee (Ks)")}
-                        </label>
-                        <input
-                          {...FIELDS.requestLeave.clinicFee}
-                          id="leave-clinic-fee"
-                          inputMode="numeric"
-                          value={clinicFee}
-                          onChange={(e) => setClinicFee(e.target.value.replace(/[^0-9]/g, ""))}
-                          placeholder="0"
-                          aria-label={L("ဆေးခန်းဖိုး Ks", "Clinic fee Ks")}
-                          className={`${inputCls} mt-1 tabular-nums`}
-                        />
-                      </div>
-                      <div>
-                        <span className={labelCls}>{L("ဆေးခန်းစာရွက် ပုံ", "Clinic paper photo")}</span>
-                        <input
-                          ref={fileRef}
-                          type="file"
-                          accept="image/jpeg,image/png,image/webp"
-                          className="hidden"
-                          aria-label={L("ဆေးခန်းစာရွက် ပုံ ရွေးရန်", "Choose clinic paper photo")}
-                          onChange={async (e) => {
-                            const f = e.target.files?.[0];
-                            e.target.value = "";
-                            if (!f) return;
-                            try {
-                              const { dataBase64, mimeType } = await fileToBase64(f);
-                              setAttachment({ dataBase64, mimeType, name: f.name });
-                              setError("");
-                            } catch {
-                              setError(L("ပုံ ဖတ်လို့ မရပါ — ပြန်ရွေးပါ", "Could not read the photo — pick again"));
-                            }
-                          }}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => fileRef.current?.click()}
-                          className="mt-1 w-full rounded-xl border border-dashed border-[var(--accent)] bg-[var(--surface)] px-3 py-2.5 text-sm font-bold text-[var(--accent)]"
-                        >
-                          {attachment
-                            ? `📎 ${attachment.name}`
-                            : `📷 ${L("ပုံ attach လုပ်မယ်", "Attach photo")}`}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
-                <button
-                  type="button"
-                  disabled={submit.isPending}
-                  onClick={() => {
-                    if (!reason.trim()) {
-                      setError(L("အကြောင်းရင်း ရေးရပါမယ်", "Write a reason"));
-                      return;
-                    }
-                    if (type === "medical" && !attachment) {
-                      setError(
-                        L(
-                          "Medical Leave ဆို ဆေးခန်းစာရွက် ပုံ attach လုပ်ရပါမယ်",
-                          "Medical leave needs the clinic paper photo attached",
-                        ),
-                      );
-                      return;
-                    }
-                    setError("");
-                    submit.mutate();
-                  }}
-                  className="w-full rounded-xl bg-[var(--accent)] px-4 py-3 text-sm font-extrabold text-[var(--accent-ink)] disabled:opacity-50"
-                >
-                  {submit.isPending
-                    ? L("တင်နေပါတယ်…", "Submitting…")
-                    : L("Leave တင်မယ်", "Submit leave request")}
-                </button>
-                <p className="text-center text-xs text-[var(--dim)]">
-                  {L(
-                    "Balance ထက် ပိုယူရင် ပိုတဲ့ရက်က Unpaid Leave ဖြစ်ပြီး လစာထဲက နှုတ်ပါမယ်။ Leave ယူတဲ့လ Attendance allowance ပျောက်ပါတယ်။",
-                    "Days beyond your accrued balance become Unpaid Leave (deducted from salary). Attendance allowance is lost in a leave month.",
-                  )}
-                </p>
-              </div>
-            </section>
+            <LeaveRequestForm
+              hrmToken={hrmToken}
+              idPrefix="leave"
+              year={year}
+              onNotice={showNotice}
+              onError={onErr}
+              onSubmitted={invalidate}
+            />
           )}
 
           <section aria-label={L("ကိုယ့် Leave မှတ်တမ်း", "My leave history")}>
@@ -651,6 +867,18 @@ export function LeaveView({ hrmToken }: { hrmToken: string }) {
             )}
           </section>
         </>
+      )}
+
+      {data.canOnBehalf && (
+        <LeaveRequestForm
+          hrmToken={hrmToken}
+          idPrefix="leave-ob"
+          year={year}
+          staffOptions={data.onBehalfStaff}
+          onNotice={showNotice}
+          onError={onErr}
+          onSubmitted={invalidate}
+        />
       )}
 
       {data.canApprove && (

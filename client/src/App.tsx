@@ -212,7 +212,7 @@ const TAB_ACCESS: Record<Tab, string[] | null> = {
   // so every staff login gets the tab and sees only their own
   // payslips; view_all/manage/fine widen it. Entering always re-asks
   // the account's own password (HrmScreen gate).
-  hrm: ["hrm.my_salary", "hrm.view_all", "hrm.manage", "hrm.fine"],
+  hrm: ["hrm.my_salary", "hrm.view_all", "hrm.manage", "hrm.fine", "hrm.leave_request", "hrm.leave_approve", "hrm.leave_summary"],
   // settings.muse_connection alone also opens the tab — onto the
   // Muse Connection section only (SettingsScreen hides the rest).
   settings: ["settings.access", "settings.muse_connection"],

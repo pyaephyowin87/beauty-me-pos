@@ -26,6 +26,7 @@ import { useAuth } from "./auth";
 import { useLang } from "./i18n";
 import { fmtDate, fmtDateTime, ks, num, todayStr } from "./lib";
 import { useLocations } from "./locations";
+import { LeaveView } from "./LeaveView";
 
 type HrmHome = ApiResponse<typeof api, "getHrmHome">;
 type Payslip = HrmHome["payslips"][number];
@@ -254,28 +255,36 @@ function useHrmHome(period: string) {
   });
 }
 
-type HrmView = "payroll" | "list" | "my" | "setup" | "rules";
+type HrmView = "payroll" | "list" | "leave" | "my" | "setup" | "rules";
 
 function HrmContent() {
   const L = useL();
+  const hrmToken = useContext(HrmTokenContext);
   const [period, setPeriod] = useState(currentPeriod());
   const [view, setView] = useState<HrmView>("payroll");
   const home = useHrmHome(period);
   const data = home.data;
   const showPayroll =
     !!data && (data.canViewAll || data.canFine || data.canAttendance);
+  const showLeave =
+    !!data && (data.canLeaveRequest || data.canLeaveApprove || data.canLeaveSummary);
   const effectiveView: HrmView =
     view === "payroll" && data && !showPayroll
-      ? "my"
+      ? showLeave
+        ? "leave"
+        : "my"
       : view === "list" && data && !data.canPayrollList
         ? "my"
-        : view;
+        : view === "leave" && data && !showLeave
+          ? "my"
+          : view;
 
   const tabs: { id: HrmView; label: string; show: boolean }[] = [
     { id: "payroll", label: L("လစာတွက်", "Payroll"), show: showPayroll },
     // Payroll List (Pyae, 2026-12-12): the month's whole payroll in
     // one table + Excel export, Admin (hrm.payroll_list / manage).
     { id: "list", label: L("Payroll List", "Payroll List"), show: !!data?.canPayrollList },
+    { id: "leave", label: L("🌴 Leave (ခွင့်)", "🌴 Leave"), show: showLeave },
     { id: "my", label: L("ကိုယ့်လစာ", "My Salary"), show: !!data?.canMySalary },
     { id: "setup", label: L("ဝန်ထမ်း လစာ သတ်မှတ်", "Salary Setup"), show: !!data?.canManage },
     { id: "rules", label: L("HRM Rules", "HRM Rules"), show: !!data },
@@ -284,7 +293,7 @@ function HrmContent() {
   return (
     <div className="mx-auto max-w-[1100px] px-3 pb-28 pt-3 sm:px-4 lg:pb-8">
       <div className="flex flex-wrap items-center gap-2">
-        <h1 className="text-lg font-extrabold text-[var(--text)]">HRM — {L("လစာ", "Payroll")}</h1>
+        <h1 className="text-lg font-extrabold text-[var(--text)]">HRM — {L("လစာ · Leave", "Payroll · Leave")}</h1>
         {data?.me && (
           <span className="text-sm text-[var(--dim)]">👤 {data.me.name}</span>
         )}
@@ -324,6 +333,7 @@ function HrmContent() {
       {data && effectiveView === "list" && (
         <PayrollListView data={data} period={period} setPeriod={setPeriod} />
       )}
+      {data && effectiveView === "leave" && <LeaveView hrmToken={hrmToken} />}
       {data && effectiveView === "my" && <MySalaryList data={data} />}
       {data && effectiveView === "setup" && <SalarySetupView data={data} period={period} />}
       {data && effectiveView === "rules" && <RulesView data={data} period={period} />}
@@ -544,6 +554,7 @@ function PayrollView({
           rules={data.rules}
           canAttendance={data.canAttendance}
           ai={data.aiAttendance}
+          leavePayroll={data.leavePayroll.find((x) => x.userId === editing.employee.id) ?? null}
           onClose={() => setEditing(null)}
           onSaved={() => {
             setEditing(null);
@@ -668,6 +679,7 @@ function PayslipEditor({
   rules,
   canAttendance,
   ai,
+  leavePayroll,
   onClose,
   onSaved,
 }: {
@@ -677,6 +689,7 @@ function PayslipEditor({
   rules: Rules;
   canAttendance: boolean;
   ai: AiAttendanceState;
+  leavePayroll: HrmHome["leavePayroll"][number] | null;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -721,19 +734,28 @@ function PayslipEditor({
   const workDays = rules.workDaysPerMonth || 26;
   const transportPaid =
     n(presentDays) * 100 >= workDays * rules.transportationMinPercent ? transportAllow : 0;
+  // Approved-leave merge preview (server recomputes on save): max
+  // with the manual summary, never double-counted.
+  const leavePaid = leavePayroll?.paidDays ?? payslip?.leavePaidDays ?? 0;
+  const leaveUnpaid = leavePayroll?.unpaidDays ?? payslip?.leaveUnpaidDays ?? 0;
+  const clinicReimb = leavePayroll?.clinicReimbursement ?? payslip?.clinicReimbursement ?? 0;
+  const annualPayout = payslip?.annualLeavePayoutAmount ?? 0;
+  const effUnpaid = Math.max(n(unpaidDays), leaveUnpaid);
+  const effPaid = Math.max(n(paidDays), leavePaid);
   const attendancePaid =
-    n(unpaidDays) <= 0 && n(paidDays) <= 0 && n(presentDays) >= workDays ? attendanceAllow : 0;
+    effUnpaid <= 0 && effPaid <= 0 && n(presentDays) >= workDays ? attendanceAllow : 0;
   const timeOtPaidMin = otPaidMinutes(n(timeOtMin));
   const dayOtPaidMin = otPaidMinutes(n(dayOtMin));
   const timeOtAmt = Math.round((timeOtPaidMin / 60) * timeOtRate);
   const dayOtAmt = Math.round((dayOtPaidMin / 60) * dayOtRate);
   const lateDed = n(lateMin) * rules.lateRatePerMin;
   const earlyDed = n(earlyMin) * rules.earlyOutRatePerMin;
-  const unpaidDed = Math.round((basic / workDays) * n(unpaidDays));
+  const unpaidDed = Math.round((basic / workDays) * effUnpaid);
   const fineTotal = fines.reduce((s, f) => s + n(f.amount), 0);
   const extraEarnTotal = extraEarn.reduce((s, l) => s + n(l.amount), 0);
   const extraDedTotal = extraDed.reduce((s, l) => s + n(l.amount), 0);
-  const totalEarn = basic + transportPaid + attendancePaid + timeOtAmt + dayOtAmt + n(targetBonus) + extraEarnTotal;
+  const totalEarn =
+    basic + transportPaid + attendancePaid + timeOtAmt + dayOtAmt + n(targetBonus) + clinicReimb + annualPayout + extraEarnTotal;
   const totalDed = lateDed + earlyDed + unpaidDed + fineTotal + extraDedTotal;
   const netBeforeAdj = totalEarn - totalDed;
   const net = netBeforeAdj + n(adjustment);
@@ -872,6 +894,42 @@ function PayslipEditor({
           {L(`Late/Time out ၁ မိနစ် ${num(rules.lateRatePerMin)} Ks`, `Late/Time out ${rules.lateRatePerMin} Ks/min`)}
         </p>
       </div>
+
+      {(leavePaid > 0 || leaveUnpaid > 0 || clinicReimb > 0 || annualPayout > 0) && (
+        <div
+          className={`mt-4 rounded-xl p-3 text-sm ${
+            n(unpaidDays) < leaveUnpaid || n(paidDays) < leavePaid
+              ? "bg-[var(--warn-bg)] text-[var(--warn)]"
+              : "bg-[var(--ok-bg)] text-[var(--ok)]"
+          }`}
+          role="note"
+        >
+          <p className="font-extrabold">🌴 {L("Approve ပြီး Leave (auto)", "Approved leave (auto)")}</p>
+          <p className="mt-0.5 tabular-nums">
+            {L("လစာနဲ့ ခွင့်", "Paid leave")} {num(leavePaid)} {L("ရက်", "days")}
+            {leaveUnpaid > 0 && (
+              <> · Unpaid Leave {num(leaveUnpaid)} {L("ရက်", "days")}</>
+            )}
+            {clinicReimb > 0 && (
+              <> · {L("ဆေးခန်းဖိုး ပြန်ပေး", "Clinic reimbursement")} {ks(clinicReimb)}</>
+            )}
+            {annualPayout > 0 && (
+              <> · Annual Leave Payout {ks(annualPayout)}</>
+            )}
+          </p>
+          <p className="mt-0.5 text-xs">
+            {n(unpaidDays) < leaveUnpaid || n(paidDays) < leavePaid
+              ? L(
+                  `⚠ Attendance summary မှာ Unpaid ${num(n(unpaidDays))} / Paid ${num(n(paidDays))} ပဲ ရှိပြီး Approve ပြီး Leave က Unpaid ${num(leaveUnpaid)} / Paid ${num(leavePaid)} ဖြစ်နေပါတယ် — ပိုများတဲ့ဂဏန်းနဲ့ တွက်ပါမယ် (နှစ်ခါ မနှုတ်ပါ)။ စာရွက် ပြန်စစ်ပါ။`,
+                  `⚠ Attendance summary shows Unpaid ${num(n(unpaidDays))} / Paid ${num(n(paidDays))} but approved leave is Unpaid ${num(leaveUnpaid)} / Paid ${num(leavePaid)} — the larger figure is used (never deducted twice). Please re-check the sheet.`,
+                )
+              : L(
+                  "Attendance summary နဲ့ ကိုက်ပါတယ် — နှစ်ခါ မနှုတ်ပါ (ပိုများတဲ့ဂဏန်းပဲ သုံးပါတယ်)။",
+                  "Matches the attendance summary — never deducted twice (the larger figure is used).",
+                )}
+          </p>
+        </div>
+      )}
 
       {canAttendance && (
         <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
@@ -1239,6 +1297,18 @@ function PayslipLines({ p }: { p: Payslip }) {
           `${num(p.dayOtMinutes)} min → ${fmtHours(p.dayOtPaidMinutes)} × ${ks(p.dayOtRatePerHour ?? 0)}/hr`,
         )}
       {(p.targetBonus ?? 0) > 0 && row("Target Bonus", p.targetBonus)}
+      {(p.clinicReimbursement ?? 0) > 0 &&
+        row(
+          L("ဆေးခန်းဖိုး ပြန်ပေး (Medical)", "Clinic fee reimbursement (Medical)"),
+          p.clinicReimbursement,
+          L("တစ်လ တစ်ခါ · အများဆုံး 10,000 Ks", "Once a month · up to 10,000 Ks"),
+        )}
+      {(p.annualLeavePayoutAmount ?? 0) > 0 &&
+        row(
+          `Annual Leave Payout (${num(p.annualLeavePayoutDays)} ${L("ရက် ကျန်", "unused days")})`,
+          p.annualLeavePayoutAmount,
+          `Basic ÷ ${num(p.workDaysPerMonth)} × ${num(p.annualLeavePayoutDays)}`,
+        )}
       {p.extraEarnings.map((l, i) => (
         <div key={`e${i}`}>{row(l.label, l.amount)}</div>
       ))}
@@ -1259,11 +1329,13 @@ function PayslipLines({ p }: { p: Payslip }) {
           `${num(p.earlyOutMinutes)} × ${num(p.earlyOutRatePerMin)} Ks`,
           true,
         )}
-      {p.unpaidLeaveDays > 0 &&
+      {p.effectiveUnpaidLeaveDays > 0 &&
         row(
-          `Unpaid Leave (${num(p.unpaidLeaveDays)} ${L("ရက်", "days")})`,
+          `Unpaid Leave (${num(p.effectiveUnpaidLeaveDays)} ${L("ရက်", "days")})`,
           p.unpaidLeaveDeduction,
-          `Basic ÷ ${num(p.workDaysPerMonth)} × ${num(p.unpaidLeaveDays)}`,
+          p.leaveUnpaidDays > 0
+            ? `Basic ÷ ${num(p.workDaysPerMonth)} × ${num(p.effectiveUnpaidLeaveDays)} · ${L("Approve ပြီး Leave က", "from approved leave")} ${num(p.leaveUnpaidDays)} ${L("ရက်", "days")}`
+            : `Basic ÷ ${num(p.workDaysPerMonth)} × ${num(p.effectiveUnpaidLeaveDays)}`,
           true,
         )}
       {p.fines.map((f, i) => (
@@ -1292,8 +1364,8 @@ function PayslipLines({ p }: { p: Payslip }) {
       </p>
       <p className="mt-2 text-xs tabular-nums text-[var(--dim)]">
         {L("လာရက်", "Present")} {num(p.presentDays)}/{num(p.workDaysPerMonth)}
-        {p.unpaidLeaveDays > 0 && ` · Unpaid ${num(p.unpaidLeaveDays)}`}
-        {p.paidLeaveDays > 0 && ` · ${L("လစာနဲ့ ခွင့်", "Paid leave")} ${num(p.paidLeaveDays)}`}
+        {p.effectiveUnpaidLeaveDays > 0 && ` · Unpaid ${num(p.effectiveUnpaidLeaveDays)}`}
+        {p.effectivePaidLeaveDays > 0 && ` · ${L("လစာနဲ့ ခွင့်", "Paid leave")} ${num(p.effectivePaidLeaveDays)}`}
         {p.lateMinutes > 0 && ` · Late ${num(p.lateMinutes)} min`}
         {p.earlyOutMinutes > 0 && ` · Time out ${num(p.earlyOutMinutes)} min`}
         {p.timeOtMinutes > 0 && ` · Time OT ${fmtHours(p.timeOtPaidMinutes)}`}
@@ -1591,7 +1663,14 @@ function SalarySetupView({ data, period }: { data: HrmHome; period: string }) {
   const qc = useQueryClient();
   const [editingId, setEditingId] = useState<number | null>(null);
   const [error, setError] = useState("");
-  const [draft, setDraft] = useState({ basic: "", transport: "", attendance: "", otLevel: "junior" as "junior" | "senior" });
+  const [draft, setDraft] = useState({
+    basic: "",
+    transport: "",
+    attendance: "",
+    otLevel: "junior" as "junior" | "senior",
+    isPermanent: false,
+    leaveStartDate: "",
+  });
 
   const save = useMutation({
     mutationFn: async (userId: number) =>
@@ -1601,6 +1680,8 @@ function SalarySetupView({ data, period }: { data: HrmHome; period: string }) {
         transportationAllowance: Number(draft.transport) || 0,
         attendanceAllowance: Number(draft.attendance) || 0,
         otLevel: draft.otLevel,
+        isPermanent: draft.isPermanent,
+        leaveStartDate: draft.isPermanent ? draft.leaveStartDate || null : draft.leaveStartDate || null,
         viewerAuth,
       }),
     onSuccess: () => {
@@ -1618,6 +1699,8 @@ function SalarySetupView({ data, period }: { data: HrmHome; period: string }) {
       transport: String(emp.transportationAllowance ?? data.rules.defaultTransportation),
       attendance: String(emp.attendanceAllowance ?? data.rules.defaultAttendance),
       otLevel: emp.otLevel,
+      isPermanent: emp.isPermanent,
+      leaveStartDate: emp.leaveStartDate ?? "",
     });
   };
 
@@ -1647,6 +1730,9 @@ function SalarySetupView({ data, period }: { data: HrmHome; period: string }) {
                   Basic {emp.basic === null ? L("မထည့်ရသေး", "not set") : ks(emp.basic)} · Transportation{" "}
                   {ks(emp.transportationAllowance ?? 0)} · Attendance {ks(emp.attendanceAllowance ?? 0)} ·{" "}
                   {emp.otLevel === "senior" ? "Senior" : "Junior"} OT
+                  {emp.isPermanent
+                    ? ` · 🌴 Permanent${emp.leaveStartDate ? ` · Leave ${L("စရက်", "from")} ${fmtDate(emp.leaveStartDate)}` : ""}`
+                    : ""}
                 </p>
               </div>
               <button type="button" onClick={() => openEdit(emp)} className={`${btnGhost} ml-auto`}>
@@ -1673,8 +1759,51 @@ function SalarySetupView({ data, period }: { data: HrmHome; period: string }) {
                     </select>
                   </div>
                 </div>
+                <div className="mt-3 flex flex-wrap items-end gap-3 rounded-xl bg-[var(--surface-alt)] p-3">
+                  <label className="flex cursor-pointer items-center gap-2 text-sm font-bold text-[var(--text)]">
+                    <input
+                      type="checkbox"
+                      checked={draft.isPermanent}
+                      onChange={(e) => setDraft({ ...draft, isPermanent: e.target.checked })}
+                      aria-label={`${emp.name} Permanent`}
+                      className="h-5 w-5 accent-[var(--accent)]"
+                    />
+                    🌴 Permanent {L("(Annual 7 + Medical 7 ရက်)", "(Annual 7 + Medical 7 days)")}
+                  </label>
+                  <div>
+                    <label className={labelCls} htmlFor={`hrm-leave-start-${emp.id}`}>
+                      {L("Leave စရက်", "Leave-start date")}
+                    </label>
+                    <input
+                      id={`hrm-leave-start-${emp.id}`}
+                      type="date"
+                      value={draft.leaveStartDate}
+                      onChange={(e) => setDraft({ ...draft, leaveStartDate: e.target.value })}
+                      aria-label={`${emp.name} ${L("Leave စရက်", "Leave-start date")}`}
+                      className={`${inputCls} mt-1`}
+                    />
+                  </div>
+                  <p className="w-full text-xs text-[var(--dim)]">
+                    {L(
+                      "Permanent ပဲ Leave ရပါတယ် — တစ်လ 0.5 ရက် စုပြီး December မှာ 1 ရက် ထပ်ရလို့ တစ်နှစ် 7 ရက် ပြည့်ပါတယ်။",
+                      "Only permanent staff get leave — 0.5 day/month plus 1 extra day in December = 7 days/year.",
+                    )}
+                  </p>
+                </div>
                 <div className="mt-2.5 flex gap-2">
-                  <button type="button" disabled={save.isPending} onClick={() => save.mutate(emp.id)} className={btnPrimary}>
+                  <button
+                    type="button"
+                    disabled={save.isPending}
+                    onClick={() => {
+                      if (draft.isPermanent && !draft.leaveStartDate) {
+                        setError(L("Permanent ဆို Leave စရက် ထည့်ရပါမယ်", "Permanent staff need a leave-start date"));
+                        return;
+                      }
+                      setError("");
+                      save.mutate(emp.id);
+                    }}
+                    className={btnPrimary}
+                  >
                     {save.isPending ? L("သိမ်းနေပါတယ်…", "Saving…") : L("သိမ်းမယ်", "Save")}
                   </button>
                   <button type="button" onClick={() => setEditingId(null)} className={btnGhost}>
@@ -1756,6 +1885,7 @@ function RulesView({ data, period }: { data: HrmHome; period: string }) {
     ["OT", L("၃၀ မိနစ် အပိုင်းလိုက် (၃၀ အောက် ၀ · ၃၀–၅၀ က ၃၀ မိနစ် · ၅၀ ကျော် ၁ နာရီ), အလုပ်ချိန် ၈ နာရီ ထမင်းစား ၁ နာရီ နှုတ်ပြီး", "30-min blocks (under 30 = 0, 30–50 = 30 min, over 50 = 1 hr), beyond 8 worked hours, lunch deducted")],
     ["Day OT", L("ကိုယ့်ပိတ်ရက် လာဆင်းတာ — attendance စာရွက်မှာ OT မှတ်ထားပြီး တစ်ပတ် ၇ ရက် ဆက်တိုက်ဆင်းမှ", "Working one's own off day — sheet-marked OT in a 7-consecutive-day week")],
     [L("Attendance စာရွက်", "Attendance sheet"), L("လကုန်ရင် တစ်ယောက်ချင်း 📎 attach လုပ်ပါ — Excel/CSV import က Late/Time out/OT auto တွက်ပေးပြီး preview စစ်ပြီးမှ အတည်ပြုရမယ်။ MIS နေ့ရဲ့ Late မနှုတ်ပါ၊ device OvTim ကို Time OT အဖြစ် မသုံးပါ (ထမင်းစား ၁ နာရီ မနှုတ်ထားလို့)။", "Attach each person's sheet at month end — Excel/CSV import auto-calculates Late/Time out/OT with a review preview before applying. MIS-day Late is never deducted; device OvTim is never Time OT (lunch not deducted).")],
+    ["🌴 Leave", L("Permanent ပဲ Annual 7 ရက် + Medical 7 ရက် — တစ်လ 0.5 စု၊ December 1 ရက် ထပ်ရ (တစ်နှစ် 7 ပြည့်)။ Balance ကျော်ယူရင် ပိုတာ Unpaid Leave ဖြစ်ပြီး payslip ထဲ auto ဝင်တယ် (attendance summary နဲ့ နှစ်ခါ မနှုတ်)။ Medical ဆို ဆေးခန်းစာရွက် ပုံ လိုပြီး ဆေးခန်းဖိုး တစ်လ တစ်ခါ အများဆုံး 10,000 ပြန်ပေးတယ်။ နှစ်ကုန် ကျန် Annual က Basic ÷ 26 × ကျန်ရက် နဲ့ December payslip မှာ ပြန်ပေး၊ ကျန် Medical ပျောက်တယ်။", "Permanent only: Annual 7 + Medical 7 days — 0.5/month plus 1 extra day in December (= 7/yr). Beyond the accrued balance becomes Unpaid Leave and merges into the payslip (never double-counted with the attendance summary). Medical needs the clinic-paper photo; clinic fee reimbursed up to 10,000 once a month. Unused Annual pays out Basic ÷ 26 × unused on the December payslip; unused Medical expires.")],
     ["Payroll List", L("လအလိုက် ဝန်ထမ်းအားလုံး လစာ တစ်စာရင်းတည်း ကြည့်ပြီး Excel ထုတ်လို့ရတယ် (Admin) — လဟောင်းတွေလည်း ပြန်ကြည့်လို့ရတယ်။", "The whole month's payroll in one table with Excel export (Admin) — past months stay reviewable.")],
     [L("AI ပုံ auto ဖတ်", "AI photo read"), data.aiAttendance.enabled
       ? data.aiAttendance.keyConfigured

@@ -41,6 +41,17 @@ import {
   type AiAttendanceResult,
 } from "./aiAttendance";
 import {
+  accruedForYear,
+  accruedThroughMonth,
+  annualLeavePayout,
+  clinicReimbursement,
+  leaveDayCount,
+  leaveRequestRefusal,
+  splitLeaveDays,
+  LEAVE_ENTITLEMENT_DAYS,
+  type LeaveType,
+} from "./leave";
+import {
   MUSE_PERMISSION_KEY,
   generateAndStoreMuseToken,
   loadMuseConnectionState,
@@ -1171,6 +1182,15 @@ const PERMISSION_SECTIONS: {
       // on/off switch in HRM Rules and the ANTHROPIC_API_KEY env
       // var gate it further (either off/absent = no API call).
       { key: "hrm.ai_attendance", label: "Attendance ပုံ AI နဲ့ auto ဖတ်ရန်" },
+      // HRM Leave (Pyae, 2026-12-12): permanent staff request Annual /
+      // Medical leave, Manager/Admin approves, Admin/Manager sees the
+      // Leave Summary. leave_request seeds to every role (staff must
+      // be able to ask); approve + summary seed to Manager; Admin
+      // always holds every key. Approvers never see salary amounts
+      // through the leave screens.
+      { key: "hrm.leave_request", label: "Leave တင်ရန် (Annual / Medical)" },
+      { key: "hrm.leave_approve", label: "Leave approve/reject လုပ်ရန်" },
+      { key: "hrm.leave_summary", label: "Leave Summary ကြည့်/Excel ထုတ်ရန်" },
     ],
   },
   {
@@ -1244,6 +1264,9 @@ const MANAGER_PERMISSIONS = [
   // sees other people's salary amounts.
   "hrm.fine",
   "hrm.my_salary",
+  "hrm.leave_request",
+  "hrm.leave_approve",
+  "hrm.leave_summary",
   "sell.view",
   "sell.add",
   "stock.view",
@@ -1256,7 +1279,7 @@ const MANAGER_PERMISSIONS = [
   "customers.edit",
 ];
 const MANAGER_DESCRIPTION =
-  "ရောင်း / stock / expense / customer နဲ့ Stock Report ၃ ခုပဲ ရတယ် (ခွင့်ပြုချက် ၁၄ ခု) — အရင်းဈေး·အမြတ် မမြင်ရ၊ Purchase လုပ်မရ၊ ဘောင်ချာ ပယ်ဖျက်မရ၊ Transfer approve လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ (အဲ့ဒါတွေ Admin ပဲ)";
+  "ရောင်း / stock / expense / customer နဲ့ Stock Report ၃ ခုပဲ ရတယ် (ခွင့်ပြုချက် ၁၇ ခု) — အရင်းဈေး·အမြတ် မမြင်ရ၊ Purchase လုပ်မရ၊ ဘောင်ချာ ပယ်ဖျက်မရ၊ Transfer approve လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ (အဲ့ဒါတွေ Admin ပဲ)";
 const STOCK_KEEPER_DESCRIPTION =
   "ဂိုဒေါင်/stock တာဝန်ခံ — stock ကြည့်/ရွှေ့/လက်ခံ နဲ့ Stock Report ၃ ခုပဲ၊ Purchase လုပ်မရ (Admin ပဲ)";
 
@@ -1276,6 +1299,7 @@ const STOCK_KEEPER_DESCRIPTION =
  * Admin-only), users.* / roles.* / settings.access. */
 const ACCOUNT_PERMISSIONS = [
   "hrm.my_salary",
+  "hrm.leave_request",
   "sell.view",
   "sell.payment",
   "stationery.issue",
@@ -1288,7 +1312,7 @@ const ACCOUNT_PERMISSIONS = [
   "customers.view",
 ];
 const ACCOUNT_DESCRIPTION =
-  "စာရင်းကိုင် — အရောင်း Payment၊ Stationery (ထုတ်/ဝယ်/ရေတွက်/ပစ္စည်း စီမံ)၊ Expense နဲ့ Sell Payment / Expense Report ပဲ ရတယ် (ခွင့်ပြုချက် ၁၂ ခု) — အဝယ် Payment က Admin ပဲ၊ Purchase ကြည့်မရ၊ ရောင်းမရ၊ ဘောင်ချာ ပြင်/ပယ်ဖျက်မရ၊ အရင်းဈေး·အမြတ် မမြင်ရ၊ Transfer လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ";
+  "စာရင်းကိုင် — အရောင်း Payment၊ Stationery (ထုတ်/ဝယ်/ရေတွက်/ပစ္စည်း စီမံ)၊ Expense နဲ့ Sell Payment / Expense Report ပဲ ရတယ် (ခွင့်ပြုချက် ၁၃ ခု) — အဝယ် Payment က Admin ပဲ၊ Purchase ကြည့်မရ၊ ရောင်းမရ၊ ဘောင်ချာ ပြင်/ပယ်ဖျက်မရ၊ အရင်းဈေး·အမြတ် မမြင်ရ၊ Transfer လုပ်မရ၊ user/role စီမံမရ၊ Settings ဝင်မရ";
 
 /** Starter roles, seeded once when the roles table is empty. Admin-only
  * rule (Pyae, 2026-12-09): except for Admin, nobody sees cost prices /
@@ -1311,13 +1335,14 @@ const SEED_ROLES: { name: string; description: string; permissions: string[] }[]
   {
     name: "Cashier",
     description: "Counter အရောင်း — ရောင်းရန် နဲ့ ပစ္စည်း/customer ကြည့်ရုံပဲ",
-    permissions: ["hrm.my_salary", "sell.view", "sell.add", "products.view", "customers.view", "customers.add"],
+    permissions: ["hrm.my_salary", "hrm.leave_request", "sell.view", "sell.add", "products.view", "customers.view", "customers.add"],
   },
   {
     name: "Stock Keeper",
     description: STOCK_KEEPER_DESCRIPTION,
     permissions: [
       "hrm.my_salary",
+      "hrm.leave_request",
       "stock.view",
       "stock.transfer",
       "stock.transfer_receive",
@@ -1330,7 +1355,7 @@ const SEED_ROLES: { name: string; description: string; permissions: string[] }[]
   {
     name: "Wholesale Staff",
     description: "လက်ကားအရောင်း — wholesale ရောင်းရန် နဲ့ stock ကြည့်ရန်",
-    permissions: ["hrm.my_salary", "sell.view", "sell.add", "products.view", "stock.view", "customers.view", "customers.add"],
+    permissions: ["hrm.my_salary", "hrm.leave_request", "sell.view", "sell.add", "products.view", "stock.view", "customers.view", "customers.add"],
   },
   {
     name: "Account",
@@ -1401,6 +1426,14 @@ const REPORT_PERMISSIONS_FLAG = "roles_report_permissions_2026_12_09";
  * later Roles-editor change. */
 const HRM_PERMISSIONS_FLAG = "roles_hrm_permissions_2026_12_12";
 
+/** One-time flag for HRM Leave permissions (Pyae, 2026-12-12): stored
+ * roles predate the hrm.leave_* keys, so every role gains
+ * hrm.leave_request (staff ask for their own leave) and the stored
+ * Manager role gains hrm.leave_approve + hrm.leave_summary (Manager
+ * or Admin approves — whoever is available) ONCE; afterwards the
+ * Roles editor decides. */
+const HRM_LEAVE_PERMISSIONS_FLAG = "roles_hrm_leave_permissions_2026_12_12";
+
 async function setRoleFlag(ctx: Ctx, key: string): Promise<void> {
   const db = ctx.db<typeof schema>();
   await db
@@ -1434,6 +1467,7 @@ async function ensureSeedRoles(ctx: Ctx): Promise<void> {
     await setRoleFlag(ctx, ACCOUNT_ROLE_FLAG);
     await setRoleFlag(ctx, REPORT_PERMISSIONS_FLAG);
     await setRoleFlag(ctx, HRM_PERMISSIONS_FLAG);
+    await setRoleFlag(ctx, HRM_LEAVE_PERMISSIONS_FLAG);
     return;
   }
   // No expense.manage backfill for the stored Manager role: the
@@ -1586,6 +1620,36 @@ async function ensureSeedRoles(ctx: Ctx): Promise<void> {
         .where(eq(schema.roles.id, r.id));
     }
     await setRoleFlag(ctx, HRM_PERMISSIONS_FLAG);
+  }
+  // One-time HRM Leave permission grant (Pyae, 2026-12-12): see
+  // HRM_LEAVE_PERMISSIONS_FLAG above.
+  const [leaveFlag] = await db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, HRM_LEAVE_PERMISSIONS_FLAG))
+    .limit(1);
+  if (!leaveFlag) {
+    const rows = await db.select().from(schema.roles);
+    for (const r of rows) {
+      let perms = parsePermissions(r.permissions);
+      if (r.name === BUILTIN_ADMIN_NAME) {
+        perms = [...ALL_PERMISSION_KEYS];
+      } else {
+        if (!perms.includes("hrm.leave_request")) perms.push("hrm.leave_request");
+        if (r.name === "Manager") {
+          if (!perms.includes("hrm.leave_approve")) perms.push("hrm.leave_approve");
+          if (!perms.includes("hrm.leave_summary")) perms.push("hrm.leave_summary");
+        }
+      }
+      await db
+        .update(schema.roles)
+        .set({
+          permissions: JSON.stringify([...new Set(perms)]),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.roles.id, r.id));
+    }
+    await setRoleFlag(ctx, HRM_LEAVE_PERMISSIONS_FLAG);
   }
 }
 
@@ -2293,6 +2357,15 @@ type PayslipInputs = {
   presentDays: number;
   unpaidLeaveDays: number;
   paidLeaveDays: number;
+  // Approved-leave merge (2026-12-12): paid/unpaid days from approved
+  // leave requests in the month + clinic reimbursement + December
+  // Annual payout. Manual summary days merge via max() in
+  // computePayslip so a sheet-written unpaid day is never deducted
+  // twice.
+  leavePaidDays: number;
+  leaveUnpaidDays: number;
+  clinicReimbursement: number;
+  annualLeavePayoutAmount: number;
   lateMinutes: number;
   earlyOutMinutes: number;
   timeOtMinutes: number;
@@ -2348,6 +2421,10 @@ function inputsOfRow(row: typeof schema.payslips.$inferSelect): PayslipInputs {
     timeOtMinutes: row.timeOtMinutes,
     dayOtMinutes: row.dayOtMinutes,
     targetBonus: row.targetBonus,
+    leavePaidDays: row.leavePaidDays,
+    leaveUnpaidDays: row.leaveUnpaidDays,
+    clinicReimbursement: row.clinicReimbursement,
+    annualLeavePayoutAmount: row.annualLeavePayoutAmount,
     extraEarnings: parseMoneyLines(row.extraEarningsJson),
     extraDeductions: parseMoneyLines(row.extraDeductionsJson),
     fines: parseFineLines(row.finesJson),
@@ -2363,9 +2440,16 @@ function computePayslip(snap: PayslipSnapshot, inp: PayslipInputs) {
     inp.presentDays * 100 >= workDays * snap.transportationMinPercent
       ? snap.transportationAllowance
       : 0;
+  // Approved leave merges with the manual attendance summary via
+  // max(): the sheet's unpaid/paid days already include the leave
+  // when staff wrote them, so adding would double-count; when the
+  // sheet forgot them, the approved leave still counts. Any
+  // approved leave in the month therefore loses Attendance.
+  const effectiveUnpaidDays = Math.max(inp.unpaidLeaveDays, inp.leaveUnpaidDays);
+  const effectivePaidDays = Math.max(inp.paidLeaveDays, inp.leavePaidDays);
   const attendancePaid =
-    inp.unpaidLeaveDays <= 0 &&
-    inp.paidLeaveDays <= 0 &&
+    effectiveUnpaidDays <= 0 &&
+    effectivePaidDays <= 0 &&
     inp.presentDays >= workDays
       ? snap.attendanceAllowance
       : 0;
@@ -2375,7 +2459,7 @@ function computePayslip(snap: PayslipSnapshot, inp: PayslipInputs) {
   const dayOtAmount = Math.round((dayOtPaidMinutes / 60) * snap.dayOtRatePerHour);
   const lateDeduction = inp.lateMinutes * snap.lateRatePerMin;
   const earlyOutDeduction = inp.earlyOutMinutes * snap.earlyOutRatePerMin;
-  const unpaidLeaveDeduction = Math.round((snap.basic / workDays) * inp.unpaidLeaveDays);
+  const unpaidLeaveDeduction = Math.round((snap.basic / workDays) * effectiveUnpaidDays);
   const fineTotal = inp.fines.reduce((s, f) => s + f.amount, 0);
   const extraEarnTotal = inp.extraEarnings.reduce((s, l) => s + l.amount, 0);
   const extraDedTotal = inp.extraDeductions.reduce((s, l) => s + l.amount, 0);
@@ -2386,6 +2470,8 @@ function computePayslip(snap: PayslipSnapshot, inp: PayslipInputs) {
     timeOtAmount +
     dayOtAmount +
     inp.targetBonus +
+    inp.clinicReimbursement +
+    inp.annualLeavePayoutAmount +
     extraEarnTotal;
   const totalDeductions =
     lateDeduction + earlyOutDeduction + unpaidLeaveDeduction + fineTotal + extraDedTotal;
@@ -2452,6 +2538,16 @@ const payslipOut = z.object({
   presentDays: z.number(),
   unpaidLeaveDays: z.number(),
   paidLeaveDays: z.number(),
+  // Approved-leave merge as stored on the payslip + the effective
+  // (max-merged) days the calculation actually used.
+  leavePaidDays: z.number(),
+  leaveUnpaidDays: z.number(),
+  effectivePaidLeaveDays: z.number(),
+  effectiveUnpaidLeaveDays: z.number(),
+  clinicReimbursement: z.number().nullable(),
+  annualLeavePayoutDays: z.number(),
+  annualLeavePayoutAmount: z.number().nullable(),
+  annualLeavePayoutApplied: z.boolean(),
   lateMinutes: z.number(),
   earlyOutMinutes: z.number(),
   timeOtMinutes: z.number(),
@@ -2535,6 +2631,14 @@ async function toPayslipOut(
     presentDays: row.presentDays,
     unpaidLeaveDays: row.unpaidLeaveDays,
     paidLeaveDays: row.paidLeaveDays,
+    leavePaidDays: row.leavePaidDays,
+    leaveUnpaidDays: row.leaveUnpaidDays,
+    effectivePaidLeaveDays: Math.max(row.paidLeaveDays, row.leavePaidDays),
+    effectiveUnpaidLeaveDays: Math.max(row.unpaidLeaveDays, row.leaveUnpaidDays),
+    clinicReimbursement: m(row.clinicReimbursement),
+    annualLeavePayoutDays: row.annualLeavePayoutDays,
+    annualLeavePayoutAmount: m(row.annualLeavePayoutAmount),
+    annualLeavePayoutApplied: row.annualLeavePayoutApplied,
     lateMinutes: row.lateMinutes,
     earlyOutMinutes: row.earlyOutMinutes,
     timeOtMinutes: row.timeOtMinutes,
@@ -2623,6 +2727,10 @@ async function ensurePayslipRow(
     presentDays: 0,
     unpaidLeaveDays: 0,
     paidLeaveDays: 0,
+    leavePaidDays: 0,
+    leaveUnpaidDays: 0,
+    clinicReimbursement: 0,
+    annualLeavePayoutAmount: 0,
     lateMinutes: 0,
     earlyOutMinutes: 0,
     timeOtMinutes: 0,
@@ -2633,13 +2741,27 @@ async function ensurePayslipRow(
     fines: [],
     adjustment: 0,
   };
-  const amounts = computePayslip(snap, emptyInputs);
+  const leaveSummary = leavePayrollForMonth(
+    await loadLeaveRows(ctx),
+    userId,
+    period,
+  );
+  const inputs: PayslipInputs = {
+    ...emptyInputs,
+    leavePaidDays: leaveSummary.paidDays,
+    leaveUnpaidDays: leaveSummary.unpaidDays,
+    clinicReimbursement: leaveSummary.clinicReimbursement,
+  };
+  const amounts = computePayslip(snap, inputs);
   const ins = await db
     .insert(schema.payslips)
     .values({
       userId,
       period,
       ...snap,
+      leavePaidDays: inputs.leavePaidDays,
+      leaveUnpaidDays: inputs.leaveUnpaidDays,
+      clinicReimbursement: inputs.clinicReimbursement,
       ...amounts,
       createdBy: loginName,
       updatedBy: loginName,
@@ -2842,6 +2964,343 @@ async function hasValidHrmReauthToken(
   const tokens = await loadHrmReauthTokens(ctx);
   return tokens.some((t) => t.userId === userId && t.hash === hash);
 }
+
+
+// ---------- HRM Leave (Pyae, 2026-12-12) ----------
+//
+// Permanent staff only: Annual 7 days/yr + Medical 7 days/yr,
+// accrued 0.5/month plus a 1-day December top-up (Dec = 1.5, year
+// total 7; February accrued = 1) from the leave-start month.
+// Staff request (full-day range or half-day 0.5, reason required;
+// Medical also needs the clinic-paper photo + clinic fee), a
+// Manager or Admin approves/rejects (who/when stamped). The portion
+// beyond the balance accrued by the leave date is Unpaid Leave
+// excess. Approved leave merges into that month's payslip (max with
+// the manual attendance summary — never double-counted), loses the
+// Attendance allowance, and the first approved medical claim of a
+// month reimburses min(clinic fee, 10,000) once. Year end: unused
+// Annual pays out Basic ÷ 26 × unused into the December payslip
+// (Admin-applied, once); unused Medical expires, no carry.
+// Pure math lives in ./leave (unit-tested); balances here are always
+// computed from leave_requests rows, never stored.
+
+type LeaveRow = typeof schema.leaveRequests.$inferSelect;
+type StaffRow = typeof schema.staffUsers.$inferSelect;
+
+const leaveBalanceOut = z.object({
+  entitlement: z.number(),
+  accrued: z.number(),
+  usedPaid: z.number(),
+  unpaidExcess: z.number(),
+  remaining: z.number(),
+});
+
+const leaveRequestOut = z.object({
+  id: z.number(),
+  userId: z.number(),
+  userName: z.string(),
+  type: z.enum(["annual", "medical"]),
+  startDate: z.string(),
+  endDate: z.string(),
+  days: z.number(),
+  isHalfDay: z.boolean(),
+  reason: z.string(),
+  clinicFee: z.number(),
+  attachment: z
+    .object({ url: z.string(), name: z.string(), mime: z.string() })
+    .nullable(),
+  status: z.enum(["pending", "approved", "rejected", "cancelled"]),
+  // Approved: the frozen split. Pending: the projected split if
+  // approved now (shown on the approval card before deciding).
+  paidDays: z.number(),
+  unpaidDays: z.number(),
+  // Medical reimbursement state: "eligible" (this claim gets
+  // min(fee,10,000)), "month_used" (an earlier approved claim took
+  // this month's one reimbursement), "none" (annual / no fee /
+  // rejected / cancelled).
+  reimbursement: z.enum(["eligible", "month_used", "none"]),
+  reimbursementAmount: z.number(),
+  decidedBy: z.string(),
+  decidedAt: z.string().nullable(),
+  rejectReason: z.string(),
+  createdAt: z.string(),
+});
+
+type LeaveRequestOut = z.infer<typeof leaveRequestOut>;
+
+/** HRM password re-auth, enforced server-side for leave actions the
+ * same way the AI read enforces it: verified login + a valid
+ * verifyHrmPassword token. Returns the login. */
+async function requireHrmLogin(
+  ctx: Ctx,
+  auth: ViewerAuth,
+  hrmToken: string | undefined,
+): Promise<LoginUser> {
+  const login = await verifiedLoginUser(ctx, auth);
+  if (!login)
+    throw new Error(
+      "Login session ကုန်သွားပါပြီ — Logout လုပ်ပြီး ပြန် Login ဝင်ပါ",
+    );
+  if (!(await hasValidHrmReauthToken(ctx, login.id, hrmToken)))
+    throw new Error(
+      "HRM Password ပြန်ရိုက်ဖို့ လိုပါတယ် — HRM က ထွက်ပြီး ပြန်ဝင်ပါ",
+    );
+  return login;
+}
+
+/** Paid days already used by approved leave of one type/year that
+ * starts before (startDate, id) — the base a new split counts from,
+ * so approvals in date order never overdraw the accrued balance. */
+function paidUsedBefore(
+  rows: LeaveRow[],
+  userId: number,
+  type: LeaveType,
+  year: number,
+  startDate: string,
+  id: number,
+): number {
+  return rows
+    .filter(
+      (r) =>
+        r.userId === userId &&
+        r.type === type &&
+        r.status === "approved" &&
+        Number(r.startDate.slice(0, 4)) === year &&
+        (r.startDate < startDate || (r.startDate === startDate && r.id < id)),
+    )
+    .reduce((sum, r) => sum + r.paidDays, 0);
+}
+
+/** Split for one request: frozen when approved, projected (against
+ * the balance accrued by the leave date) while pending. */
+function leaveSplit(
+  user: StaffRow,
+  rows: LeaveRow[],
+  row: LeaveRow,
+): { paidDays: number; unpaidDays: number } {
+  if (row.status === "approved")
+    return { paidDays: row.paidDays, unpaidDays: row.unpaidDays };
+  const year = Number(row.startDate.slice(0, 4));
+  const month = Number(row.startDate.slice(5, 7));
+  const accrued = accruedThroughMonth(user.leaveStartDate, year, month);
+  const used = paidUsedBefore(rows, row.userId, row.type, year, row.startDate, row.id);
+  return splitLeaveDays(accrued, used, row.days);
+}
+
+/** The one reimbursed medical claim of a month: the FIRST approved
+ * medical leave (by approval time) starting that month with a fee. */
+function clinicClaimOfMonth(
+  rows: LeaveRow[],
+  userId: number,
+  period: string,
+): { requestId: number; amount: number } | null {
+  const claims = rows
+    .filter(
+      (r) =>
+        r.userId === userId &&
+        r.type === "medical" &&
+        r.status === "approved" &&
+        r.startDate.slice(0, 7) === period &&
+        r.clinicFee > 0,
+    )
+    .sort((a, b) => {
+      const at = a.decidedAt?.getTime() ?? 0;
+      const bt = b.decidedAt?.getTime() ?? 0;
+      return at !== bt ? at - bt : a.id - b.id;
+    });
+  const first = claims[0];
+  if (!first) return null;
+  return {
+    requestId: first.id,
+    amount: clinicReimbursement(first.clinicFee, false),
+  };
+}
+
+async function toLeaveOut(
+  ctx: Ctx,
+  row: LeaveRow,
+  user: StaffRow,
+  allRows: LeaveRow[],
+): Promise<LeaveRequestOut> {
+  const split = leaveSplit(user, allRows, row);
+  let reimbursement: LeaveRequestOut["reimbursement"] = "none";
+  let reimbursementAmount = 0;
+  if (row.type === "medical" && row.clinicFee > 0 && row.status === "approved") {
+    const claim = clinicClaimOfMonth(allRows, row.userId, row.startDate.slice(0, 7));
+    if (claim && claim.requestId === row.id) {
+      reimbursement = "eligible";
+      reimbursementAmount = claim.amount;
+    } else {
+      reimbursement = "month_used";
+    }
+  } else if (row.type === "medical" && row.clinicFee > 0 && row.status === "pending") {
+    const claim = clinicClaimOfMonth(allRows, row.userId, row.startDate.slice(0, 7));
+    reimbursement = claim ? "month_used" : "eligible";
+    reimbursementAmount = claim ? 0 : clinicReimbursement(row.clinicFee, false);
+  }
+  return {
+    id: row.id,
+    userId: row.userId,
+    userName: user.name,
+    type: row.type,
+    startDate: row.startDate,
+    endDate: row.endDate,
+    days: row.days,
+    isHalfDay: row.isHalfDay,
+    reason: row.reason,
+    clinicFee: row.clinicFee,
+    attachment: row.attachmentBlobKey
+      ? {
+          url: await ctx.blobs.getUrl(row.attachmentBlobKey),
+          name: row.attachmentName,
+          mime: row.attachmentMime,
+        }
+      : null,
+    status: row.status,
+    paidDays: split.paidDays,
+    unpaidDays: split.unpaidDays,
+    reimbursement,
+    reimbursementAmount,
+    decidedBy: row.decidedBy,
+    decidedAt: row.decidedAt ? row.decidedAt.toISOString() : null,
+    rejectReason: row.rejectReason,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+/** One type's balance for a year: accrued through `asOfMonth`
+ * (current month for the current year, December for past years),
+ * paid days used by approved leave, unpaid excess, remaining. */
+function leaveBalance(
+  user: StaffRow,
+  rows: LeaveRow[],
+  type: LeaveType,
+  year: number,
+  asOfMonth: number,
+): z.infer<typeof leaveBalanceOut> {
+  const accrued = user.isPermanent
+    ? accruedThroughMonth(user.leaveStartDate, year, asOfMonth)
+    : 0;
+  const approved = rows.filter(
+    (r) =>
+      r.userId === user.id &&
+      r.type === type &&
+      r.status === "approved" &&
+      Number(r.startDate.slice(0, 4)) === year,
+  );
+  const usedPaid = approved.reduce((s, r) => s + r.paidDays, 0);
+  const unpaidExcess = approved.reduce((s, r) => s + r.unpaidDays, 0);
+  return {
+    entitlement: LEAVE_ENTITLEMENT_DAYS,
+    accrued,
+    usedPaid,
+    unpaidExcess,
+    remaining: Math.max(0, accrued - usedPaid),
+  };
+}
+
+/** Approved leave's payroll effect for one month: paid/unpaid days
+ * allocated by calendar date (a range crossing a month end splits
+ * across both payslips, paid portion on the earliest dates) + the
+ * month's one clinic reimbursement. */
+function leavePayrollForMonth(
+  rows: LeaveRow[],
+  userId: number,
+  period: string,
+): {
+  paidDays: number;
+  unpaidDays: number;
+  clinicReimbursement: number;
+  hasLeave: boolean;
+} {
+  let paidDays = 0;
+  let unpaidDays = 0;
+  let hasLeave = false;
+  for (const r of rows) {
+    if (r.userId !== userId || r.status !== "approved") continue;
+    if (r.isHalfDay) {
+      if (r.startDate.slice(0, 7) === period) {
+        hasLeave = true;
+        paidDays += r.paidDays;
+        unpaidDays += r.unpaidDays;
+      }
+      continue;
+    }
+    const total = leaveDayCount(r.startDate, r.endDate);
+    if (total === 0) continue;
+    const startMs = Date.parse(`${r.startDate}T00:00:00Z`);
+    for (let i = 0; i < total; i++) {
+      const d = new Date(startMs + i * 86400000).toISOString().slice(0, 10);
+      if (d.slice(0, 7) !== period) continue;
+      hasLeave = true;
+      if (i < r.paidDays) paidDays += 1;
+      else if (i < r.paidDays + r.unpaidDays) unpaidDays += 1;
+    }
+  }
+  const claim = clinicClaimOfMonth(rows, userId, period);
+  return {
+    paidDays,
+    unpaidDays,
+    clinicReimbursement: claim?.amount ?? 0,
+    hasLeave,
+  };
+}
+
+async function loadLeaveRows(ctx: Ctx): Promise<LeaveRow[]> {
+  const db = ctx.db<typeof schema>();
+  return db
+    .select()
+    .from(schema.leaveRequests)
+    .orderBy(desc(schema.leaveRequests.startDate), desc(schema.leaveRequests.id));
+}
+
+/** Re-merge approved leave into an existing DRAFT payslip (approval
+ * after payroll already created the month). A paid payslip is never
+ * touched — the caller tells the approver to unmark/re-save. */
+async function refreshDraftPayslipLeave(
+  ctx: Ctx,
+  userId: number,
+  period: string,
+  loginName: string,
+): Promise<"updated" | "paid" | "none"> {
+  const db = ctx.db<typeof schema>();
+  const [row] = await db
+    .select()
+    .from(schema.payslips)
+    .where(
+      and(eq(schema.payslips.userId, userId), eq(schema.payslips.period, period)),
+    )
+    .limit(1);
+  if (!row) return "none";
+  if (row.status === "paid") return "paid";
+  const rows = await loadLeaveRows(ctx);
+  const summary = leavePayrollForMonth(rows, userId, period);
+  const inputs: PayslipInputs = {
+    ...inputsOfRow(row),
+    leavePaidDays: summary.paidDays,
+    leaveUnpaidDays: summary.unpaidDays,
+    clinicReimbursement: summary.clinicReimbursement,
+  };
+  const amounts = computePayslip(snapshotOfRow(row), inputs);
+  await db
+    .update(schema.payslips)
+    .set({
+      leavePaidDays: summary.paidDays,
+      leaveUnpaidDays: summary.unpaidDays,
+      clinicReimbursement: summary.clinicReimbursement,
+      ...amounts,
+      updatedBy: loginName,
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.payslips.id, row.id));
+  return "updated";
+}
+
+const LEAVE_ATTACHMENT_MIMES: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+};
 
 /** Append one AI-read attempt to the log (who / when / payslip /
  * outcome — never the image, prompt or key). Best-effort: a log
@@ -17569,6 +18028,9 @@ export const Actions = {
       canFine: z.boolean(),
       canAttendance: z.boolean(),
       canPayrollList: z.boolean(),
+      canLeaveRequest: z.boolean(),
+      canLeaveApprove: z.boolean(),
+      canLeaveSummary: z.boolean(),
       aiAttendance: z.object({
         enabled: z.boolean(),
         keyConfigured: z.boolean(),
@@ -17585,6 +18047,19 @@ export const Actions = {
           transportationAllowance: z.number().nullable(),
           attendanceAllowance: z.number().nullable(),
           otLevel: z.enum(["junior", "senior"]),
+          isPermanent: z.boolean(),
+          leaveStartDate: z.string().nullable(),
+        }),
+      ),
+      // Approved leave's effect on this period per employee, so the
+      // payslip editor previews the merge before saving.
+      leavePayroll: z.array(
+        z.object({
+          userId: z.number(),
+          paidDays: z.number(),
+          unpaidDays: z.number(),
+          clinicReimbursement: z.number(),
+          hasLeave: z.boolean(),
         }),
       ),
       payslips: z.array(payslipOut),
@@ -17605,7 +18080,19 @@ export const Actions = {
       const canPayrollList = canManage || perms.has("hrm.payroll_list");
       const canSeeAmounts = canViewAll || canPayrollList;
       const canMySalary = canManage || canViewAll || perms.has("hrm.my_salary");
-      if (!setup && !canMySalary && !canFine && !canAttendance && !canPayrollList)
+      const canLeaveRequest = perms.has("hrm.leave_request");
+      const canLeaveApprove = perms.has("hrm.leave_approve");
+      const canLeaveSummary = perms.has("hrm.leave_summary");
+      if (
+        !setup &&
+        !canMySalary &&
+        !canFine &&
+        !canAttendance &&
+        !canPayrollList &&
+        !canLeaveRequest &&
+        !canLeaveApprove &&
+        !canLeaveSummary
+      )
         throw new Error(
           "HRM ဝင်ခွင့် မရှိပါ — hrm.my_salary permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
         );
@@ -17630,6 +18117,8 @@ export const Actions = {
             transportationAllowance: canSeeAmounts ? u.transportationAllowance : null,
             attendanceAllowance: canSeeAmounts ? u.attendanceAllowance : null,
             otLevel: u.otLevel,
+            isPermanent: canManage ? u.isPermanent : false,
+            leaveStartDate: canManage ? u.leaveStartDate : null,
           }))
         : [];
       let payslips: PayslipOut[] = [];
@@ -17668,6 +18157,15 @@ export const Actions = {
           ),
         );
       }
+      const leaveRows = showEmployees ? await loadLeaveRows(ctx) : [];
+      const leavePayroll = showEmployees
+        ? users
+            .map((u) => ({
+              userId: u.id,
+              ...leavePayrollForMonth(leaveRows, u.id, args.period),
+            }))
+            .filter((x) => x.hasLeave)
+        : [];
       // AI photo-read state for the UI: toggle + key presence +
       // model (env info via the privileged handler — the key
       // itself never crosses into action code) + this login's
@@ -17686,6 +18184,10 @@ export const Actions = {
         canFine,
         canAttendance,
         canPayrollList,
+        canLeaveRequest,
+        canLeaveApprove,
+        canLeaveSummary,
+        leavePayroll,
         aiAttendance: {
           enabled: await loadHrmAiEnabled(ctx),
           keyConfigured: aiEnv.keyConfigured,
@@ -17708,6 +18210,14 @@ export const Actions = {
       transportationAllowance: z.number().int().min(0).max(100000000),
       attendanceAllowance: z.number().int().min(0).max(100000000),
       otLevel: z.enum(["junior", "senior"]),
+      // Leave setup (2026-12-12): permanent flag + leave-start date.
+      // Optional for older callers — omitted keeps the stored values.
+      isPermanent: z.boolean().optional(),
+      leaveStartDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Leave စရက်က YYYY-MM-DD ပုံစံ ဖြစ်ရပါမယ်")
+        .nullable()
+        .optional(),
       viewerAuth,
     }),
     response: z.object({ ok: z.literal(true) }),
@@ -17720,6 +18230,13 @@ export const Actions = {
         .where(eq(schema.staffUsers.id, args.userId))
         .limit(1);
       if (!u) throw new Error("ဝန်ထမ်း မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပြီး စမ်းပါ");
+      const isPermanent = args.isPermanent ?? u.isPermanent;
+      const leaveStartDate =
+        args.leaveStartDate === undefined ? u.leaveStartDate : args.leaveStartDate;
+      if (isPermanent && !leaveStartDate)
+        throw new Error(
+          "Permanent သတ်မှတ်ရင် Leave စရက် (leave-start date) ထည့်ရပါမယ် — အဲ့ရက်ကနေ Annual/Medical စစုပါတယ်",
+        );
       await db
         .update(schema.staffUsers)
         .set({
@@ -17727,6 +18244,8 @@ export const Actions = {
           transportationAllowance: args.transportationAllowance,
           attendanceAllowance: args.attendanceAllowance,
           otLevel: args.otLevel,
+          isPermanent,
+          leaveStartDate,
           updatedAt: new Date(),
         })
         .where(eq(schema.staffUsers.id, args.userId));
@@ -17802,6 +18321,10 @@ export const Actions = {
         presentDays: 0,
         unpaidLeaveDays: 0,
         paidLeaveDays: 0,
+        leavePaidDays: 0,
+        leaveUnpaidDays: 0,
+        clinicReimbursement: 0,
+        annualLeavePayoutAmount: 0,
         lateMinutes: 0,
         earlyOutMinutes: 0,
         timeOtMinutes: 0,
@@ -17812,15 +18335,26 @@ export const Actions = {
         fines: [],
         adjustment: 0,
       };
+      const leaveRows = await loadLeaveRows(ctx);
       let created = 0;
       for (const u of users) {
         if (have.has(u.id)) continue;
         const snap = snapshotFor(u, rules);
-        const amounts = computePayslip(snap, emptyInputs);
+        const leaveSummary = leavePayrollForMonth(leaveRows, u.id, args.period);
+        const inputs: PayslipInputs = {
+          ...emptyInputs,
+          leavePaidDays: leaveSummary.paidDays,
+          leaveUnpaidDays: leaveSummary.unpaidDays,
+          clinicReimbursement: leaveSummary.clinicReimbursement,
+        };
+        const amounts = computePayslip(snap, inputs);
         await db.insert(schema.payslips).values({
           userId: u.id,
           period: args.period,
           ...snap,
+          leavePaidDays: inputs.leavePaidDays,
+          leaveUnpaidDays: inputs.leaveUnpaidDays,
+          clinicReimbursement: inputs.clinicReimbursement,
           ...amounts,
           createdBy: loginName,
           updatedBy: loginName,
@@ -17919,10 +18453,22 @@ export const Actions = {
           "ဒီလစာ ပေးပြီးသားပါ — ပြင်ချင်ရင် Paid အရင် ပြန်ဖြုတ်ပါ (Expense လည်း ပြန်ပျက်ပါမယ်)",
         );
       const snap = snapshotFor(user, rules);
+      // Approved leave re-merges on every save (max with the manual
+      // summary in computePayslip — never double-counted); the
+      // December Annual payout already applied stays as stored.
+      const leaveSummary = leavePayrollForMonth(
+        await loadLeaveRows(ctx),
+        args.userId,
+        args.period,
+      );
       const inputs: PayslipInputs = {
         presentDays: args.presentDays,
         unpaidLeaveDays: args.unpaidLeaveDays,
         paidLeaveDays: args.paidLeaveDays,
+        leavePaidDays: leaveSummary.paidDays,
+        leaveUnpaidDays: leaveSummary.unpaidDays,
+        clinicReimbursement: leaveSummary.clinicReimbursement,
+        annualLeavePayoutAmount: existing?.annualLeavePayoutAmount ?? 0,
         lateMinutes: args.lateMinutes,
         earlyOutMinutes: args.earlyOutMinutes,
         timeOtMinutes: args.timeOtMinutes,
@@ -17945,6 +18491,9 @@ export const Actions = {
         presentDays: inputs.presentDays,
         unpaidLeaveDays: inputs.unpaidLeaveDays,
         paidLeaveDays: inputs.paidLeaveDays,
+        leavePaidDays: inputs.leavePaidDays,
+        leaveUnpaidDays: inputs.leaveUnpaidDays,
+        clinicReimbursement: inputs.clinicReimbursement,
         lateMinutes: inputs.lateMinutes,
         earlyOutMinutes: inputs.earlyOutMinutes,
         timeOtMinutes: inputs.timeOtMinutes,
@@ -18048,6 +18597,10 @@ export const Actions = {
           presentDays: 0,
           unpaidLeaveDays: 0,
           paidLeaveDays: 0,
+          leavePaidDays: 0,
+          leaveUnpaidDays: 0,
+          clinicReimbursement: 0,
+          annualLeavePayoutAmount: 0,
           lateMinutes: 0,
           earlyOutMinutes: 0,
           timeOtMinutes: 0,
@@ -18059,12 +18612,23 @@ export const Actions = {
           adjustment: 0,
         };
         const loginName0 = await verifiedLoginName(ctx, args.viewerAuth);
+        const leaveSummary = leavePayrollForMonth(
+          await loadLeaveRows(ctx),
+          emp.id,
+          args.period,
+        );
+        emptyInputs.leavePaidDays = leaveSummary.paidDays;
+        emptyInputs.leaveUnpaidDays = leaveSummary.unpaidDays;
+        emptyInputs.clinicReimbursement = leaveSummary.clinicReimbursement;
         const ins = await db
           .insert(schema.payslips)
           .values({
             userId: emp.id,
             period: args.period,
             ...snap,
+            leavePaidDays: emptyInputs.leavePaidDays,
+            leaveUnpaidDays: emptyInputs.leaveUnpaidDays,
+            clinicReimbursement: emptyInputs.clinicReimbursement,
             ...computePayslip(snap, emptyInputs),
             createdBy: loginName0,
             updatedBy: loginName0,
@@ -18420,6 +18984,472 @@ export const Actions = {
         .where(eq(schema.payslips.id, row.id));
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  getLeaveHome: defineAction({
+    description:
+      "HRM Leave home (Pyae, 2026-12-12): the login's own Annual/Medical balances for the chosen year (accrued 0.5/month + December top-up = 7/yr each, paid days used, unpaid excess, remaining), own leave requests with status and paid/unpaid split, the pending-approval queue when the login holds hrm.leave_approve (Manager/Admin — requester, dates, type, days, reason, projected paid/unpaid split, clinic fee + reimbursement state and the clinic-paper photo; NO salary amounts ever), and the Leave Summary when the login holds hrm.leave_summary (one row per permanent staff: Annual/Medical accrued/used/remaining, unpaid excess, clinic reimbursement paid that year, pending count, plus that year's leave history per person for the tap-to-expand view and Excel/CSV export). Staff without the summary toggle receive only their own balance/history. Requires the HRM password re-auth token; permanent status comes from Salary Setup.",
+    request: z.object({
+      year: z.number().int().min(2020).max(2100),
+      hrmToken: z.string().max(200).optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      year: z.number(),
+      me: z.object({
+        id: z.number(),
+        name: z.string(),
+        isPermanent: z.boolean(),
+        leaveStartDate: z.string().nullable(),
+      }),
+      canRequest: z.boolean(),
+      canApprove: z.boolean(),
+      canSummary: z.boolean(),
+      canManage: z.boolean(),
+      annual: leaveBalanceOut,
+      medical: leaveBalanceOut,
+      myRequests: z.array(leaveRequestOut),
+      pendingApprovals: z.array(leaveRequestOut),
+      summary: z.array(
+        z.object({
+          userId: z.number(),
+          userName: z.string(),
+          isActive: z.boolean(),
+          annual: leaveBalanceOut,
+          medical: leaveBalanceOut,
+          unpaidExcessDays: z.number(),
+          clinicReimbursementTotal: z.number(),
+          pendingCount: z.number(),
+          history: z.array(leaveRequestOut),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const login = await requireHrmLogin(ctx, args.viewerAuth, args.hrmToken);
+      const perms = await viewerPermissions(ctx, args.viewerAuth);
+      const canRequest = perms.has("hrm.leave_request");
+      const canApprove = perms.has("hrm.leave_approve");
+      const canSummary = perms.has("hrm.leave_summary");
+      const canManage = perms.has("hrm.manage");
+      if (!canRequest && !canApprove && !canSummary)
+        throw new Error(
+          "Leave ဝင်ခွင့် မရှိပါ — hrm.leave_request permission ရှိတဲ့ role နဲ့ login ဝင်ထားမှ ရပါတယ် (Admin role မှာ အမြဲ ပါပါတယ်)",
+        );
+      const db = ctx.db<typeof schema>();
+      const users = await db
+        .select()
+        .from(schema.staffUsers)
+        .orderBy(asc(schema.staffUsers.name));
+      const userById = new Map(users.map((u) => [u.id, u]));
+      const me = userById.get(login.id);
+      if (!me)
+        throw new Error("Login session ကုန်သွားပါပြီ — Logout လုပ်ပြီး ပြန် Login ဝင်ပါ");
+      const rows = await loadLeaveRows(ctx);
+      const now = new Date();
+      const asOfMonth =
+        args.year < now.getFullYear()
+          ? 12
+          : args.year === now.getFullYear()
+            ? now.getMonth() + 1
+            : 0;
+      const inYear = (r: LeaveRow) => Number(r.startDate.slice(0, 4)) === args.year;
+      const myRequests = await Promise.all(
+        rows
+          .filter((r) => r.userId === me.id && inYear(r))
+          .map((r) => toLeaveOut(ctx, r, me, rows)),
+      );
+      const pendingApprovals = canApprove
+        ? await Promise.all(
+            rows
+              .filter((r) => r.status === "pending")
+              .sort((a, b) => a.startDate.localeCompare(b.startDate) || a.id - b.id)
+              .map((r) => {
+                const u = userById.get(r.userId) ?? me;
+                return toLeaveOut(ctx, r, u, rows);
+              }),
+          )
+        : [];
+      const summary = canSummary
+        ? await Promise.all(
+            users
+              .filter((u) => u.isPermanent)
+              .map(async (u) => {
+                const annual = leaveBalance(u, rows, "annual", args.year, asOfMonth);
+                const medical = leaveBalance(u, rows, "medical", args.year, asOfMonth);
+                let clinicTotal = 0;
+                for (let m = 1; m <= 12; m++) {
+                  const period = `${args.year}-${String(m).padStart(2, "0")}`;
+                  clinicTotal += clinicClaimOfMonth(rows, u.id, period)?.amount ?? 0;
+                }
+                const history = await Promise.all(
+                  rows
+                    .filter((r) => r.userId === u.id && inYear(r))
+                    .map((r) => toLeaveOut(ctx, r, u, rows)),
+                );
+                return {
+                  userId: u.id,
+                  userName: u.name,
+                  isActive: u.isActive,
+                  annual,
+                  medical,
+                  unpaidExcessDays: annual.unpaidExcess + medical.unpaidExcess,
+                  clinicReimbursementTotal: clinicTotal,
+                  pendingCount: rows.filter(
+                    (r) => r.userId === u.id && r.status === "pending",
+                  ).length,
+                  history,
+                };
+              }),
+          )
+        : [];
+      return {
+        year: args.year,
+        me: {
+          id: me.id,
+          name: me.name,
+          isPermanent: me.isPermanent,
+          leaveStartDate: me.leaveStartDate,
+        },
+        canRequest,
+        canApprove,
+        canSummary,
+        canManage,
+        annual: leaveBalance(me, rows, "annual", args.year, asOfMonth),
+        medical: leaveBalance(me, rows, "medical", args.year, asOfMonth),
+        myRequests,
+        pendingApprovals,
+        summary,
+      };
+    },
+  }),
+
+  requestLeave: defineAction({
+    description:
+      "Submits the logged-in permanent staff member's own Annual/Medical leave request (Pyae, 2026-12-12): full-day date range or half-day 0.5 on one date, reason required. Medical requires the clinic-paper photo attached (JPEG/PNG/WebP, stored as an owned blob) plus the clinic fee amount — without the photo the request is refused. Non-permanent staff are refused with a clear message; overlapping pending/approved leave and dates before the leave-start date are refused. The request starts pending for a Manager/Admin to approve; the response carries the projected paid/unpaid split (portion beyond the balance accrued by the leave date becomes Unpaid Leave). Requires hrm.leave_request + the HRM password re-auth token.",
+    request: z.object({
+      type: z.enum(["annual", "medical"]),
+      startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      isHalfDay: z.boolean().default(false),
+      reason: z.string().trim().min(1, "အကြောင်းရင်း ရေးရပါမယ်").max(300),
+      clinicFee: z.number().int().min(0).max(100000000).default(0),
+      attachment: z
+        .object({
+          dataBase64: z.string().min(1).max(12000000),
+          mimeType: z.string().max(80),
+          name: z.string().max(200),
+        })
+        .optional(),
+      hrmToken: z.string().max(200).optional(),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true), request: leaveRequestOut }),
+    async handler(ctx, args) {
+      const login = await requireHrmLogin(ctx, args.viewerAuth, args.hrmToken);
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "hrm.leave_request",
+        "Leave တင်ခွင့်",
+      );
+      const db = ctx.db<typeof schema>();
+      const [me] = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.id, login.id))
+        .limit(1);
+      if (!me)
+        throw new Error("Login session ကုန်သွားပါပြီ — Logout လုပ်ပြီး ပြန် Login ဝင်ပါ");
+      const refusal = leaveRequestRefusal({
+        loggedIn: true,
+        isPermanent: me.isPermanent,
+        type: args.type,
+        hasAttachment: !!args.attachment,
+      });
+      if (refusal) throw new Error(refusal);
+      if (!me.leaveStartDate)
+        throw new Error(
+          "Leave စရက် မသတ်မှတ်ရသေးပါ — Admin ကို Salary Setup မှာ သတ်မှတ်ခိုင်းပါ",
+        );
+      if (args.startDate < me.leaveStartDate)
+        throw new Error(
+          `Leave စရက် ${me.leaveStartDate} မတိုင်ခင် ရက်အတွက် Leave တင်လို့ မရပါ`,
+        );
+      if (args.startDate.slice(0, 4) !== args.endDate.slice(0, 4))
+        throw new Error(
+          "နှစ်ကူးတဲ့ Leave ကို နှစ်အလိုက် ခွဲတင်ပါ (ဒီနှစ်ပိုင်း / နောက်နှစ်ပိုင်း)",
+        );
+      let days: number;
+      if (args.isHalfDay) {
+        if (args.endDate !== args.startDate)
+          throw new Error("နေ့ဝက် (0.5) Leave က တစ်ရက်တည်းပဲ ရွေးရပါမယ်");
+        days = 0.5;
+      } else {
+        days = leaveDayCount(args.startDate, args.endDate);
+        if (days === 0)
+          throw new Error("Leave ရက်စွဲ မှားနေပါတယ် — ပြီးဆုံးရက်က စရက်ထက် စောလို့ မရပါ");
+        if (days > 62)
+          throw new Error("Leave တစ်ခါတင် အများဆုံး ၆၂ ရက်ပဲ ရပါတယ်");
+      }
+      const rows = await loadLeaveRows(ctx);
+      const overlap = rows.find(
+        (r) =>
+          r.userId === me.id &&
+          (r.status === "pending" || r.status === "approved") &&
+          r.startDate <= args.endDate &&
+          args.startDate <= r.endDate,
+      );
+      if (overlap)
+        throw new Error(
+          `အဲ့ရက်တွေမှာ Leave တင်ထားပြီးသား ရှိပါတယ် (${overlap.startDate} ~ ${overlap.endDate}) — ရက်ထပ်လို့ မရပါ`,
+        );
+      let attachmentBlobKey: string | null = null;
+      let attachmentName = "";
+      let attachmentMime = "";
+      if (args.type === "medical" && args.attachment) {
+        const ext = LEAVE_ATTACHMENT_MIMES[args.attachment.mimeType];
+        if (!ext)
+          throw new Error("ဆေးခန်းစာရွက် ပုံက JPG / PNG / WebP ပဲ ရပါတယ်");
+        const binary = atob(args.attachment.dataBase64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        attachmentBlobKey = `leave-clinic/${me.id}-${Date.now()}.${ext}`;
+        await ctx.blobs.put(attachmentBlobKey, bytes, {
+          contentType: args.attachment.mimeType,
+        });
+        attachmentName = args.attachment.name.slice(0, 200);
+        attachmentMime = args.attachment.mimeType;
+      }
+      const ins = await db
+        .insert(schema.leaveRequests)
+        .values({
+          userId: me.id,
+          type: args.type,
+          startDate: args.startDate,
+          endDate: args.endDate,
+          days,
+          isHalfDay: args.isHalfDay,
+          reason: args.reason,
+          clinicFee: args.type === "medical" ? args.clinicFee : 0,
+          attachmentBlobKey,
+          attachmentName,
+          attachmentMime,
+          status: "pending",
+        })
+        .returning();
+      const row = ins[0];
+      if (!row) throw new Error("Leave တင်လို့ မရပါ — ပြန်စမ်းပါ");
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        request: await toLeaveOut(ctx, row, me, [...rows, row]),
+      };
+    },
+  }),
+
+  cancelLeave: defineAction({
+    description:
+      "Cancels the logged-in staff member's OWN pending leave request (Pyae, 2026-12-12). Approved/rejected requests and other people's requests cannot be cancelled here. Requires the HRM password re-auth token.",
+    request: z.object({
+      requestId: z.number().int().positive(),
+      hrmToken: z.string().max(200).optional(),
+      viewerAuth,
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const login = await requireHrmLogin(ctx, args.viewerAuth, args.hrmToken);
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.leaveRequests)
+        .where(eq(schema.leaveRequests.id, args.requestId))
+        .limit(1);
+      if (!row || row.userId !== login.id)
+        throw new Error("ကိုယ့် Leave request မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပြီး စမ်းပါ");
+      if (row.status !== "pending")
+        throw new Error("Pending ဖြစ်နေတဲ့ Leave ပဲ cancel လုပ်လို့ ရပါတယ်");
+      await db
+        .update(schema.leaveRequests)
+        .set({ status: "cancelled", updatedAt: new Date() })
+        .where(eq(schema.leaveRequests.id, row.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  decideLeave: defineAction({
+    description:
+      "Approves or rejects one pending leave request (Pyae, 2026-12-12 — Manager or Admin, whoever is available; hrm.leave_approve). The approver + time are stamped; rejection needs a reason; nobody decides their own request. Approval freezes the paid/unpaid split (beyond the balance accrued by the leave date = Unpaid Leave excess) and re-merges it into that month's DRAFT payslip immediately (unpaid excess deduction, Attendance allowance loss, first medical claim's clinic reimbursement up to 10,000 once per month); when that payslip is already PAID the response flags payslipPaid so payroll knows to unmark and re-save. Requires the HRM password re-auth token. No salary amounts are returned.",
+    request: z.object({
+      requestId: z.number().int().positive(),
+      approve: z.boolean(),
+      rejectReason: z.string().trim().max(300).default(""),
+      hrmToken: z.string().max(200).optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      request: leaveRequestOut,
+      payslipPaid: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const login = await requireHrmLogin(ctx, args.viewerAuth, args.hrmToken);
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "hrm.leave_approve",
+        "Leave approve လုပ်ခွင့်",
+      );
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.leaveRequests)
+        .where(eq(schema.leaveRequests.id, args.requestId))
+        .limit(1);
+      if (!row) throw new Error("Leave request မတွေ့ပါ — စာရင်းကို ပြန်ဖွင့်ပြီး စမ်းပါ");
+      if (row.status !== "pending")
+        throw new Error("ဒီ Leave က ဆုံးဖြတ်ပြီးသားပါ — စာရင်းကို ပြန်ဖွင့်ပါ");
+      if (row.userId === login.id)
+        throw new Error(
+          "ကိုယ့် Leave ကို ကိုယ်တိုင် approve လုပ်လို့ မရပါ — တခြား Manager/Admin ကို ဆုံးဖြတ်ခိုင်းပါ",
+        );
+      if (!args.approve && !args.rejectReason)
+        throw new Error("Reject လုပ်ရင် အကြောင်းရင်း ရေးရပါမယ်");
+      const [owner] = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.id, row.userId))
+        .limit(1);
+      if (!owner) throw new Error("ဝန်ထမ်း မတွေ့ပါ");
+      const rows = await loadLeaveRows(ctx);
+      const split = args.approve
+        ? leaveSplit(owner, rows, row)
+        : { paidDays: 0, unpaidDays: 0 };
+      await db
+        .update(schema.leaveRequests)
+        .set({
+          status: args.approve ? "approved" : "rejected",
+          paidDays: split.paidDays,
+          unpaidDays: split.unpaidDays,
+          decidedBy: login.name,
+          decidedById: login.id,
+          decidedAt: new Date(),
+          rejectReason: args.approve ? "" : args.rejectReason,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.leaveRequests.id, row.id));
+      let payslipPaid = false;
+      if (args.approve) {
+        // Merge into every month the leave touches (range may cross
+        // a month end).
+        const periods = new Set<string>([
+          row.startDate.slice(0, 7),
+          row.endDate.slice(0, 7),
+        ]);
+        for (const period of periods) {
+          const r = await refreshDraftPayslipLeave(ctx, row.userId, period, login.name);
+          if (r === "paid") payslipPaid = true;
+        }
+      }
+      const [saved] = await db
+        .select()
+        .from(schema.leaveRequests)
+        .where(eq(schema.leaveRequests.id, row.id))
+        .limit(1);
+      if (!saved) throw new Error("Leave ဆုံးဖြတ်ချက် သိမ်းလို့ မရပါ — ပြန်စမ်းပါ");
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        request: await toLeaveOut(ctx, saved, owner, await loadLeaveRows(ctx)),
+        payslipPaid,
+      };
+    },
+  }),
+
+  applyAnnualLeavePayout: defineAction({
+    description:
+      "Year-end Annual leave payout (Pyae, 2026-12-12): adds the employee's unused Annual days for the year (accrued minus paid Annual used) as an earning row on the December payslip at Basic ÷ 26 × unused days, labelled Annual Leave Payout. Admin payroll action (hrm.manage), once only and idempotent — applying again returns the already-applied figures unchanged. Unused Medical leave expires with no payout and no carry. Refuses when the December payslip is already PAID (unmark first). Requires the HRM password re-auth token.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      year: z.number().int().min(2020).max(2100),
+      hrmToken: z.string().max(200).optional(),
+      viewerAuth,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      alreadyApplied: z.boolean(),
+      unusedDays: z.number(),
+      amount: z.number(),
+    }),
+    async handler(ctx, args) {
+      const login = await requireHrmLogin(ctx, args.viewerAuth, args.hrmToken);
+      await requirePermission(
+        ctx,
+        args.viewerAuth,
+        "hrm.manage",
+        "Annual Leave payout လုပ်ခွင့်",
+      );
+      const db = ctx.db<typeof schema>();
+      const [emp] = await db
+        .select()
+        .from(schema.staffUsers)
+        .where(eq(schema.staffUsers.id, args.userId))
+        .limit(1);
+      if (!emp) throw new Error("ဝန်ထမ်း မတွေ့ပါ");
+      if (!emp.isPermanent)
+        throw new Error("Permanent ဝန်ထမ်းပဲ Annual Leave payout ရပါတယ်");
+      const period = `${args.year}-12`;
+      const payslip = await ensurePayslipRow(ctx, emp.id, period, login.name);
+      if (payslip.annualLeavePayoutApplied)
+        return {
+          ok: true as const,
+          alreadyApplied: true,
+          unusedDays: payslip.annualLeavePayoutDays,
+          amount: payslip.annualLeavePayoutAmount,
+        };
+      if (payslip.status === "paid")
+        throw new Error(
+          "December လစာ ပေးပြီးသားပါ — Payout ထည့်ချင်ရင် Paid အရင် ပြန်ဖြုတ်ပါ",
+        );
+      const rows = await loadLeaveRows(ctx);
+      const accrued = accruedForYear(emp.leaveStartDate, args.year);
+      const usedPaid = rows
+        .filter(
+          (r) =>
+            r.userId === emp.id &&
+            r.type === "annual" &&
+            r.status === "approved" &&
+            Number(r.startDate.slice(0, 4)) === args.year,
+        )
+        .reduce((s, r) => s + r.paidDays, 0);
+      const unusedDays = Math.max(0, accrued - usedPaid);
+      const rules = await loadHrmRules(ctx);
+      const basic = payslip.basic || emp.basicSalary || 0;
+      const amount = annualLeavePayout(basic, unusedDays, rules.workDaysPerMonth);
+      const inputs: PayslipInputs = {
+        ...inputsOfRow(payslip),
+        annualLeavePayoutAmount: amount,
+      };
+      const amounts = computePayslip(snapshotOfRow(payslip), inputs);
+      await db
+        .update(schema.payslips)
+        .set({
+          annualLeavePayoutDays: unusedDays,
+          annualLeavePayoutAmount: amount,
+          annualLeavePayoutApplied: true,
+          ...amounts,
+          updatedBy: login.name,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.payslips.id, payslip.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        alreadyApplied: false,
+        unusedDays,
+        amount,
+      };
     },
   }),
 

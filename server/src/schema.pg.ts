@@ -887,6 +887,13 @@ export const staffUsers = pgTable("staff_users", {
     .notNull()
     .default(30000),
   joinDate: text("join_date"), // YYYY-MM-DD or null
+  // HRM Leave (Pyae, 2026-12-12): only PERMANENT staff earn Annual
+  // 7 days/yr + Medical 7 days/yr, accrued monthly (Jan–Nov 0.5,
+  // Dec 1) from leave_start_date's month. Set in HRM → Salary Setup.
+  isPermanent: booleanInt("is_permanent")
+    .notNull()
+    .$defaultFn(() => false),
+  leaveStartDate: text("leave_start_date"), // YYYY-MM-DD or null
   bankName: text("bank_name").notNull().default(""),
   bankAccountName: text("bank_account_name").notNull().default(""),
   bankAccountNumber: text("bank_account_number").notNull().default(""),
@@ -1404,6 +1411,23 @@ export const payslips = pgTable("payslips", {
   attendanceSheetMime: text("attendance_sheet_mime").notNull().default(""),
   attendanceSheetBy: text("attendance_sheet_by").notNull().default(""),
   attendanceSheetAt: timestampMs("attendance_sheet_at"),
+  // HRM Leave payroll merge (Pyae, 2026-12-12): approved leave in
+  // this month, recomputed server-side on every payslip save (and
+  // when a leave is approved against an existing draft). The manual
+  // attendance summary above stays as entered; the calculation uses
+  // max(manual, leave) for paid/unpaid days so the same excess day
+  // written on the sheet is never deducted twice. Clinic-fee
+  // reimbursement (min(fee, 10,000), once per month) and the
+  // year-end unused-Annual payout (December, Admin-applied once,
+  // idempotent via the applied flag) are earning rows.
+  leavePaidDays: doublePrecision("leave_paid_days").notNull().default(0),
+  leaveUnpaidDays: doublePrecision("leave_unpaid_days").notNull().default(0),
+  clinicReimbursement: integer("clinic_reimbursement").notNull().default(0),
+  annualLeavePayoutDays: doublePrecision("annual_leave_payout_days").notNull().default(0),
+  annualLeavePayoutAmount: integer("annual_leave_payout_amount").notNull().default(0),
+  annualLeavePayoutApplied: booleanInt("annual_leave_payout_applied")
+    .notNull()
+    .$defaultFn(() => false),
   // Server-computed amounts (never client-sent).
   transportationPaid: integer("transportation_paid").notNull().default(0),
   attendancePaid: integer("attendance_paid").notNull().default(0),
@@ -1425,6 +1449,56 @@ export const payslips = pgTable("payslips", {
   expenseId: integer("expense_id").references(() => expenses.id),
   createdBy: text("created_by").notNull().default(""),
   updatedBy: text("updated_by").notNull().default(""),
+  createdAt: timestampMs("created_at")
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: timestampMs("updated_at")
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// HRM Leave requests (Pyae, 2026-12-12): permanent staff request
+// Annual / Medical leave (full-day date range or half-day 0.5) from
+// HRM; a Manager or Admin approves/rejects (who + when stamped,
+// reject reason required). Medical requires the clinic-paper photo
+// (owned blob, key only here) + the clinic fee. On approval the
+// paid/unpaid split is frozen on the row: the portion within the
+// balance accrued by the leave date is paid, the excess is Unpaid
+// Leave and flows into that month's payslip. Accrual/balance math
+// lives in server/src/leave.ts — balances are always computed from
+// these rows, never stored as a running total.
+export const leaveRequests = pgTable("leave_requests", {
+  id: integer("id").primaryKey().generatedByDefaultAsIdentity(),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => staffUsers.id),
+  type: text("type", { enum: ["annual", "medical"] })
+    .notNull()
+    .default("annual"),
+  startDate: text("start_date").notNull(), // YYYY-MM-DD
+  endDate: text("end_date").notNull(), // YYYY-MM-DD (= start for half day)
+  days: doublePrecision("days").notNull().default(0), // 0.5 half day, else inclusive count
+  isHalfDay: booleanInt("is_half_day")
+    .notNull()
+    .$defaultFn(() => false),
+  reason: text("reason").notNull().default(""),
+  clinicFee: integer("clinic_fee").notNull().default(0), // medical only, MMK
+  attachmentBlobKey: text("attachment_blob_key"),
+  attachmentName: text("attachment_name").notNull().default(""),
+  attachmentMime: text("attachment_mime").notNull().default(""),
+  status: text("status", {
+    enum: ["pending", "approved", "rejected", "cancelled"],
+  })
+    .notNull()
+    .default("pending"),
+  // Split frozen at approval (pending rows show a projected split
+  // computed on read; these stay 0 until approved).
+  paidDays: doublePrecision("paid_days").notNull().default(0),
+  unpaidDays: doublePrecision("unpaid_days").notNull().default(0),
+  decidedBy: text("decided_by").notNull().default(""),
+  decidedById: integer("decided_by_id"),
+  decidedAt: timestampMs("decided_at"),
+  rejectReason: text("reject_reason").notNull().default(""),
   createdAt: timestampMs("created_at")
     .notNull()
     .$defaultFn(() => new Date()),
